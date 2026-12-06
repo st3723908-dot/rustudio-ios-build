@@ -312,25 +312,78 @@ private final class RustudioIosBridge: NSObject {
         return pendingOpenPaths.removeFirst()
     }
 
+    private func documentsURL() -> URL? {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+    }
+
+    private func importedDocumentsURL() -> URL? {
+        guard let docs = documentsURL() else { return nil }
+        let imported = docs.appendingPathComponent("Imported", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: imported, withIntermediateDirectories: true)
+            return imported
+        } catch { return nil }
+    }
+
+    private func localRobloxFiles(extensions: Set<String>) -> [URL] {
+        guard let docs = documentsURL() else { return [] }
+        let imported = docs.appendingPathComponent("Imported", isDirectory: true)
+        try? FileManager.default.createDirectory(at: imported, withIntermediateDirectories: true)
+        let supported = extensions.isEmpty ? Set(["rbxl", "rbxlx", "rbxm", "rbxmx"]) : extensions
+        var files: [URL] = []
+        for folder in [docs, imported] {
+            guard let entries = try? FileManager.default.contentsOfDirectory(
+                at: folder,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            ) else { continue }
+            for url in entries {
+                guard supported.contains(url.pathExtension.lowercased()) else { continue }
+                let regular = (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) ?? false
+                if regular { files.append(url) }
+            }
+        }
+        return files.sorted { $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending }
+    }
+
     func retainScopedURL(_ url: URL) -> String {
         _ = url.startAccessingSecurityScopedResource()
         lock.lock()
         activeScopedURLs.append(url)
         lock.unlock()
-        if FileManager.default.isReadableFile(atPath: url.path) {
-            return url.path
-        }
-        // Fallback: copy into Documents/Imported so Rust can open it cleanly.
-        if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
-            let imported = docs.appendingPathComponent("Imported", isDirectory: true)
-            try? FileManager.default.createDirectory(at: imported, withIntermediateDirectories: true)
-            let dest = imported.appendingPathComponent(url.lastPathComponent)
-            try? FileManager.default.removeItem(at: dest)
-            if (try? FileManager.default.copyItem(at: url, to: dest)) != nil {
-                return dest.path
-            }
-        }
         return url.path
+    }
+
+    private func importPickedURL(_ url: URL) -> String? {
+        let didStartAccess = url.startAccessingSecurityScopedResource()
+        defer { if didStartAccess { url.stopAccessingSecurityScopedResource() } }
+        guard let imported = importedDocumentsURL() else { return nil }
+        let manager = FileManager.default
+        let ext = url.pathExtension.lowercased()
+        let base = url.deletingPathExtension().lastPathComponent
+        let preferredName = url.lastPathComponent.isEmpty ? "Imported File" : url.lastPathComponent
+        var destination = imported.appendingPathComponent(preferredName, isDirectory: false)
+        if manager.fileExists(atPath: destination.path) {
+            var suffix = 2
+            repeat {
+                let candidate = ext.isEmpty ? "\(base) (\(suffix))" : "\(base) (\(suffix)).\(ext)"
+                destination = imported.appendingPathComponent(candidate, isDirectory: false)
+                suffix += 1
+            } while manager.fileExists(atPath: destination.path)
+        }
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var coordinationError: NSError?
+        var copyError: Error?
+        coordinator.coordinate(readingItemAt: url, options: [], error: &coordinationError) { coordinatedURL in
+            do { try manager.copyItem(at: coordinatedURL, to: destination) }
+            catch { copyError = error }
+        }
+        guard manager.fileExists(atPath: destination.path) else {
+            let reason = copyError ?? coordinationError
+            NSLog("Rustudio import failed for %@: %@", url.lastPathComponent, reason?.localizedDescription ?? "provider returned no local data")
+            return nil
+        }
+        return destination.path
     }
 
     func showKeyboard() {
@@ -458,26 +511,97 @@ private final class RustudioIosBridge: NSObject {
 
             let allowMulti = (mode == 1)
             let isFolder = (mode == 2)
+            let requestedExtensions = Set(extensionsCsv.split(separator: ",").map {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            }.filter { !$0.isEmpty && $0 != "*" })
+            let robloxExtensions: Set<String> = ["rbxl", "rbxlx", "rbxm", "rbxmx"]
+            let isRobloxDocumentPicker = !requestedExtensions.isEmpty && !requestedExtensions.isDisjoint(with: robloxExtensions)
             let types: [UTType] = isFolder ? [.folder] : self.contentTypes(from: extensionsCsv)
-            let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: false)
-            picker.allowsMultipleSelection = allowMulti
 
-            let coord = DocumentPickerCoordinator { [weak self] urls in
-                guard let self else {
-                    sem.signal()
-                    return
+            if mode == 0 && !isFolder && isRobloxDocumentPicker {
+                let browser = RustudioLocalFilesViewController(
+                    files: self.localRobloxFiles(extensions: requestedExtensions),
+                    title: title.isEmpty ? "Open Roblox File" : title
+                )
+                let navigation = UINavigationController(rootViewController: browser)
+                navigation.modalPresentationStyle = .formSheet
+                browser.onPick = { [weak navigation] url in
+                    guard let navigation else { sem.signal(); return }
+                    navigation.dismiss(animated: true) {
+                        resultPaths = [url.path]
+                        sem.signal()
+                    }
                 }
-                resultPaths = urls.map { self.retainScopedURL($0) }
-                self.activePickerDelegate = nil
-                sem.signal()
+                browser.onCancel = { [weak navigation] in
+                    navigation?.dismiss(animated: true) { sem.signal() }
+                }
+                browser.onBrowse = { [weak self, weak browser, weak navigation] in
+                    guard let self, let browser, let navigation else { return }
+                    self.presentExternalDocumentPicker(from: browser, types: types, allowMultiple: false) { urls in
+                        guard !urls.isEmpty else { return }
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            let imported = urls.compactMap { self.importPickedURL($0) }
+                            DispatchQueue.main.async {
+                                guard !imported.isEmpty else { browser.showImportError(); return }
+                                navigation.dismiss(animated: true) {
+                                    resultPaths = imported
+                                    sem.signal()
+                                }
+                            }
+                        }
+                    }
+                }
+                presenter.present(navigation, animated: true)
+                return
             }
-            self.activePickerDelegate = coord
-            picker.delegate = coord
-            presenter.present(picker, animated: true)
+
+            if isFolder {
+                let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: false)
+                picker.allowsMultipleSelection = false
+                picker.shouldShowFileExtensions = true
+                if let docs = self.documentsURL() { picker.directoryURL = docs }
+                let coord = DocumentPickerCoordinator { [weak self] urls in
+                    guard let self else { sem.signal(); return }
+                    self.activePickerDelegate = nil
+                    if let dir = urls.first { resultPaths = [self.retainScopedURL(dir)] }
+                    sem.signal()
+                }
+                self.activePickerDelegate = coord
+                picker.delegate = coord
+                presenter.present(picker, animated: true)
+                return
+            }
+
+            self.presentExternalDocumentPicker(from: presenter, types: types, allowMultiple: allowMulti) { urls in
+                guard !urls.isEmpty else { sem.signal(); return }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    resultPaths = urls.compactMap { self.importPickedURL($0) }
+                    sem.signal()
+                }
+            }
         }
 
         sem.wait()
         return resultPaths.isEmpty ? nil : resultPaths.joined(separator: "\n")
+    }
+
+    private func presentExternalDocumentPicker(
+        from presenter: UIViewController,
+        types: [UTType],
+        allowMultiple: Bool,
+        completion: @escaping ([URL]) -> Void
+    ) {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+        picker.allowsMultipleSelection = allowMultiple
+        picker.shouldShowFileExtensions = true
+        if let docs = documentsURL() { picker.directoryURL = docs }
+        let coord = DocumentPickerCoordinator { [weak self] urls in
+            self?.activePickerDelegate = nil
+            completion(urls)
+        }
+        activePickerDelegate = coord
+        picker.delegate = coord
+        presenter.present(picker, animated: true)
     }
 
     private func presentSaveDialog(
@@ -546,20 +670,85 @@ private final class RustudioIosBridge: NSObject {
             return [.item]
         }
         var out: [UTType] = []
+        var allowAnyDocument = false
         for ext in exts {
-            if let ut = UTType(filenameExtension: ext) {
-                if !out.contains(ut) {
-                    out.append(ut)
-                }
-            } else {
-                // Unknown custom extensions (e.g. .rbxl/.rsaddon): allow generic data so Files doesn't grey them out.
-                if !out.contains(.data) {
-                    out.append(.data)
-                }
+            let declared: UTType?
+            switch ext {
+            case "rbxl", "rbxlx": declared = UTType("com.Roblox.RobloxStudio-document")
+            case "rbxm", "rbxmx": declared = UTType("io.github.rippelz.rustudio.model")
+            default: declared = nil
             }
+            let resolved = declared ?? UTType(filenameExtension: ext, conformingTo: .data)
+            if let resolved, !out.contains(resolved) { out.append(resolved) }
+            else if resolved == nil { allowAnyDocument = true }
         }
+        let robloxExtensions: Set<String> = ["rbxl", "rbxlx", "rbxm", "rbxmx"]
+        let isRobloxRequest = !exts.isEmpty && !Set(exts).isDisjoint(with: robloxExtensions)
+        if (isRobloxRequest || allowAnyDocument) && !out.contains(.item) { out.append(.item) }
         return out.isEmpty ? [.item] : out
     }
+}
+
+private final class RustudioLocalFilesViewController: UITableViewController {
+    private let files: [URL]
+    var onPick: ((URL) -> Void)?
+    var onBrowse: (() -> Void)?
+    var onCancel: (() -> Void)?
+
+    init(files: [URL], title: String) {
+        self.files = files
+        super.init(style: .insetGrouped)
+        self.title = title
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        tableView.register(UITableViewCell.self, forCellReuseIdentifier: "RobloxFile")
+        navigationItem.leftBarButtonItem = UIBarButtonItem(barButtonSystemItem: .cancel, target: self, action: #selector(cancelTapped))
+        navigationItem.rightBarButtonItem = UIBarButtonItem(title: "Browse Files…", style: .done, target: self, action: #selector(browseTapped))
+        if files.isEmpty {
+            let message = UILabel()
+            message.text = "No Roblox files are saved in Rustudio yet.\n\nTap Browse Files to open iCloud Drive, Downloads, or On My iPhone."
+            message.textAlignment = .center
+            message.numberOfLines = 0
+            message.textColor = .secondaryLabel
+            message.font = .preferredFont(forTextStyle: .body)
+            message.accessibilityIdentifier = "rustudio.emptyFilesMessage"
+            tableView.backgroundView = message
+        }
+        navigationController?.navigationBar.prefersLargeTitles = false
+    }
+
+    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { files.count }
+
+    override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        let cell = tableView.dequeueReusableCell(withIdentifier: "RobloxFile", for: indexPath)
+        let url = files[indexPath.row]
+        var content = cell.defaultContentConfiguration()
+        content.text = url.lastPathComponent
+        content.secondaryText = url.deletingLastPathComponent().lastPathComponent == "Imported" ? "Imported into Rustudio" : "On My iPhone · Rustudio"
+        content.image = UIImage(systemName: ["rbxm", "rbxmx"].contains(url.pathExtension.lowercased()) ? "shippingbox" : "doc.text")
+        cell.contentConfiguration = content
+        cell.accessoryType = .disclosureIndicator
+        return cell
+    }
+
+    override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        onPick?(files[indexPath.row])
+    }
+
+    func showImportError() {
+        let alert = UIAlertController(title: "Couldn’t Import File", message: "The Files provider did not give Rustudio a readable local copy. Download the file in Files first, then choose it again.", preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        present(alert, animated: true)
+    }
+
+    @objc private func browseTapped() { onBrowse?() }
+    @objc private func cancelTapped() { onCancel?() }
 }
 
 private final class DocumentPickerCoordinator: NSObject, UIDocumentPickerDelegate {

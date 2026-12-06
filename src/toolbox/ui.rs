@@ -1332,8 +1332,11 @@ impl Editor {
             if installed {
                 return ("Installed".into(), false);
             }
-            let owned = self.toolbox.owned.get(&a.id).copied().unwrap_or(false);
-            return (if owned || !a.price.is_free() && a.price != Price::Unknown { if owned { "Install".into() } else { format!("Buy {}", a.price.label(false)) } } else { "Get".into() }, true);
+            return super::model::plugin_button_state(
+                a.price,
+                self.toolbox.owned.get(&a.id).copied(),
+                self.toolbox.owned_pending.contains(&a.id),
+            );
         }
         if let Price::Cents(_) = a.price {
             if !self.toolbox.owned.get(&a.id).copied().unwrap_or(false) {

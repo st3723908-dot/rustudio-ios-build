@@ -25,7 +25,7 @@ pub mod preview;
 pub mod thumbs;
 pub mod ui;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -132,7 +132,7 @@ pub enum Msg {
     Groups(Result<Vec<(u64, String)>, Failure>),
     Details(Vec<u64>, Vec<Asset>),
     Favorites { id: u64, count: Option<u64>, mine: Option<bool> },
-    Owned { id: u64, owned: bool },
+    Owned { id: u64, user_id: u64, result: Result<bool, Failure> },
     Acquired { id: u64, result: Result<bool, Failure> },
     Insert(Result<insert::Ready, (u64, u64, Failure)>),
     PreviewModel { id: u64, result: Result<rbx_dom_weak::WeakDom, Failure> },
@@ -369,7 +369,10 @@ pub struct Toolbox {
     pub suggest_replied: bool,
     pub groups: Option<Result<Vec<(u64, String)>, Failure>>,
     pub favorites: HashMap<u64, (Option<u64>, Option<bool>)>,
+    /// Confirmed Roblox ownership for the current signed-in account.
     pub owned: HashMap<u64, bool>,
+    /// Requests in flight; pending is never interpreted as not owned.
+    pub owned_pending: HashSet<u64>,
     /// Ids details were asked for and Roblox didn't return.
     pub missing: std::collections::HashSet<u64>,
     pub inserts: Vec<InsertJob>,
@@ -418,6 +421,7 @@ impl Default for Toolbox {
             groups: None,
             favorites: HashMap::new(),
             owned: HashMap::new(),
+            owned_pending: HashSet::new(),
             missing: Default::default(),
             inserts: Vec::new(),
             next_job: 1,
@@ -499,6 +503,7 @@ impl Toolbox {
         self.lists.clear();
         self.groups = None;
         self.owned.clear();
+        self.owned_pending.clear();
         self.reask_suggestions();
     }
 
@@ -520,6 +525,8 @@ impl Toolbox {
         self.pool.set_http(h.clone());
         self.thumbs.set_http(h);
         self.lists.clear();
+        self.owned.clear();
+        self.owned_pending.clear();
         self.reask_suggestions();
     }
 
@@ -707,15 +714,16 @@ impl Toolbox {
     }
 
     pub fn want_owned(&mut self, id: u64) {
-        if self.owned.contains_key(&id) || !self.signed_in {
+        if !self.signed_in || self.owned.contains_key(&id) || !self.owned_pending.insert(id) {
             return;
         }
-        self.owned.insert(id, false);
+        // Do not seed the cache with false: pending is not confirmed non-ownership.
+        let user_id = self.user_id;
         #[cfg(not(target_arch = "wasm32"))]
-        self.pool.run(move |h| api::owns(h, id).ok().map(|owned| Msg::Owned { id, owned }));
+        self.pool.run(move |h| Some(Msg::Owned { id, user_id, result: api::owns(h, id) }));
         #[cfg(target_arch = "wasm32")]
         self.pool.spawn_web(move |h| async move {
-            api::owns_async(&h, id).await.ok().map(|owned| Msg::Owned { id, owned })
+            Some(Msg::Owned { id, user_id, result: api::owns_async(&h, id).await })
         });
     }
 
@@ -902,8 +910,17 @@ impl Toolbox {
                 Msg::Favorites { id, count, mine } => {
                     self.favorites.insert(id, (count, mine));
                 }
-                Msg::Owned { id, owned } => {
-                    self.owned.insert(id, owned);
+                Msg::Owned { id, user_id, result } => {
+                    if self.signed_in && self.user_id == user_id {
+                        self.owned_pending.remove(&id);
+                        match result {
+                            Ok(owned) => { self.owned.insert(id, owned); }
+                            Err(e) => {
+                                self.owned.remove(&id);
+                                self.log.push((true, format!("Toolbox: couldn't check ownership of plugin {id}: {}", e.describe())));
+                            }
+                        }
+                    }
                 }
                 Msg::Acquired { id, result } => match result {
                     Ok(_) => {

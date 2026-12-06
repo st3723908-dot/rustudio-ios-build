@@ -469,13 +469,17 @@ impl Editor {
             self.warn("Sign in to install plugins.");
             return;
         }
-        let owned = self.toolbox.owned.get(&asset.id).copied().unwrap_or(false);
-        if !owned && !asset.price.is_free() && asset.price != super::model::Price::Unknown {
-            self.toolbox.ask = Some(Ask::Paid { asset });
+        let Some(owned) = self.toolbox.owned.get(&asset.id).copied() else {
+            self.toolbox.want_owned(asset.id);
+            self.info(format!("Checking whether you already own plugin {}…", asset.name));
             return;
-        }
+        };
         if !owned {
-            self.toolbox.ask = Some(Ask::GetPlugin { asset });
+            match asset.price {
+                super::model::Price::Cents(_) => self.toolbox.ask = Some(Ask::Paid { asset }),
+                super::model::Price::Free | super::model::Price::Unknown => self.toolbox.ask = Some(Ask::GetPlugin { asset }),
+                super::model::Price::OffSale => self.warn("This plugin is not currently available in the Creator Store."),
+            }
             return;
         }
         let client = self.game.account.shared_client();
@@ -492,7 +496,6 @@ impl Editor {
         if let Some(a) = &a {
             let kind = Kind::from_asset_type(a.type_id);
             if kind == Some(Kind::Plugin) {
-                self.toolbox.want_owned(id);
                 self.toolbox_install_plugin(a.clone());
                 return None;
             }

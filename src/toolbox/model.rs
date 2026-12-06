@@ -33,6 +33,23 @@ impl Price {
     }
 }
 
+/// Use confirmed historical ownership when choosing an action for a plugin.
+/// A price change does not revoke a plugin that Roblox says the account owns.
+pub fn plugin_button_state(price: Price, owned: Option<bool>, checking: bool) -> (String, bool) {
+    if checking && owned.is_none() {
+        return ("Checking ownership…".into(), false);
+    }
+    match owned {
+        Some(true) => ("Install".into(), true),
+        Some(false) => match price {
+            Price::Cents(_) => (format!("Buy {}", price.label(false)), true),
+            Price::OffSale => ("Unavailable".into(), false),
+            Price::Free | Price::Unknown => ("Get".into(), true),
+        },
+        None => ("Check ownership".into(), true),
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Creator {
     pub id: u64,
@@ -645,4 +662,14 @@ mod tests {
         assert_eq!(priced.assets[0].price, Price::Cents(299));
         assert!(priced.assets.iter().all(|a| matches!(a.price, Price::Cents(_))));
     }
+    #[test]
+    fn plugin_button_uses_confirmed_ownership_not_current_price() {
+        assert_eq!(plugin_button_state(Price::Cents(499), Some(true), false), ("Install".into(), true));
+        assert_eq!(plugin_button_state(Price::Cents(499), Some(false), false), ("Buy $4.99".into(), true));
+        assert_eq!(plugin_button_state(Price::Free, Some(false), false), ("Get".into(), true));
+        assert_eq!(plugin_button_state(Price::OffSale, Some(false), false), ("Unavailable".into(), false));
+        assert_eq!(plugin_button_state(Price::Cents(499), None, true), ("Checking ownership…".into(), false));
+        assert_eq!(plugin_button_state(Price::Cents(499), None, false), ("Check ownership".into(), true));
+    }
+
 }
