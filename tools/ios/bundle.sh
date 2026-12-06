@@ -38,7 +38,7 @@ fi
 rustup target add "$TARGET" >/dev/null 2>&1 || true
 
 # Build the Rust static library for iOS.
-cargo build -p rustudio-ios --release --locked --target "$TARGET"
+cargo build -p rustudio-ios --release --target "$TARGET"
 
 OUT="$ROOT/target/ios"
 STAGE="$OUT/stage"
