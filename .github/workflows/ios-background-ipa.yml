@@ -14,7 +14,7 @@ concurrency:
 
 env:
   CARGO_INCREMENTAL: 0
-  IOS_BUILD_NUMBER: 27
+  IOS_BUILD_NUMBER: 28
 
 jobs:
   ios-background-ipa:
@@ -45,8 +45,9 @@ jobs:
           BUILD=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$TMP_PLIST")
           rm -f "$TMP_PLIST"
           test "$VERSION" = "0.10.2"
-          test "$BUILD" = "27"
-          echo "Verified $VERSION build $BUILD: $IPA"
+          test "$BUILD" = "28"
+          plutil -extract BGTaskSchedulerPermittedIdentifiers xml1 -o - "$TMP_PLIST" | grep -q 'io.github.rippelz.rustudio.continued-run'
+          echo "Verified $VERSION build $BUILD with continued-processing identifier: $IPA"
       - uses: actions/upload-artifact@v4
         with:
           name: rustudio-0.10.2-background-ios-ipa
