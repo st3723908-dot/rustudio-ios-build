@@ -43,11 +43,14 @@ jobs:
           grep -q 'CollaborationInvitePrefs' src/start_page.rs
           grep -q 'owner_type == CreatorKind::User && hit.is_friend' src/collaborate_ui.rs
           grep -q 'entry.can_grant(action)' src/collaborate_ui.rs
+          grep -q 'restrict_user_edit_permissions' crates/rustudio-account/src/collaborators.rs
           grep -q 'resolve_place_avatar_rig' crates/rustudio-player/src/play.rs
           grep -q 'doc.avatar_type()' src/cloud_ui.rs
 
-      - name: Test collaborator permission and avatar rig regressions
+      - name: Format and test collaboration / avatar regressions
         run: |
+          cargo fmt --all -- --check
+          cargo test -p rustudio-account --lib individual_user_edit_requires_friendship_and_user_owned_experience
           cargo test -p rustudio --lib new_collaborator_edit_is_limited_to_friends_of_user_owned_experiences
           cargo test -p rustudio --lib group_owned_experiences_do_not_grant_edit_to_individual_users
           cargo test -p rustudio-player --lib place_avatar_rig_tests
