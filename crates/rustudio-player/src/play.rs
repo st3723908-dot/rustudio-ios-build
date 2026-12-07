@@ -2273,6 +2273,8 @@ impl Game {
             client_slots,
             ..PlaySession::new(mode, saved_doc, self.cam.clone(), saved_sel)
         });
+        #[cfg(target_os = "ios")]
+        rustudio_core::ios_ffi::begin_run_session();
         self.add_chat_stub();
         // The menu's settings from earlier playtests (volume, camera
         // sensitivity, inverted): onto the mixer now, and onto the client's
@@ -3007,6 +3009,10 @@ impl Game {
     pub fn stop_play(&mut self, host: &mut dyn GameHost) {
         #[cfg(target_arch = "wasm32")]
         crate::game_view::web_release_any_pointer_lock();
+        if self.play.is_some() {
+            #[cfg(target_os = "ios")]
+            rustudio_core::ios_ffi::end_run_session();
+        }
         // (a teleport ends this session to start the destination's)
         let teleporting = self.teleport_to.is_some() || std::mem::take(&mut self.quiet_stop);
         if teleporting {
