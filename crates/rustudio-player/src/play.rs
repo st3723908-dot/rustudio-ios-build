@@ -174,6 +174,26 @@ impl RigSource {
     }
 }
 
+/// Resolves the next character's rig without allowing the signed-in avatar to
+/// override an explicit place-level R6/R15 setting.
+fn choose_rig(
+    picker: Option<RigType>,
+    place: Option<RigType>,
+    avatar_r15: Option<bool>,
+    default: RigType,
+) -> (RigType, RigSource) {
+    if let Some(rig) = picker {
+        return (rig, RigSource::Picker);
+    }
+    if let Some(rig) = place {
+        return (rig, RigSource::Place);
+    }
+    if let Some(r15) = avatar_r15 {
+        return (if r15 { RigType::R15 } else { RigType::R6 }, RigSource::Avatar);
+    }
+    (default, RigSource::Default)
+}
+
 /// One side's runtime and (while not entered) its World.
 pub struct SideState {
     pub runtime: Runtime,
@@ -4670,27 +4690,20 @@ impl Game {
     }
 
     /// Which rig the next character gets and which input decided it: the
-    /// picker when it names one (an explicit choice wins), else the place's
-    /// avatar setting, else the signed-in avatar, else the default (R15).
+    /// explicit test picker, then the place's avatar setting, then the signed-in
+    /// avatar (only for Player Choice / unset places), then the default (R15).
     pub fn rig_choice(&self) -> (RigType, RigSource) {
-        if let Some(r) = self.play_rig {
-            return (r, RigSource::Picker);
-        }
-        if let Some(r) = self.place_rig() {
-            return (r, RigSource::Place);
-        }
-        if let Some(a) = self.account.avatar() {
-            return (
-                if a.r15 { RigType::R15 } else { RigType::R6 },
-                RigSource::Avatar,
-            );
-        }
-        let def = if mech::DEFAULT_RIG_R15 {
+        let default = if mech::DEFAULT_RIG_R15 {
             RigType::R15
         } else {
             RigType::R6
         };
-        (def, RigSource::Default)
+        choose_rig(
+            self.play_rig,
+            self.place_rig(),
+            self.account.avatar().map(|avatar| avatar.r15),
+            default,
+        )
     }
 
     /// Rig type, colours and scales for the next character: the rig from
@@ -11451,3 +11464,37 @@ mod autoplay_sound_tests {
         assert_eq!(game.doc.dom.descendants().count(), before_dom);
     }
 }
+
+#[cfg(test)]
+mod avatar_rig_precedence_regression_tests {
+    use super::{choose_rig, RigSource, RigType};
+
+    #[test]
+    fn explicit_r15_place_setting_wins_over_signed_in_r6_avatar() {
+        assert_eq!(
+            choose_rig(None, Some(RigType::R15), Some(false), RigType::R15),
+            (RigType::R15, RigSource::Place)
+        );
+    }
+
+    #[test]
+    fn explicit_r6_place_setting_wins_over_signed_in_r15_avatar() {
+        assert_eq!(
+            choose_rig(None, Some(RigType::R6), Some(true), RigType::R15),
+            (RigType::R6, RigSource::Place)
+        );
+    }
+
+    #[test]
+    fn player_choice_uses_signed_in_avatar_only_as_fallback() {
+        assert_eq!(
+            choose_rig(None, None, Some(false), RigType::R15),
+            (RigType::R6, RigSource::Avatar)
+        );
+        assert_eq!(
+            choose_rig(None, None, Some(true), RigType::R15),
+            (RigType::R15, RigSource::Avatar)
+        );
+    }
+}
+
