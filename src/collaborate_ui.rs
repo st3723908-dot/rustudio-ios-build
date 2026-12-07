@@ -17,7 +17,7 @@ use egui::{
     Align, Align2, Color32, FontId, Id, Layout, Margin, Order, Pos2, Rect, RichText,
     Sense, Stroke, StrokeKind, TextureHandle, Vec2,
 };
-use rustudio_account::cloud::CloudOrigin;
+use rustudio_account::cloud::{CloudOrigin, CreatorKind};
 use rustudio_account::collaborators::{
     CollaborateSnapshot, CollaboratorAction, CollaboratorEntry, CollaboratorSearchHit,
     PermissionChange, SubjectKey, SubjectType,
@@ -79,12 +79,13 @@ impl PendingEdits {
         self.actions.get(&entry.key()).copied().unwrap_or(entry.action)
     }
 
-    pub fn add_hit(&mut self, baseline: &[CollaboratorEntry], hit: &CollaboratorSearchHit) {
+    pub fn add_hit(
+        &mut self,
+        baseline: &[CollaboratorEntry],
+        hit: &CollaboratorSearchHit,
+        owner_type: CreatorKind,
+    ) {
         let key = hit.key();
-        let default_action = match hit.subject_type {
-            SubjectType::Group => CollaboratorAction::Play,
-            _ => CollaboratorAction::Edit,
-        };
         if let Some(existing) = baseline.iter().find(|e| e.key() == key) {
             if self.effective_action(existing) == CollaboratorAction::NoAccess {
                 self.actions.remove(&key);
@@ -94,15 +95,21 @@ impl PendingEdits {
         if self.added.iter().any(|e| e.key() == key) {
             return;
         }
-        let allowed_actions = match hit.subject_type {
-            SubjectType::Group => vec![CollaboratorAction::Play],
-            _ => vec![CollaboratorAction::Play, CollaboratorAction::Edit],
+        // Roblox only grants Edit to friends on user-owned experiences.
+        // Individual users and groups on group-owned experiences are Play-only;
+        // offering Edit here produces HTTP 400 from permissions_batched.
+        let allowed_actions = match (owner_type, hit.subject_type, hit.is_friend) {
+            (CreatorKind::User, SubjectType::User, true) => {
+                vec![CollaboratorAction::Play, CollaboratorAction::Edit]
+            }
+            _ => vec![CollaboratorAction::Play],
         };
-        let action = if allowed_actions.contains(&default_action) {
-            default_action
+        let default_action = if allowed_actions.contains(&CollaboratorAction::Edit) {
+            CollaboratorAction::Edit
         } else {
-            allowed_actions.first().copied().unwrap_or(CollaboratorAction::Play)
+            CollaboratorAction::Play
         };
+        let action = default_action;
         self.added.push(CollaboratorEntry {
             subject_type: hit.subject_type,
             subject_id: hit.subject_id,
@@ -125,7 +132,7 @@ impl PendingEdits {
         action: CollaboratorAction,
     ) {
         if let Some(existing) = baseline.iter().find(|e| e.key() == key) {
-            if existing.is_owner {
+            if existing.is_owner || (action != CollaboratorAction::NoAccess && !existing.can_grant(action)) {
                 return;
             }
             if action == existing.action {
@@ -138,7 +145,9 @@ impl PendingEdits {
         if action == CollaboratorAction::NoAccess {
             self.added.retain(|e| e.key() != key);
         } else if let Some(entry) = self.added.iter_mut().find(|e| e.key() == key) {
-            entry.action = action;
+            if entry.allowed_actions.contains(&action) {
+                entry.action = action;
+            }
         }
     }
 
@@ -1537,7 +1546,7 @@ impl Editor {
         if let Some(hit) = picked {
             self.collaborate
                 .pending
-                .add_hit(&snap.collaborators, &hit);
+                .add_hit(&snap.collaborators, &hit, snap.owner_type);
             self.collaborate.search_query.clear();
             self.collaborate.search_results.clear();
             self.collaborate.search_sent_query.clear();
@@ -1987,7 +1996,11 @@ mod tests {
         let mut pending = PendingEdits::default();
         assert!(pending.is_empty(&baseline));
 
-        pending.add_hit(&baseline, &hit(SubjectType::User, 30, "Charlie", "Chuck", true));
+        pending.add_hit(
+            &baseline,
+            &hit(SubjectType::User, 30, "Charlie", "Chuck", true),
+            CreatorKind::User,
+        );
         pending.set_action(
             &baseline,
             SubjectKey { kind: SubjectType::User, id: 10 },
@@ -2049,6 +2062,44 @@ mod tests {
         );
         assert!(pending.is_empty(&baseline));
         assert_eq!(pending.dirty_count(&baseline), 0);
+    }
+
+    #[test]
+    fn new_collaborator_permissions_follow_roblox_friend_and_creator_rules() {
+        let baseline: Vec<CollaboratorEntry> = Vec::new();
+        let mut pending = PendingEdits::default();
+
+        let stranger = hit(SubjectType::User, 40, "stranger", "Stranger", false);
+        pending.add_hit(&baseline, &stranger, CreatorKind::User);
+        assert_eq!(pending.added[0].action, CollaboratorAction::Play);
+        assert_eq!(pending.added[0].allowed_actions, vec![CollaboratorAction::Play]);
+
+        // A UI or stale selection cannot stage Edit when Roblox would reject it.
+        let stranger_key = pending.added[0].key();
+        pending.set_action(&baseline, stranger_key, CollaboratorAction::Edit);
+        assert_eq!(pending.added[0].action, CollaboratorAction::Play);
+
+        pending.clear();
+        let friend = hit(SubjectType::User, 41, "friend", "Friend", true);
+        pending.add_hit(&baseline, &friend, CreatorKind::User);
+        assert_eq!(pending.added[0].action, CollaboratorAction::Edit);
+        assert_eq!(
+            pending.added[0].allowed_actions,
+            vec![CollaboratorAction::Play, CollaboratorAction::Edit]
+        );
+
+        // Group-owned experiences only allow individual user collaborators Play.
+        pending.clear();
+        pending.add_hit(&baseline, &friend, CreatorKind::Group);
+        assert_eq!(pending.added[0].action, CollaboratorAction::Play);
+        assert_eq!(pending.added[0].allowed_actions, vec![CollaboratorAction::Play]);
+
+        // Adding a group to a user-owned experience is Play-only as well.
+        pending.clear();
+        let group = hit(SubjectType::Group, 42, "builders", "Builders", false);
+        pending.add_hit(&baseline, &group, CreatorKind::User);
+        assert_eq!(pending.added[0].action, CollaboratorAction::Play);
+        assert_eq!(pending.added[0].allowed_actions, vec![CollaboratorAction::Play]);
     }
 
     #[test]
