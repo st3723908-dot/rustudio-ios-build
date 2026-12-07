@@ -415,9 +415,14 @@ mod tests {
             ..Default::default()
         };
         ts.process_with_dt(&mut raw, 0.016, |_| true);
+        let mut raw = egui::RawInput {
+            events: vec![ptr_btn(false, 80.0, 170.0)],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
 
-        // Simulate an OS that dropped both the pointer-up and TouchEnd.
-        // The same TouchId may be reused by the next physical gesture.
+        // The pointer-up arrived, but the OS dropped TouchEnd. The same
+        // TouchId may be reused by the next physical gesture.
         let mut raw = egui::RawInput {
             events: vec![touch(9, TouchPhase::Start, 260.0, 220.0)],
             ..Default::default()
