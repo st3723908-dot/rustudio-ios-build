@@ -241,12 +241,9 @@ private final class RustudioIosBridge: NSObject {
             // background-time extension.
             request.strategy = .fail
             do {
+                // Submission only queues the request. The OS grants the
+                // continued-processing time only when it invokes the handler.
                 try BGTaskScheduler.shared.submit(request)
-                lock.lock()
-                if runSessionActive {
-                    continuedRunTaskActive = true
-                }
-                lock.unlock()
             } catch {
                 NSLog("Rustudio: continued background session unavailable: %@", error.localizedDescription)
             }
