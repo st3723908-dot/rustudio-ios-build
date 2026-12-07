@@ -307,25 +307,25 @@ impl CloudApi {
             .filter(|s| !s.is_empty())
             .unwrap_or_default();
 
-        // If origin didn't supply creator info, fetch it from develop v1.
-        if owner_id == 0 {
-            let meta_url = format!("{}/v1/universes/{universe_id}", self.ep.develop);
-            if let Ok(v) = self.get_json(&meta_url, "universe metadata") {
-                if let Some(cid) = parse_u64_field(&v, "creatorTargetId") {
-                    owner_id = cid;
-                }
-                if let Some(ct) = v.get("creatorType").and_then(Value::as_str) {
-                    owner_type = if ct.eq_ignore_ascii_case("Group") {
-                        CreatorKind::Group
-                    } else {
-                        CreatorKind::User
-                    };
-                }
-                if owner_name.is_empty() {
-                    if let Some(cn) = v.get("creatorName").and_then(Value::as_str) {
-                        owner_name = cn.to_string();
-                    }
-                }
+        // The origin may come from an old local cache. Always refresh the
+        // universe owner before choosing which collaborator permissions can be
+        // granted: a game transferred to a group must not keep the cached
+        // "User" owner type, or Edit grants to individuals are rejected by
+        // Roblox with HTTP 400 ("This permission cannot be granted to this subject").
+        let meta_url = format!("{}/v1/universes/{universe_id}", self.ep.develop);
+        if let Ok(v) = self.get_json(&meta_url, "universe metadata") {
+            if let Some(cid) = parse_u64_field(&v, "creatorTargetId").filter(|id| *id > 0) {
+                owner_id = cid;
+            }
+            if let Some(ct) = v.get("creatorType").and_then(Value::as_str) {
+                owner_type = if ct.eq_ignore_ascii_case("Group") {
+                    CreatorKind::Group
+                } else {
+                    CreatorKind::User
+                };
+            }
+            if let Some(cn) = v.get("creatorName").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                owner_name = cn.to_string();
             }
         }
         if owner_name.is_empty() {
@@ -508,6 +508,10 @@ impl CloudApi {
         }
 
         // Sort collaborators cleanly: owner first, then users, groups, rolesets alphabetically.
+        restrict_user_edit_permissions(owner_type, &mut collaborators, &friends);
+        // Apply the same owner/friend permission restrictions as native builds.
+        // The browser implementation must not offer an Edit grant that the
+        // native implementation correctly hides.
         restrict_user_edit_permissions(owner_type, &mut collaborators, &friends);
         collaborators.sort_by(|a, b| {
             b.is_owner
@@ -818,24 +822,22 @@ impl CloudApi {
             .filter(|s| !s.is_empty())
             .unwrap_or_default();
 
-        if owner_id == 0 {
-            let meta_url = format!("{}/v1/universes/{universe_id}", self.ep.develop);
-            if let Ok(v) = self.get_json(&meta_url, "universe metadata").await {
-                if let Some(cid) = parse_u64_field(&v, "creatorTargetId") {
-                    owner_id = cid;
-                }
-                if let Some(ct) = v.get("creatorType").and_then(Value::as_str) {
-                    owner_type = if ct.eq_ignore_ascii_case("Group") {
-                        CreatorKind::Group
-                    } else {
-                        CreatorKind::User
-                    };
-                }
-                if owner_name.is_empty() {
-                    if let Some(cn) = v.get("creatorName").and_then(Value::as_str) {
-                        owner_name = cn.to_string();
-                    }
-                }
+        // Match native behavior: cached CloudOrigin owner information can
+        // become stale after a transfer between a user and a group.
+        let meta_url = format!("{}/v1/universes/{universe_id}", self.ep.develop);
+        if let Ok(v) = self.get_json(&meta_url, "universe metadata").await {
+            if let Some(cid) = parse_u64_field(&v, "creatorTargetId").filter(|id| *id > 0) {
+                owner_id = cid;
+            }
+            if let Some(ct) = v.get("creatorType").and_then(Value::as_str) {
+                owner_type = if ct.eq_ignore_ascii_case("Group") {
+                    CreatorKind::Group
+                } else {
+                    CreatorKind::User
+                };
+            }
+            if let Some(cn) = v.get("creatorName").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                owner_name = cn.to_string();
             }
         }
         if owner_name.is_empty() {
@@ -1008,6 +1010,8 @@ impl CloudApi {
             }
         }
 
+        // Keep browser permission choices consistent with native builds.
+        restrict_user_edit_permissions(owner_type, &mut collaborators, &friends);
         collaborators.sort_by(|a, b| {
             b.is_owner
                 .cmp(&a.is_owner)
@@ -1408,6 +1412,75 @@ mod tests {
         let non_owner_snap = api.fetch_collaborators(3735, Some(&origin), Some(202)).unwrap();
         assert!(!non_owner_snap.can_manage, "non-owner Edit collaborator must be read-only");
         assert!(non_owner_snap.friends.is_empty());
+    }
+
+    #[test]
+    fn collaborator_edit_permissions_use_current_universe_owner_not_cached_origin() {
+        let mock = MockServer::start(Arc::new(|req: &MockRequest| {
+            match (req.method.as_str(), path_only(&req.path)) {
+                ("GET", "/develop/v1/universes/multiget/teamcreate") => {
+                    MockReply::json(200, r#"{"data":[{"id":3735,"isEnabled":true}]}"#)
+                }
+                ("POST", "/apis/team-create-service/v1/GetCanCollaborate") => {
+                    MockReply::json(200, r#"{"CanCollaborate":true,"Error":"None"}"#)
+                }
+                // The supplied CloudOrigin below intentionally says this is
+                // user-owned. Roblox's current universe metadata says it is
+                // group-owned, as after a game transfer.
+                ("GET", "/develop/v1/universes/3735") => MockReply::json(
+                    200,
+                    r#"{"creatorType":"Group","creatorTargetId":500,"creatorName":"Builders"}"#,
+                ),
+                ("GET", "/groups/v1/groups/500") => {
+                    MockReply::json(200, r#"{"owner":{"userId":101}}"#)
+                },
+                ("GET", "/develop/v1/universes/3735/permissions") => {
+                    MockReply::json(200, r#"{"canManage":true,"canCloudEdit":true}"#)
+                }
+                ("GET", "/develop/v2/universes/3735/permissions") => MockReply::json(
+                    200,
+                    r#"{"data":[
+                        {"userId":202,"userName":"bob","action":"Play","allowedPermissions":"Play,Edit"},
+                        {"rolesetId":900,"rolesetName":"Devs","groupId":500,"groupName":"Builders","rank":200,"action":"Edit","allowedPermissions":"Play,Edit"}
+                    ]}"#,
+                ),
+                ("GET", "/apis/teamcreate/v1/MultiGetUniversesActiveSessionMembers") => {
+                    MockReply::json(200, r#"{"data":[]}"#)
+                },
+                ("GET", "/friends/v1/users/101/friends") => MockReply::json(
+                    200,
+                    r#"{"data":[{"id":202,"name":"bob","displayName":"Bob"}]}"#,
+                ),
+                _ => MockReply::json(404, r#"{"errors":[{"message":"not found"}]}"#),
+            }
+        }))
+        .unwrap();
+
+        let api = CloudApi::new(test_session(), Endpoints::mock(&mock.base), None);
+        let stale_origin = CloudOrigin {
+            universe_id: 3735,
+            creator_id: 101,
+            creator_type: CreatorKind::User,
+            creator_name: "Former owner".into(),
+            ..Default::default()
+        };
+        let snap = api.fetch_collaborators(3735, Some(&stale_origin), Some(101)).unwrap();
+
+        assert_eq!(snap.owner_type, CreatorKind::Group);
+        assert_eq!(snap.owner_id, 500);
+        assert_eq!(snap.owner_name, "Builders");
+        assert!(snap.can_manage, "the current group owner should be allowed to manage collaborators");
+
+        let bob = snap.collaborators.iter()
+            .find(|entry| entry.subject_type == SubjectType::User && entry.subject_id == 202)
+            .expect("individual collaborator should be present");
+        assert_eq!(bob.allowed_actions, vec![CollaboratorAction::Play]);
+        assert!(!bob.can_grant(CollaboratorAction::Edit));
+
+        let developers = snap.collaborators.iter()
+            .find(|entry| entry.subject_type == SubjectType::Roleset && entry.subject_id == 900)
+            .expect("group roleset should be present");
+        assert!(developers.can_grant(CollaboratorAction::Edit));
     }
 
     #[test]
