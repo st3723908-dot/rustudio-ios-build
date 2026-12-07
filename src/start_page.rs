@@ -1658,7 +1658,7 @@ impl Editor {
             _ => {
                 if !searching {
                     if self.fold_header(ui, "invites", "Collaborate", None, touch, todo) {
-                        match shared {
+                        match shared.as_ref() {
                             None => {
                                 ui.horizontal(|ui| {
                                     ui.spinner();
