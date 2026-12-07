@@ -1652,6 +1652,26 @@ impl Editor {
         touch: bool,
         todo: &mut Vec<Do>,
     ) {
+        if !self.game.account.signed_in() {
+            if !searching && self.fold_header(ui, "invites", "Collaborate", None, touch, todo) {
+                if self.game.account.checking() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Checking Roblox sign-in…").color(theme::text_dim()));
+                    });
+                } else {
+                    ui.label(RichText::new("Sign in to see collaboration invitations.").color(theme::text_dim()));
+                    let button = egui::Button::new("Sign In")
+                        .min_size(Vec2::new(0.0, if touch { 36.0 } else { 28.0 }));
+                    if ui.add(button).clicked() {
+                        todo.push(Do::Account);
+                    }
+                }
+                ui.add_space(8.0);
+            }
+            return;
+        }
+
         let shared = self.start.lists.get(&ExperienceSource::Shared).and_then(|p| p.list.clone());
         let all = match &shared {
             Some(Ok(items)) => items,
