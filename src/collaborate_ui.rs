@@ -1702,7 +1702,7 @@ impl Editor {
                     }
                 }
                 if is_new {
-                    sub.push_str(" · Pending");
+                    sub.push_str(" · New · Unsaved");
                 } else if is_modified {
                     sub.push_str(" · Unsaved");
                 } else if is_removing {
