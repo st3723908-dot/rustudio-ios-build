@@ -1,4 +1,6 @@
 import AVFoundation
+import BackgroundTasks
+import CoreFoundation
 import CoreText
 import Darwin
 import Foundation
@@ -31,6 +33,22 @@ private final class RustudioIosBridge: NSObject {
     private var activeScopedURLs: [URL] = []
     private var activePickerDelegate: DocumentPickerCoordinator?
 
+    // A Play/Run session is user-started work. iOS 26+ can continue it through
+    // BGContinuedProcessingTask; older iOS releases get only the short UIKit
+    // background-task grace period.
+    private let continuedRunTaskIdentifier = "io.github.rippelz.rustudio.continued-run"
+    private var runSessionActive = false
+    private var appIsBackgrounded = false
+    private var continuedRunTaskActive = false
+    private var legacyRunTaskActive = false
+    private var legacyRunTask: UIBackgroundTaskIdentifier = .invalid
+    private var runSessionStartedAt: Date?
+    private var lastRunProgressSecond = -1
+    @available(iOS 26.0, *)
+    private var continuedRunTask: BGContinuedProcessingTask?
+    @available(iOS 26.0, *)
+    private var continuedRunTimer: DispatchSourceTimer?
+
     func install() {
         if Thread.isMainThread {
             let pad = UIDevice.current.userInterfaceIdiom == .pad
@@ -39,6 +57,7 @@ private final class RustudioIosBridge: NSObject {
             lock.unlock()
         }
         configureAudioSession()
+        registerContinuedRunTaskIfAvailable()
         installObservers()
         ensureDocumentsDir()
         scanInbox()
@@ -152,6 +171,22 @@ private final class RustudioIosBridge: NSObject {
         }
 
         nc.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.appDidEnterBackground()
+        }
+
+        nc.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.appWillEnterForeground()
+        }
+
+        nc.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
             object: nil,
             queue: .main
@@ -159,6 +194,230 @@ private final class RustudioIosBridge: NSObject {
             self?.configureTextInputTraitsIfNeeded()
             self?.scanInbox()
         }
+    }
+
+    private func registerContinuedRunTaskIfAvailable() {
+        if #available(iOS 26.0, *) {
+            let registered = BGTaskScheduler.shared.register(
+                forTaskWithIdentifier: continuedRunTaskIdentifier,
+                using: nil
+            ) { [weak self] task in
+                guard let self = self, let continued = task as? BGContinuedProcessingTask else {
+                    task.setTaskCompleted(success: false)
+                    return
+                }
+                self.startContinuedRunTask(continued)
+            }
+            if !registered {
+                NSLog("Rustudio: could not register continued game-session task")
+            }
+        }
+    }
+
+    /// Called by the Rust Play/Run session only after the user starts a test.
+    func beginRunSession() {
+        lock.lock()
+        guard !runSessionActive else {
+            lock.unlock()
+            return
+        }
+        runSessionActive = true
+        appIsBackgrounded = false
+        continuedRunTaskActive = false
+        legacyRunTaskActive = false
+        runSessionStartedAt = Date()
+        lastRunProgressSecond = -1
+        lock.unlock()
+
+        if #available(iOS 26.0, *) {
+            let request = BGContinuedProcessingTaskRequest(
+                identifier: continuedRunTaskIdentifier,
+                title: "Rustudio Game Session",
+                subtitle: "Preparing Run/Play simulation"
+            )
+            // Do not leave a delayed task queued for a session that may already
+            // have been stopped; either start now or fall back to UIKit's brief
+            // background-time extension.
+            request.strategy = .fail
+            do {
+                try BGTaskScheduler.shared.submit(request)
+                lock.lock()
+                if runSessionActive {
+                    continuedRunTaskActive = true
+                }
+                lock.unlock()
+            } catch {
+                NSLog("Rustudio: continued background session unavailable: %@", error.localizedDescription)
+            }
+        }
+    }
+
+    func endRunSession() {
+        lock.lock()
+        runSessionActive = false
+        appIsBackgrounded = false
+        continuedRunTaskActive = false
+        let legacyID = legacyRunTask
+        legacyRunTask = .invalid
+        legacyRunTaskActive = false
+        lock.unlock()
+
+        if #available(iOS 26.0, *) {
+            stopContinuedRunTask(success: true)
+        }
+        if legacyID != .invalid {
+            UIApplication.shared.endBackgroundTask(legacyID)
+        }
+    }
+
+    func backgroundRunActive() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return runSessionActive
+            && appIsBackgrounded
+            && (continuedRunTaskActive || legacyRunTaskActive)
+    }
+
+    private func appDidEnterBackground() {
+        lock.lock()
+        appIsBackgrounded = true
+        let shouldBegin = runSessionActive && !legacyRunTaskActive
+        lock.unlock()
+        guard shouldBegin else { return }
+
+        let identifier = UIApplication.shared.beginBackgroundTask(
+            withName: "Rustudio Run/Play simulation"
+        ) { [weak self] in
+            self?.expireLegacyRunTask()
+        }
+
+        guard identifier != .invalid else { return }
+        lock.lock()
+        let keep = runSessionActive && appIsBackgrounded && !legacyRunTaskActive
+        if keep {
+            legacyRunTask = identifier
+            legacyRunTaskActive = true
+        }
+        lock.unlock()
+        if !keep {
+            UIApplication.shared.endBackgroundTask(identifier)
+        }
+    }
+
+    private func expireLegacyRunTask() {
+        lock.lock()
+        let identifier = legacyRunTask
+        legacyRunTask = .invalid
+        legacyRunTaskActive = false
+        lock.unlock()
+        if identifier != .invalid {
+            UIApplication.shared.endBackgroundTask(identifier)
+        }
+    }
+
+    private func appWillEnterForeground() {
+        lock.lock()
+        appIsBackgrounded = false
+        lock.unlock()
+        expireLegacyRunTask()
+    }
+
+    @available(iOS 26.0, *)
+    private func startContinuedRunTask(_ task: BGContinuedProcessingTask) {
+        lock.lock()
+        guard runSessionActive else {
+            lock.unlock()
+            task.setTaskCompleted(success: false)
+            return
+        }
+        continuedRunTask = task
+        continuedRunTaskActive = true
+        let startedAt = runSessionStartedAt ?? Date()
+        lastRunProgressSecond = -1
+        lock.unlock()
+
+        task.expirationHandler = { [weak self, weak task] in
+            guard let self = self, let task = task else { return }
+            self.expireContinuedRunTask(task)
+        }
+
+        task.progress.totalUnitCount = 60
+        task.progress.completedUnitCount = 0
+
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+        timer.schedule(deadline: .now(), repeating: .milliseconds(16), leeway: .milliseconds(4))
+        timer.setEventHandler { [weak self, weak task] in
+            guard let self = self, let task = task else { return }
+
+            self.lock.lock()
+            let active = self.runSessionActive && self.continuedRunTask === task
+            let backgrounded = self.appIsBackgrounded
+            let elapsed = max(0, Int(Date().timeIntervalSince(startedAt)))
+            let reportProgress = active && elapsed != self.lastRunProgressSecond
+            if reportProgress {
+                self.lastRunProgressSecond = elapsed
+            }
+            self.lock.unlock()
+
+            guard active else { return }
+            if backgrounded {
+                // Wake winit's main run loop so its suspended-window path can
+                // advance scripts and physics without issuing Metal commands.
+                CFRunLoopWakeUp(CFRunLoopGetMain())
+            }
+            if reportProgress {
+                let progress = task.progress
+                if progress.completedUnitCount >= progress.totalUnitCount {
+                    progress.totalUnitCount = progress.completedUnitCount + 60
+                }
+                progress.completedUnitCount += 1
+                task.updateTitle(
+                    "Rustudio Game Session",
+                    subtitle: "Run/Play active · \(elapsed)s"
+                )
+            }
+        }
+        timer.resume()
+
+        lock.lock()
+        let keep = runSessionActive && continuedRunTask === task
+        if keep {
+            continuedRunTimer = timer
+        }
+        lock.unlock()
+        if !keep {
+            timer.cancel()
+            task.setTaskCompleted(success: false)
+        }
+    }
+
+    @available(iOS 26.0, *)
+    private func expireContinuedRunTask(_ task: BGContinuedProcessingTask) {
+        lock.lock()
+        guard continuedRunTask === task else {
+            lock.unlock()
+            return
+        }
+        let timer = continuedRunTimer
+        continuedRunTimer = nil
+        continuedRunTask = nil
+        continuedRunTaskActive = false
+        lock.unlock()
+        timer?.cancel()
+        task.setTaskCompleted(success: false)
+    }
+
+    @available(iOS 26.0, *)
+    private func stopContinuedRunTask(success: Bool) {
+        lock.lock()
+        let timer = continuedRunTimer
+        let task = continuedRunTask
+        continuedRunTimer = nil
+        continuedRunTask = nil
+        continuedRunTaskActive = false
+        lock.unlock()
+        timer?.cancel()
+        task?.setTaskCompleted(success: success)
     }
 
     /// Disables iOS autocorrect, auto-capitalization, spellcheck, smart quotes,
@@ -988,6 +1247,21 @@ public func rustudio_ios_fallback_fonts() -> UnsafeMutablePointer<CChar>? {
     }
     tryAdd("/System/Library/Fonts/Core/AppleSymbols.ttf")
     return found.isEmpty ? nil : dupCString(found.joined(separator: "\n"))
+}
+
+@_cdecl("rustudio_ios_begin_run_session")
+public func rustudio_ios_begin_run_session() {
+    RustudioIosBridge.shared.beginRunSession()
+}
+
+@_cdecl("rustudio_ios_end_run_session")
+public func rustudio_ios_end_run_session() {
+    RustudioIosBridge.shared.endRunSession()
+}
+
+@_cdecl("rustudio_ios_background_run_active")
+public func rustudio_ios_background_run_active() -> Bool {
+    RustudioIosBridge.shared.backgroundRunActive()
 }
 
 @_cdecl("rustudio_ios_is_ipad")
