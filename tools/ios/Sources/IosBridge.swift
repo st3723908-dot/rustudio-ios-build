@@ -45,9 +45,16 @@ private final class RustudioIosBridge: NSObject {
     private var runSessionStartedAt: Date?
     private var lastRunProgressSecond = -1
     private var backgroundWakeTimer: DispatchSourceTimer?
+    // Store the iOS 26-only task as AnyObject so the iOS 16 deployment target
+    // does not require an availability annotation on a stored property.
+    private var continuedRunTaskStorage: AnyObject?
+
     @available(iOS 26.0, *)
-    private var continuedRunTask: BGContinuedProcessingTask?
-    @available(iOS 26.0, *)
+    private var continuedRunTask: BGContinuedProcessingTask? {
+        get { continuedRunTaskStorage as? BGContinuedProcessingTask }
+        set { continuedRunTaskStorage = newValue }
+    }
+
     private var continuedProgressTimer: DispatchSourceTimer?
 
     func install() {
