@@ -81,9 +81,15 @@ impl PendingEdits {
 
     pub fn add_hit(&mut self, baseline: &[CollaboratorEntry], hit: &CollaboratorSearchHit) {
         let key = hit.key();
+        // Roblox only permits Edit grants to friends for user-owned
+        // experiences; non-friends and groups should start with Play. Choosing
+        // Edit for a non-friend causes the permissions API to return HTTP 400
+        // ("This permission cannot be granted to this subject").
         let default_action = match hit.subject_type {
             SubjectType::Group => CollaboratorAction::Play,
-            _ => CollaboratorAction::Edit,
+            SubjectType::User if hit.is_friend => CollaboratorAction::Edit,
+            SubjectType::User => CollaboratorAction::Play,
+            SubjectType::Roleset => CollaboratorAction::Play,
         };
         if let Some(existing) = baseline.iter().find(|e| e.key() == key) {
             if self.effective_action(existing) == CollaboratorAction::NoAccess {
@@ -95,8 +101,9 @@ impl PendingEdits {
             return;
         }
         let allowed_actions = match hit.subject_type {
-            SubjectType::Group => vec![CollaboratorAction::Play],
-            _ => vec![CollaboratorAction::Play, CollaboratorAction::Edit],
+            SubjectType::Group | SubjectType::Roleset => vec![CollaboratorAction::Play],
+            SubjectType::User if hit.is_friend => vec![CollaboratorAction::Play, CollaboratorAction::Edit],
+            SubjectType::User => vec![CollaboratorAction::Play],
         };
         let action = if allowed_actions.contains(&default_action) {
             default_action
@@ -2049,6 +2056,28 @@ mod tests {
         );
         assert!(pending.is_empty(&baseline));
         assert_eq!(pending.dirty_count(&baseline), 0);
+    }
+
+    #[test]
+    fn non_friend_and_group_collaborators_default_to_play_only() {
+        let baseline = Vec::new();
+        let mut pending = PendingEdits::default();
+        pending.add_hit(&baseline, &hit(SubjectType::User, 41, "stranger", "Stranger", false));
+        pending.add_hit(&baseline, &hit(SubjectType::Group, 42, "group", "Group", false));
+        assert_eq!(pending.added.len(), 2);
+        assert_eq!(pending.added[0].action, CollaboratorAction::Play);
+        assert_eq!(pending.added[0].allowed_actions, vec![CollaboratorAction::Play]);
+        assert_eq!(pending.added[1].action, CollaboratorAction::Play);
+        assert_eq!(pending.added[1].allowed_actions, vec![CollaboratorAction::Play]);
+    }
+
+    #[test]
+    fn friend_user_collaborator_can_default_to_edit() {
+        let baseline = Vec::new();
+        let mut pending = PendingEdits::default();
+        pending.add_hit(&baseline, &hit(SubjectType::User, 43, "friend", "Friend", true));
+        assert_eq!(pending.added[0].action, CollaboratorAction::Edit);
+        assert_eq!(pending.added[0].allowed_actions, vec![CollaboratorAction::Play, CollaboratorAction::Edit]);
     }
 
     #[test]
