@@ -4524,7 +4524,12 @@ impl RustudioApp {
     /// Fixed-step and harness runs stay frame-driven, so they replay the same.
     fn hidden_interval(&self) -> Option<std::time::Duration> {
         let ed = &self.ed;
-        if rustudio_core::rustudio_settings::performance_value("background") == "pause"
+        let pause_background = rustudio_core::rustudio_settings::performance_value("background") == "pause";
+        // An explicitly started iOS Run/Play session overrides the editor's
+        // hidden-window pause preference while iOS has granted background time.
+        #[cfg(target_os = "ios")]
+        let pause_background = pause_background && !rustudio_core::ios_ffi::background_run_active();
+        if pause_background
             || ed.game.fixed_dt.is_some()
             || ed.harness.run.screenshot.is_some()
             || ed.harness.run.bench.is_some()
