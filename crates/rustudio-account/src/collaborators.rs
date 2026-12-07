@@ -1433,7 +1433,7 @@ mod tests {
                 ),
                 ("GET", "/groups/v1/groups/500") => {
                     MockReply::json(200, r#"{"owner":{"userId":101}}"#)
-                }
+                },
                 ("GET", "/develop/v1/universes/3735/permissions") => {
                     MockReply::json(200, r#"{"canManage":true,"canCloudEdit":true}"#)
                 }
@@ -1446,7 +1446,7 @@ mod tests {
                 ),
                 ("GET", "/apis/teamcreate/v1/MultiGetUniversesActiveSessionMembers") => {
                     MockReply::json(200, r#"{"data":[]}"#)
-                }
+                },
                 ("GET", "/friends/v1/users/101/friends") => MockReply::json(
                     200,
                     r#"{"data":[{"id":202,"name":"bob","displayName":"Bob"}]}"#,
