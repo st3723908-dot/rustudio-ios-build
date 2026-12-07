@@ -1,0 +1,65 @@
+name: Latest Rustudio iOS IPA (macOS 15 Intel with Xcode 26.2)
+
+on:
+  push:
+    branches:
+      - build/0.10.2-patched-macos15-ipa
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rustudio-latest-ios-macos15-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  IOS_BUILD_NUMBER: 35
+
+jobs:
+  ios-latest-ipa:
+    timeout-minutes: 45
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '26.2'
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Build latest iOS IPA
+        run: |
+          chmod +x tools/ios/bundle.sh
+          tools/ios/bundle.sh
+
+      - name: Verify latest IPA
+        run: |
+          IPA=$(ls target/ios/rustudio-*-ios.ipa | head -n 1)
+          test -f "$IPA"
+          unzip -t "$IPA"
+          unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/Rustudio'
+          unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/api-dump.json'
+          TMP_PLIST=$(mktemp)
+          unzip -p "$IPA" Payload/Rustudio.app/Info.plist > "$TMP_PLIST"
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$TMP_PLIST")
+          BUILD=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$TMP_PLIST")
+          test "$VERSION" = "0.10.2"
+          test "$BUILD" = "35"
+          plutil -extract BGTaskSchedulerPermittedIdentifiers xml1 -o - "$TMP_PLIST" | grep -q 'io.github.rippelz.rustudio.continued-run'
+          rm -f "$TMP_PLIST"
+          echo "Verified latest source $GITHUB_SHA as Rustudio $VERSION build $BUILD with Xcode 26.2: $IPA"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-0.10.2-background-ios-build35-macos15
+          path: target/ios/rustudio-*-ios.ipa
+          retention-days: 14
