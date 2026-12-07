@@ -700,6 +700,13 @@ impl GameSettingsState {
     }
 }
 
+// Avatar Type belongs to the place, not the signed-in account's avatar.
+// Keep this reader scoped to the place document so an R6 user avatar cannot
+// silently turn a place configured for R15 (or Player Choice) back to R6.
+fn place_avatar_type(doc: &rustudio_core::doc::Document) -> u32 {
+    doc.avatar_type()
+}
+
 // ------------------------------------------------------------------ Editor integration
 
 impl Editor {
@@ -752,7 +759,7 @@ impl Editor {
                 d.auto_jump = v;
             }
         }
-        d.avatar_type = self.avatar_type();
+        d.avatar_type = place_avatar_type(&self.game.doc);
         d
     }
 
@@ -3716,6 +3723,32 @@ fn link_button(ui: &mut egui::Ui, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_settings_avatar_type_is_taken_from_the_place_not_the_account() {
+        let mut doc = rustudio_core::doc::Document::empty();
+        let root = doc.dom.root_ref();
+        let starter_player = doc.dom.insert(
+            root,
+            rbx_dom_weak::InstanceBuilder::new("StarterPlayer")
+                .with_name("StarterPlayer")
+                .with_property(
+                    "GameSettingsAvatar",
+                    Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)),
+                ),
+        );
+
+        // An explicit R15 place setting remains R15 regardless of the
+        // signed-in account's own avatar rig; this function reads only the place.
+        assert_eq!(place_avatar_type(&doc), 1);
+
+        doc.dom.set_property(
+            starter_player,
+            rbx_dom_weak::ustr("GameSettingsAvatar"),
+            Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0)),
+        );
+        assert_eq!(place_avatar_type(&doc), 0);
+    }
 
     #[test]
     fn secrets_json_roundtrip_matches_studio_format() {
