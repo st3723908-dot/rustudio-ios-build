@@ -4525,8 +4525,8 @@ impl RustudioApp {
     fn hidden_interval(&self) -> Option<std::time::Duration> {
         let ed = &self.ed;
         let pause_background = rustudio_core::rustudio_settings::performance_value("background") == "pause";
-        // An explicitly started iOS Run/Play session overrides the editor's
-        // hidden-window pause preference while iOS has granted background time.
+        // A user-started iOS Run/Play session with a live background grant
+        // overrides the editor's hidden-window pause preference.
         #[cfg(target_os = "ios")]
         let pause_background = pause_background && !rustudio_core::ios_ffi::background_run_active();
         if pause_background
