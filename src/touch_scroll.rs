@@ -26,13 +26,10 @@ pub struct TouchScroll {
     held: Vec<Event>,
     velocity: Vec2,
     fling: bool,
-    /// A synthetic pointer release that belongs to an intercepted touch scroll.
-    swallow_pointer_release: bool,
-    /// Touch events that arrive after the synthesized pointer release was swallowed.
+    /// The primary touch whose delayed End/Cancel belongs to an intercepted scroll.
     swallow_touch_id: Option<TouchId>,
     /// Secondary fingers that joined after a vertical panel scroll claimed the gesture.
     suppressed_touches: Vec<TouchId>,
-    pointer_down: bool,
     tick: Instant,
 }
 
@@ -46,10 +43,8 @@ impl Default for TouchScroll {
             held: Vec::new(),
             velocity: Vec2::ZERO,
             fling: false,
-            swallow_pointer_release: false,
             swallow_touch_id: None,
             suppressed_touches: Vec::new(),
-            pointer_down: false,
             tick: Instant::now(),
         }
     }
@@ -161,7 +156,6 @@ impl TouchScroll {
                                             // buffered pointer/touch sequence as one gesture.
                                             self.mode = Mode::Scrolling;
                                             self.held.clear();
-                                            self.swallow_pointer_release = self.pointer_down;
                                             moved += *pos - self.last;
                                             self.last = *pos;
                                         } else {
@@ -194,14 +188,6 @@ impl TouchScroll {
                                 Mode::Scrolling => {
                                     let fling = matches!(phase, TouchPhase::End)
                                         && self.velocity.length() > MIN_FLING;
-                                    if matches!(phase, TouchPhase::Cancel) {
-                                        // Cancel ends the touch, but the platform can still
-                                        // emit its synthetic pointer-up afterward.
-                                        self.swallow_pointer_release = self.pointer_down;
-                                        self.pointer_down = false;
-                                    } else {
-                                        self.pointer_down = false;
-                                    }
                                     self.finish(fling);
                                 }
                                 Mode::Passing => {
@@ -222,18 +208,13 @@ impl TouchScroll {
                     // iOS. Passing it through can look like game movement.
                 }
                 Event::PointerButton { button: PointerButton::Primary, pressed: true, .. } => {
-                    self.pointer_down = true;
                     if self.mode == Mode::Pending {
                         self.held.push(event);
                     } else if self.mode != Mode::Scrolling {
-                        // A new press proves any stale release-suppression state
-                        // belongs to an older, already completed touch sequence.
-                        self.swallow_pointer_release = false;
                         out.push(event);
                     }
                 }
                 Event::PointerButton { button: PointerButton::Primary, pressed: false, .. } => {
-                    self.pointer_down = false;
                     match self.mode {
                         Mode::Pending => {
                             out.append(&mut self.held);
@@ -242,16 +223,15 @@ impl TouchScroll {
                         }
                         Mode::Scrolling => {
                             let fling = self.velocity.length() > MIN_FLING;
+                            // Keep the UI pointer lifecycle balanced, but suppress
+                            // this touch's delayed End/Cancel if it arrives afterward.
                             self.swallow_touch_id = self.id;
-                            self.swallow_pointer_release = false;
                             self.finish(fling);
+                            out.push(event);
                         }
                         Mode::Passing => {
                             out.push(event);
                             self.finish(false);
-                        }
-                        Mode::Idle if self.swallow_pointer_release => {
-                            self.swallow_pointer_release = false;
                         }
                         Mode::Idle => out.push(event),
                     }
@@ -381,13 +361,22 @@ mod tests {
         assert!(ts.process_with_dt(&mut raw, 0.016, |_| true));
         assert!(!raw.events.iter().any(|e| matches!(
             e,
-            Event::Touch { .. } | Event::PointerButton { .. } | Event::PointerMoved(_)
-        )), "ending a scroll must not send a click or touch release to the game");
+            Event::Touch { .. } | Event::PointerMoved(_)
+        )), "ending a scroll must not send touch or pointer motion to gameplay");
+        let releases = raw.events.iter().filter(|e| matches!(
+            e,
+            Event::PointerButton { pressed: false, .. }
+        )).count();
+        assert_eq!(releases, 1, "forward the release so the dock UI clears its pressed state");
+        assert!(!raw.events.iter().any(|e| matches!(
+            e,
+            Event::PointerButton { pressed: true, .. }
+        )));
         assert!(raw.events.iter().any(|e| matches!(e, Event::MouseWheel { .. })));
     }
 
     #[test]
-    fn pointer_release_before_touch_end_is_consumed() {
+    fn pointer_release_reaches_ui_before_touch_end_is_consumed() {
         let mut ts = TouchScroll::default();
         let mut raw = egui::RawInput {
             events: vec![touch(7, TouchPhase::Start, 80.0, 220.0), ptr_btn(true, 80.0, 220.0)],
@@ -409,7 +398,10 @@ mod tests {
             ..Default::default()
         };
         ts.process_with_dt(&mut raw, 0.016, |_| true);
-        assert!(!raw.events.iter().any(|e| matches!(e, Event::PointerButton { .. })));
+        assert!(raw.events.iter().any(|e| matches!(
+            e,
+            Event::PointerButton { pressed: false, .. }
+        )), "the UI must receive pointer-up to avoid a stuck pressed state");
 
         let mut raw = egui::RawInput {
             events: vec![touch(7, TouchPhase::End, 80.0, 170.0)],
@@ -489,11 +481,18 @@ mod tests {
         };
         ts.process_with_dt(&mut raw, 0.016, |_| true);
         assert!(!raw.events.iter().any(|e| matches!(e, Event::Touch { .. })));
-        assert!(!raw.events.iter().any(|e| matches!(e, Event::PointerButton { .. })));
+        assert!(raw.events.iter().any(|e| matches!(
+            e,
+            Event::PointerButton { pressed: false, .. }
+        )));
+        assert!(!raw.events.iter().any(|e| matches!(
+            e,
+            Event::PointerButton { pressed: true, .. }
+        )));
     }
 
     #[test]
-    fn cancel_consumes_the_later_synthetic_pointer_release() {
+    fn cancel_forwards_the_later_synthetic_pointer_release() {
         let mut ts = TouchScroll::default();
         let mut raw = egui::RawInput {
             events: vec![touch(11, TouchPhase::Start, 80.0, 220.0), ptr_btn(true, 80.0, 220.0)],
@@ -518,7 +517,11 @@ mod tests {
             ..Default::default()
         };
         ts.process_with_dt(&mut raw, 0.016, |_| true);
-        assert!(!raw.events.iter().any(|e| matches!(e, Event::PointerButton { .. })));
+        assert!(raw.events.iter().any(|e| matches!(
+            e,
+            Event::PointerButton { pressed: false, .. }
+        )), "the cancel path must not strand the editor's pointer button");
+
     }
 
     #[test]
