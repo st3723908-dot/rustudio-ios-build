@@ -409,6 +409,19 @@ impl MobileUiState {
         self.open_drawer.or(self.anims.last_drawer)
     }
 
+    /// True when a touch begins on a mobile UI widget that owns its own
+    /// gesture (scrolling a drawer, toolbar, dock switcher, or control).
+    /// These areas must not also become a 3D viewport look/gizmo gesture.
+    /// The fly joystick and altitude rocker are intentionally excluded:
+    /// their dedicated touch handlers own them.
+    pub fn blocks_viewport_touch(&self, pos: Pos2) -> bool {
+        self.widget_rects.iter().any(|(id, rect)| {
+            !matches!(id.as_str(), "joystick" | "altitude")
+                && rect.is_positive()
+                && rect.contains(pos)
+        })
+    }
+
     /// Smoothed `[0, 1]` horizontal slide progress for a right-docked drawer
     /// (used to glide the ViewCube, altitude rocker, and right-edge widgets
     /// smoothly in sync). Returns `0.0` for bottom-docked landscape sheets such
@@ -8850,6 +8863,22 @@ mod tests {
         let [x_d, _] = resolve_widget_top_left(&pl, screen, bounds_with_drawer, drawer_w, [bar_w, 40.0]);
         let expected_cx = (screen.max.x - drawer_w) * 0.5;
         assert!(((x_d + bar_w * 0.5) - expected_cx).abs() < 0.01);
+    }
+
+    #[test]
+    fn mobile_scrollable_ui_owns_touch_instead_of_the_viewport() {
+        let mut state = MobileUiState::default();
+        let toolbar = Rect::from_min_size(Pos2::new(20.0, 12.0), Vec2::new(420.0, 48.0));
+        let drawer = Rect::from_min_size(Pos2::new(720.0, 60.0), Vec2::new(360.0, 430.0));
+        let joystick = Rect::from_min_size(Pos2::new(24.0, 360.0), Vec2::new(120.0, 120.0));
+        state.widget_rects.insert("tools".into(), toolbar);
+        state.widget_rects.insert("mobile_drawer_sheet".into(), drawer);
+        state.widget_rects.insert("joystick".into(), joystick);
+
+        assert!(state.blocks_viewport_touch(Pos2::new(180.0, 30.0)), "toolbar scrolling must not orbit the camera");
+        assert!(state.blocks_viewport_touch(Pos2::new(900.0, 220.0)), "drawer scrolling must not orbit the camera");
+        assert!(!state.blocks_viewport_touch(Pos2::new(550.0, 220.0)), "uncovered viewport remains interactive");
+        assert!(!state.blocks_viewport_touch(Pos2::new(70.0, 410.0)), "joystick stays with its dedicated handler");
     }
 
     #[test]
