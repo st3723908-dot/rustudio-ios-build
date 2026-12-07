@@ -2,7 +2,7 @@
 //! the docked layout.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use rustudio_core::time::{Duration, Instant};
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -1520,6 +1520,12 @@ impl Editor {
         if crate::project::name_of(&path).ends_with(".project.json") {
             return self.open_project(&path);
         }
+        // A Roblox model is an insert operation, not a new DataModel. Opening
+        // .rbxm/.rbxmx through File > Open must preserve the current place.
+        if is_roblox_model_path(&path) {
+            self.insert_model_file(path);
+            return;
+        }
         match Document::open(&path) {
             Ok(d) => {
                 let n = d.dom.descendants().count();
@@ -1694,8 +1700,17 @@ impl Editor {
                     Purpose::OpenPlace => self.open_bytes(&name, &bytes),
                     Purpose::InsertModel => {
                         let drop_target = self.pending_web_drop_target.take();
-                        let parent = self.paste_target(false);
-                        let target = self.import_target_kind(parent);
+                        let workspace_model = is_workspace_model_import_path(Path::new(&name));
+                        let parent = if workspace_model {
+                            self.ensure_workspace_for_model_import()
+                        } else {
+                            self.paste_target(false)
+                        };
+                        let target = if workspace_model {
+                            rustudio_core::asset_import::TargetKind::Workspace
+                        } else {
+                            self.import_target_kind(parent)
+                        };
                         match rustudio_core::asset_import::import_local_bytes(&name, &bytes, None, target) {
                             Ok(dom) => self.paste_imported_dom(dom, parent, drop_target, &name),
                             Err(e) => self.error(format!("Failed to insert {name}: {e}")),
@@ -1888,10 +1903,16 @@ impl Editor {
             return;
         }
         if lower.ends_with(".rbxm") || lower.ends_with(".rbxmx") {
-            let parent = self.paste_target(false);
-            let refs = self.game.doc.paste(bytes, parent, "Insert from file");
-            self.info(format!("Inserted {} object(s) from {name}", refs.len()));
-            self.select(refs);
+            let parent = self.ensure_workspace_for_model_import();
+            match rustudio_core::asset_import::import_local_bytes(
+                name,
+                bytes,
+                None,
+                rustudio_core::asset_import::TargetKind::Workspace,
+            ) {
+                Ok(dom) => self.paste_imported_dom(dom, parent, None, name),
+                Err(e) => self.error(format!("Failed to insert {name}: {e}")),
+            }
             return;
         }
         match Document::from_place_bytes(bytes, name.to_string()) {
@@ -1973,6 +1994,21 @@ impl Editor {
         }
     }
 
+    /// Ensure model/scene imports have a real place Workspace. A standalone
+    /// Model document has no Workspace, so start a new place before inserting.
+    fn ensure_workspace_for_model_import(&mut self) -> Ref {
+        if self.game.doc.kind != DocKind::Place {
+            self.new_place();
+        }
+        if self.game.doc.workspace().is_none() {
+            self.game.doc.ensure_services();
+        }
+        self.game
+            .doc
+            .workspace()
+            .unwrap_or_else(|| self.game.doc.dom.root_ref())
+    }
+
     pub fn insert_from_file(&mut self) {
         use crate::file_dialog::{Kind, Purpose};
         let d = rfd::AsyncFileDialog::new()
@@ -2001,8 +2037,13 @@ impl Editor {
             let rect = self.game.viewport_rect;
             (rect.is_positive() && rect.contains(pos)).then(|| self.toolbox_drop_target(rect, pos))
         });
-        let parent = self.paste_target(false);
-        let target = if drop_target.is_some() {
+        let workspace_model = is_workspace_model_import_path(&path);
+        let parent = if workspace_model {
+            self.ensure_workspace_for_model_import()
+        } else {
+            self.paste_target(false)
+        };
+        let target = if drop_target.is_some() || workspace_model {
             rustudio_core::asset_import::TargetKind::Workspace
         } else {
             self.import_target_kind(parent)
@@ -6651,5 +6692,50 @@ mod mobile_max_texture_side_tests {
             egui::OutputCommand::CopyText("second".into()),
         ];
         assert_eq!(last_copy_text_command(&cmds), Some("second"));
+    }
+}
+
+
+/// .rbxm and .rbxmx are model documents that File > Open inserts into the
+/// current place; .rbxl and .rbxlx continue to replace the whole place.
+fn is_roblox_model_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rbxm") || ext.eq_ignore_ascii_case("rbxmx"))
+}
+
+/// Scene/model imports go to Workspace. Images and audio retain contextual placement.
+fn is_workspace_model_import_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ["rbxm", "rbxmx", "fbx", "obj", "gltf", "glb", "mesh"]
+                .iter()
+                .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+        })
+}
+
+#[cfg(test)]
+mod patched_model_import_tests {
+    use super::{is_roblox_model_path, is_workspace_model_import_path};
+    use std::path::Path;
+
+    #[test]
+    fn open_picker_models_are_inserts_not_places() {
+        assert!(is_roblox_model_path(Path::new("character.rbxm")));
+        assert!(is_roblox_model_path(Path::new("character.RBXMX")));
+        assert!(!is_roblox_model_path(Path::new("game.rbxl")));
+        assert!(!is_roblox_model_path(Path::new("game.RBXLX")));
+        assert!(!is_roblox_model_path(Path::new("mesh.fbx")));
+    }
+
+    #[test]
+    fn imported_scene_models_target_workspace_but_media_keeps_context() {
+        for name in ["model.rbxm", "model.rbxmx", "model.fbx", "model.obj", "model.gltf", "model.glb", "model.mesh"] {
+            assert!(is_workspace_model_import_path(Path::new(name)), "{name}");
+        }
+        for name in ["texture.png", "sound.ogg", "clip.mp3"] {
+            assert!(!is_workspace_model_import_path(Path::new(name)), "{name}");
+        }
     }
 }

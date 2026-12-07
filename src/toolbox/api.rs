@@ -157,7 +157,39 @@ pub fn anon_get(url: &str) -> Result<(u16, Vec<u8>), String> {
 /// growing wait; rustudio gives up after the fourth.
 pub const BACKOFF: [f32; 4] = [1.0, 2.0, 4.0, 8.0];
 
-/// GET with retries on 429 and transient 5xx; `cancel` is polled between tries.
+/// Transport failures that are commonly temporary (Wi-Fi handoff, a dropped
+/// mobile connection, or transient proxy/CDN failures). Permanent errors such
+/// as certificate validation and malformed URLs are surfaced immediately.
+fn retryable_transport_error(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "timed out",
+        "timeout",
+        "connection reset",
+        "connection refused",
+        "connection aborted",
+        "connection closed",
+        "connection error",
+        "broken pipe",
+        "temporarily unavailable",
+        "temporary failure",
+        "temporary network",
+        "network is unreachable",
+        "network unreachable",
+        "network error",
+        "networkerror",
+        "network request failed",
+        "failed to fetch",
+        "load failed",
+        "unexpected eof",
+        "dns error",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
+/// GET with retries on 429/502/503 and recognizable transient transport errors.
+/// `cancel` is polled between tries.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn get_bytes(h: &dyn Http, url: &str, cookie: bool, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>, Failure> {
     let mut tries = 0;
@@ -165,7 +197,15 @@ pub fn get_bytes(h: &dyn Http, url: &str, cookie: bool, cancel: &dyn Fn() -> boo
         if cancel() {
             return Err(Failure::Cancelled);
         }
-        let (st, body) = h.get(url, cookie).map_err(Failure::Offline)?;
+        let (st, body) = match h.get(url, cookie) {
+            Ok(reply) => reply,
+            Err(e) if retryable_transport_error(&e) && tries < BACKOFF.len() => {
+                h.sleep(BACKOFF[tries]);
+                tries += 1;
+                continue;
+            }
+            Err(e) => return Err(Failure::Offline(e)),
+        };
         if (st == 429 || st == 503 || st == 502) && tries < BACKOFF.len() {
             h.sleep(BACKOFF[tries]);
             tries += 1;
@@ -252,7 +292,15 @@ pub async fn get_bytes_async(
         if cancel.load(Ordering::Relaxed) {
             return Err(Failure::Cancelled);
         }
-        let (st, body) = h.get(url, cookie).await.map_err(Failure::Offline)?;
+        let (st, body) = match h.get(url, cookie).await {
+            Ok(reply) => reply,
+            Err(e) if retryable_transport_error(&e) && tries < BACKOFF.len() => {
+                rustudio_account::web::web_http::sleep_ms((BACKOFF[tries] * 1000.0) as u32).await;
+                tries += 1;
+                continue;
+            }
+            Err(e) => return Err(Failure::Offline(e)),
+        };
         if (st == 429 || st == 503 || st == 502) && tries < BACKOFF.len() {
             rustudio_account::web::web_http::sleep_ms((BACKOFF[tries] * 1000.0) as u32).await;
             tries += 1;
@@ -784,6 +832,7 @@ pub mod tests {
         pub routes: Vec<(String, u16, Vec<u8>)>,
         pub calls: Mutex<Vec<String>>,
         pub throttle: Mutex<u32>,
+        pub transport_failures: Mutex<u32>,
         pub slept: Mutex<f32>,
     }
 
@@ -802,6 +851,13 @@ pub mod tests {
     impl Http for Mock {
         fn get(&self, url: &str, _c: bool) -> Result<(u16, Vec<u8>), String> {
             self.calls.lock().unwrap().push(url.to_string());
+            {
+                let mut remaining = self.transport_failures.lock().unwrap();
+                if *remaining > 0 {
+                    *remaining -= 1;
+                    return Err("connection reset by peer".into());
+                }
+            }
             {
                 let mut t = self.throttle.lock().unwrap();
                 if *t > 0 {
@@ -898,6 +954,16 @@ pub mod tests {
         *m.throttle.lock().unwrap() = 99;
         assert_eq!(fetch_page(&m, &ListReq::store(Kind::Model, "tree"), None, &|| false), Err(Failure::RateLimited));
         assert_eq!(*m.slept.lock().unwrap(), 15.0);
+    }
+
+    #[test]
+    fn retries_transient_mobile_network_disconnects() {
+        let m = Mock::default().route("v2/assets:search", "v2_search_model_tree.json");
+        *m.transport_failures.lock().unwrap() = 2;
+        let page = fetch_page(&m, &ListReq::store(Kind::Model, "tree"), None, &|| false).unwrap();
+        assert_eq!(page.assets.len(), 30);
+        assert_eq!(*m.slept.lock().unwrap(), 3.0);
+        assert_eq!(m.calls.lock().unwrap().len(), 3);
     }
 
     #[test]
