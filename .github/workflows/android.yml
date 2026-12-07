@@ -1,7 +1,9 @@
 name: Android APK
 
-# Manual trigger only so private repo runs never burn Actions minutes on normal pushes.
 on:
+  push:
+    branches:
+      - build/0.10.2-final-patched
   workflow_dispatch:
     inputs:
       abi:
@@ -19,17 +21,18 @@ permissions:
 
 env:
   CARGO_INCREMENTAL: 0
+  BUILD_ABI: ${{ github.event_name == 'push' && 'universal' || inputs.abi }}
 
 jobs:
   android-build:
-    timeout-minutes: 45
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ inputs.abi == 'x86_64' && 'x86_64-linux-android' || (inputs.abi == 'universal' && 'aarch64-linux-android,x86_64-linux-android' || 'aarch64-linux-android') }}
+          targets: ${{ env.BUILD_ABI == 'x86_64' && 'x86_64-linux-android' || (env.BUILD_ABI == 'universal' && 'aarch64-linux-android,x86_64-linux-android' || 'aarch64-linux-android') }}
 
       - uses: Swatinem/rust-cache@v2
 
@@ -48,22 +51,33 @@ jobs:
             "build-tools;35.0.0" \
             "ndk;27.2.12479018"
 
+      - name: Confirm entitlement fix and version
+        run: |
+          grep -q '^version = "0.10.2"' Cargo.toml
+          grep -q 'if \*bundle { "Bundle" } else { "Asset" }' crates/rustudio-account/src/web_social.rs
+          grep -q 'items/Asset/7/is-owned' crates/rustudio-account/src/web_social.rs
+
       - name: Build Android APK
         run: |
           chmod +x tools/android/build-apk.sh
-          case "${{ inputs.abi }}" in
-            x86_64)    tools/android/build-apk.sh --x86_64 ;;
-            universal) tools/android/build-apk.sh --universal ;;
-            *)         tools/android/build-apk.sh --arm64 ;;
+          case "$BUILD_ABI" in
+            x86_64)    tools/android/build-apk.sh --x86_64 --unlocked ;;
+            universal) tools/android/build-apk.sh --universal --unlocked ;;
+            *)         tools/android/build-apk.sh --arm64 --unlocked ;;
           esac
 
       - name: Verify APK contents
         run: |
-          APK=$(ls target/android/rustudio-*-${{ inputs.abi }}.apk | head -n 1)
+          APK="$(find target/android -maxdepth 1 -type f -name "rustudio-0.10.2-${BUILD_ABI}.apk" -print -quit)"
+          test -n "$APK"
           test -f "$APK"
+          unzip -t "$APK"
           unzip -l "$APK" | grep -q 'classes.dex'
           unzip -l "$APK" | grep -q 'assets/resources/api-dump.json'
-          if [ "${{ inputs.abi }}" = "x86_64" ]; then
+          if [ "$BUILD_ABI" = "x86_64" ]; then
+            unzip -l "$APK" | grep -q 'lib/x86_64/librustudio_android.so'
+          elif [ "$BUILD_ABI" = "universal" ]; then
+            unzip -l "$APK" | grep -q 'lib/arm64-v8a/librustudio_android.so'
             unzip -l "$APK" | grep -q 'lib/x86_64/librustudio_android.so'
           else
             unzip -l "$APK" | grep -q 'lib/arm64-v8a/librustudio_android.so'
@@ -71,6 +85,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rustudio-android-${{ inputs.abi }}
-          path: target/android/rustudio-*-${{ inputs.abi }}.apk
+          name: rustudio-0.10.2-android-${{ env.BUILD_ABI }}
+          path: target/android/rustudio-0.10.2-${{ env.BUILD_ABI }}.apk
           retention-days: 14
