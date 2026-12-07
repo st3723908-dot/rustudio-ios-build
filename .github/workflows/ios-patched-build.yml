@@ -1,0 +1,67 @@
+name: Rustudio 0.10.2 patched iOS IPA
+
+on:
+  push:
+    branches:
+      - build/0.10.2-final-patched
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rustudio-0.10.2-patched-ios
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  ios-patched-build:
+    timeout-minutes: 60
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Confirm patched source version
+        run: |
+          grep -q '^version = "0.10.2"' Cargo.toml
+          grep -q 'is_roblox_model_path(&path)' src/app.rs
+          grep -q 'retryable_transport_error' src/toolbox/api.rs
+          grep -q 'Checking ownership' src/toolbox/model.rs
+          grep -q 'Browse Files' tools/ios/Sources/IosBridge.swift
+
+      - name: Build unsigned iOS IPA
+        env:
+          IOS_BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          chmod +x tools/ios/bundle.sh
+          tools/ios/bundle.sh
+
+      - name: Verify 0.10.2 IPA and required resources
+        run: |
+          IPA="$(find target/ios -maxdepth 1 -type f -name 'rustudio-0.10.2-ios.ipa' -print -quit)"
+          test -n "$IPA"
+          test -f "$IPA"
+          unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/Rustudio'
+          unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/api-dump.json'
+          unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/Info.plist'
+          PLIST="$(unzip -p "$IPA" Payload/Rustudio.app/Info.plist | plutil -p -)"
+          echo "$PLIST" | grep -q '0.10.2'
+          shasum -a 256 "$IPA" | tee target/ios/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-0.10.2-patched-ios-ipa
+          path: |
+            target/ios/rustudio-0.10.2-ios.ipa
+            target/ios/SHA256SUMS.txt
+          retention-days: 14
