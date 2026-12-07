@@ -174,6 +174,80 @@ impl RigSource {
     }
 }
 
+/// Resolves the place's Enum.GameAvatarType before considering the signed-in
+/// player's profile. A missing property uses Studio's default (R15); only an
+/// explicit PlayerChoice value delegates rig selection to the player's avatar.
+fn resolve_place_avatar_rig(
+    avatar_type: Option<u32>,
+    avatar_r15: Option<bool>,
+) -> (RigType, RigSource) {
+    match avatar_type {
+        Some(0) => (RigType::R6, RigSource::Place),
+        Some(1) => (RigType::R15, RigSource::Place),
+        Some(2) => match avatar_r15 {
+            Some(true) => (RigType::R15, RigSource::Avatar),
+            Some(false) => (RigType::R6, RigSource::Avatar),
+            None => (RigType::R15, RigSource::Default),
+        },
+        // The DataModel/UI default is R15. An R6 account must not silently
+        // turn a place with no explicit setting into R6.
+        None | Some(_) => (RigType::R15, RigSource::Default),
+    }
+}
+
+#[cfg(test)]
+mod place_avatar_rig_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_r15_wins_over_an_r6_account_avatar() {
+        assert_eq!(
+            resolve_place_avatar_rig(Some(1), Some(false)),
+            (RigType::R15, RigSource::Place)
+        );
+    }
+
+    #[test]
+    fn explicit_r6_wins_over_an_r15_account_avatar() {
+        assert_eq!(
+            resolve_place_avatar_rig(Some(0), Some(true)),
+            (RigType::R6, RigSource::Place)
+        );
+    }
+
+    #[test]
+    fn player_choice_uses_the_signed_in_avatar() {
+        assert_eq!(
+            resolve_place_avatar_rig(Some(2), Some(false)),
+            (RigType::R6, RigSource::Avatar)
+        );
+        assert_eq!(
+            resolve_place_avatar_rig(Some(2), Some(true)),
+            (RigType::R15, RigSource::Avatar)
+        );
+    }
+
+    #[test]
+    fn missing_avatar_setting_defaults_to_r15_even_for_an_r6_account() {
+        assert_eq!(
+            resolve_place_avatar_rig(None, Some(false)),
+            (RigType::R15, RigSource::Default)
+        );
+        assert_eq!(
+            resolve_place_avatar_rig(None, None),
+            (RigType::R15, RigSource::Default)
+        );
+    }
+
+    #[test]
+    fn player_choice_without_a_loaded_avatar_defaults_to_r15() {
+        assert_eq!(
+            resolve_place_avatar_rig(Some(2), None),
+            (RigType::R15, RigSource::Default)
+        );
+    }
+}
+
 /// One side's runtime and (while not entered) its World.
 pub struct SideState {
     pub runtime: Runtime,
@@ -4669,28 +4743,18 @@ impl Game {
             })
     }
 
-    /// Which rig the next character gets and which input decided it: the
-    /// picker when it names one (an explicit choice wins), else the place's
-    /// avatar setting, else the signed-in avatar, else the default (R15).
+    /// Which rig the next character gets: explicit Play picker first, then
+    /// the place's R6/R15 setting. The player's avatar is consulted only when
+    /// the place explicitly selects Player Choice; a missing setting defaults
+    /// to R15 just like the Game Settings UI.
     pub fn rig_choice(&self) -> (RigType, RigSource) {
         if let Some(r) = self.play_rig {
             return (r, RigSource::Picker);
         }
-        if let Some(r) = self.place_rig() {
-            return (r, RigSource::Place);
-        }
-        if let Some(a) = self.account.avatar() {
-            return (
-                if a.r15 { RigType::R15 } else { RigType::R6 },
-                RigSource::Avatar,
-            );
-        }
-        let def = if mech::DEFAULT_RIG_R15 {
-            RigType::R15
-        } else {
-            RigType::R6
-        };
-        (def, RigSource::Default)
+        resolve_place_avatar_rig(
+            self.doc.explicit_avatar_type(),
+            self.account.avatar().map(|a| a.r15),
+        )
     }
 
     /// Rig type, colours and scales for the next character: the rig from
