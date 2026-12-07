@@ -10,7 +10,7 @@ permissions:
 
 env:
   CARGO_INCREMENTAL: 0
-  IOS_BUILD_NUMBER: 22
+  IOS_BUILD_NUMBER: 23
 
 jobs:
   ios-patched-build:
@@ -22,6 +22,10 @@ jobs:
         with:
           targets: aarch64-apple-ios
       - uses: Swatinem/rust-cache@v2
+      - name: Run touch scroll and top-row regression tests
+        run: |
+          cargo test -p rustudio --locked touch_scroll::tests
+          cargo test -p rustudio --locked studio_ribbon::tests::studio_top_row_never_overlaps_across_widths
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Build patched iOS IPA
@@ -41,7 +45,7 @@ jobs:
           BUILD=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$TMP_PLIST")
           rm -f "$TMP_PLIST"
           test "$VERSION" = "0.10.2"
-          test "$BUILD" = "22"
+          test "$BUILD" = "23"
           echo "Verified $VERSION build $BUILD: $IPA"
       - uses: actions/upload-artifact@v4
         with:
