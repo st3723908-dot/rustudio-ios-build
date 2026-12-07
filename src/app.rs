@@ -4490,11 +4490,22 @@ impl RustudioApp {
         let now = Instant::now();
         self.ed.last_frame = now;
         self.last_hidden_tick = now;
+        self.last_plugin_tick = now;
         self.ed.fps = 60.0;
         self.ed.mcp.on_resumed();
         if let Some(ctx) = &self.egui_ctx {
             ctx.request_repaint();
         }
+    }
+
+    /// Reset wall-clock deltas when iOS suspends the window. A background
+    /// Run/Play continuation later advances the simulation through hidden_tick,
+    /// which deliberately avoids drawing or submitting Metal commands.
+    pub fn on_suspended(&mut self) {
+        let now = Instant::now();
+        self.ed.last_frame = now;
+        self.last_hidden_tick = now;
+        self.last_plugin_tick = now;
     }
 
     /// Work due between frames: plugin ticks, and while the compositor sends
