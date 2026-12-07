@@ -44,10 +44,11 @@ private final class RustudioIosBridge: NSObject {
     private var legacyRunTask: UIBackgroundTaskIdentifier = .invalid
     private var runSessionStartedAt: Date?
     private var lastRunProgressSecond = -1
+    private var backgroundWakeTimer: DispatchSourceTimer?
     @available(iOS 26.0, *)
     private var continuedRunTask: BGContinuedProcessingTask?
     @available(iOS 26.0, *)
-    private var continuedRunTimer: DispatchSourceTimer?
+    private var continuedProgressTimer: DispatchSourceTimer?
 
     func install() {
         if Thread.isMainThread {
@@ -265,6 +266,7 @@ private final class RustudioIosBridge: NSObject {
         if #available(iOS 26.0, *) {
             stopContinuedRunTask(success: true)
         }
+        stopBackgroundWakeTimer()
         if legacyID != .invalid {
             UIApplication.shared.endBackgroundTask(legacyID)
         }
@@ -302,6 +304,7 @@ private final class RustudioIosBridge: NSObject {
         if !keep {
             UIApplication.shared.endBackgroundTask(identifier)
         }
+        startBackgroundWakeTimerIfNeeded()
     }
 
     private func expireLegacyRunTask() {
@@ -313,13 +316,74 @@ private final class RustudioIosBridge: NSObject {
         if identifier != .invalid {
             UIApplication.shared.endBackgroundTask(identifier)
         }
+        stopBackgroundWakeTimerIfNeeded()
     }
 
     private func appWillEnterForeground() {
         lock.lock()
         appIsBackgrounded = false
         lock.unlock()
+        stopBackgroundWakeTimer()
         expireLegacyRunTask()
+    }
+
+    private func startBackgroundWakeTimerIfNeeded() {
+        lock.lock()
+        let shouldStart = runSessionActive
+            && appIsBackgrounded
+            && (continuedRunTaskActive || legacyRunTaskActive)
+            && backgroundWakeTimer == nil
+        lock.unlock()
+        guard shouldStart else { return }
+
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+        timer.schedule(deadline: .now(), repeating: .milliseconds(16), leeway: .milliseconds(4))
+        timer.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            self.lock.lock()
+            let active = self.runSessionActive
+                && self.appIsBackgrounded
+                && (self.continuedRunTaskActive || self.legacyRunTaskActive)
+            self.lock.unlock()
+            if active {
+                CFRunLoopWakeUp(CFRunLoopGetMain())
+            } else {
+                self.stopBackgroundWakeTimerIfNeeded()
+            }
+        }
+        timer.resume()
+
+        lock.lock()
+        let keep = runSessionActive
+            && appIsBackgrounded
+            && (continuedRunTaskActive || legacyRunTaskActive)
+            && backgroundWakeTimer == nil
+        if keep {
+            backgroundWakeTimer = timer
+        }
+        lock.unlock()
+        if !keep {
+            timer.cancel()
+        }
+    }
+
+    private func stopBackgroundWakeTimer() {
+        lock.lock()
+        let timer = backgroundWakeTimer
+        backgroundWakeTimer = nil
+        lock.unlock()
+        timer?.cancel()
+    }
+
+    private func stopBackgroundWakeTimerIfNeeded() {
+        lock.lock()
+        let shouldStop = !runSessionActive
+            || !appIsBackgrounded
+            || (!continuedRunTaskActive && !legacyRunTaskActive)
+        lock.unlock()
+        if shouldStop {
+            stopBackgroundWakeTimer()
+        }
     }
 
     @available(iOS 26.0, *)
@@ -344,14 +408,16 @@ private final class RustudioIosBridge: NSObject {
         task.progress.totalUnitCount = 60
         task.progress.completedUnitCount = 0
 
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
-        timer.schedule(deadline: .now(), repeating: .milliseconds(16), leeway: .milliseconds(4))
-        timer.setEventHandler { [weak self, weak task] in
+        // Progress updates are once per second. The separate 60 Hz wake timer
+        // exists only while backgrounded, so foreground Play doesn't pay for
+        // an unnecessary polling thread.
+        let progressTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        progressTimer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
+        progressTimer.setEventHandler { [weak self, weak task] in
             guard let self = self, let task = task else { return }
 
             self.lock.lock()
             let active = self.runSessionActive && self.continuedRunTask === task
-            let backgrounded = self.appIsBackgrounded
             let elapsed = max(0, Int(Date().timeIntervalSince(startedAt)))
             let reportProgress = active && elapsed != self.lastRunProgressSecond
             if reportProgress {
@@ -359,36 +425,31 @@ private final class RustudioIosBridge: NSObject {
             }
             self.lock.unlock()
 
-            guard active else { return }
-            if backgrounded {
-                // Wake winit's main run loop so its suspended-window path can
-                // advance scripts and physics without issuing Metal commands.
-                CFRunLoopWakeUp(CFRunLoopGetMain())
+            guard active, reportProgress else { return }
+            let progress = task.progress
+            if progress.completedUnitCount >= progress.totalUnitCount {
+                progress.totalUnitCount = progress.completedUnitCount + 60
             }
-            if reportProgress {
-                let progress = task.progress
-                if progress.completedUnitCount >= progress.totalUnitCount {
-                    progress.totalUnitCount = progress.completedUnitCount + 60
-                }
-                progress.completedUnitCount += 1
-                task.updateTitle(
-                    "Rustudio Game Session",
-                    subtitle: "Run/Play active · \(elapsed)s"
-                )
-            }
+            progress.completedUnitCount += 1
+            task.updateTitle(
+                "Rustudio Game Session",
+                subtitle: "Run/Play active · \(elapsed)s"
+            )
         }
-        timer.resume()
+        progressTimer.resume()
 
         lock.lock()
         let keep = runSessionActive && continuedRunTask === task
         if keep {
-            continuedRunTimer = timer
+            continuedProgressTimer = progressTimer
         }
         lock.unlock()
         if !keep {
-            timer.cancel()
+            progressTimer.cancel()
             task.setTaskCompleted(success: false)
+            return
         }
+        startBackgroundWakeTimerIfNeeded()
     }
 
     @available(iOS 26.0, *)
@@ -398,26 +459,28 @@ private final class RustudioIosBridge: NSObject {
             lock.unlock()
             return
         }
-        let timer = continuedRunTimer
-        continuedRunTimer = nil
+        let timer = continuedProgressTimer
+        continuedProgressTimer = nil
         continuedRunTask = nil
         continuedRunTaskActive = false
         lock.unlock()
         timer?.cancel()
         task.setTaskCompleted(success: false)
+        stopBackgroundWakeTimerIfNeeded()
     }
 
     @available(iOS 26.0, *)
     private func stopContinuedRunTask(success: Bool) {
         lock.lock()
-        let timer = continuedRunTimer
+        let timer = continuedProgressTimer
         let task = continuedRunTask
-        continuedRunTimer = nil
+        continuedProgressTimer = nil
         continuedRunTask = nil
         continuedRunTaskActive = false
         lock.unlock()
         timer?.cancel()
         task?.setTaskCompleted(success: success)
+        stopBackgroundWakeTimerIfNeeded()
     }
 
     /// Disables iOS autocorrect, auto-capitalization, spellcheck, smart quotes,
