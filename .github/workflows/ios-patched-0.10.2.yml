@@ -1,0 +1,48 @@
+name: Patched Rustudio 0.10.2 iOS IPA
+
+on:
+  push:
+    branches:
+      - build/0.10.2-patched
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  IOS_BUILD_NUMBER: 7
+
+jobs:
+  ios-patched-build:
+    timeout-minutes: 45
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Build patched iOS IPA
+        run: |
+          chmod +x tools/ios/bundle.sh
+          tools/ios/bundle.sh
+      - name: Verify patched IPA
+        run: |
+          IPA=$(ls target/ios/rustudio-*-ios.ipa | head -n 1)
+          test -f "$IPA"
+          unzip -t "$IPA"
+          unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/Rustudio'
+          unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/api-dump.json'
+          PLIST=$(unzip -p "$IPA" Payload/Rustudio.app/Info.plist)
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' /dev/stdin <<< "$PLIST")
+          BUILD=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' /dev/stdin <<< "$PLIST")
+          test "$VERSION" = "0.10.2"
+          test "$BUILD" = "7"
+          echo "Verified $VERSION build $BUILD: $IPA"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-0.10.2-patched-ios-ipa
+          path: target/ios/rustudio-*-ios.ipa
+          retention-days: 14
