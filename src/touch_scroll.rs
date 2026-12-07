@@ -127,19 +127,25 @@ impl TouchScroll {
                         TouchPhase::Move if self.id == Some(*id) => {
                             match self.mode {
                                 Mode::Pending => {
-                                    self.held.push(event);
                                     let travel = *pos - self.start;
                                     if travel.length() > START_DISTANCE {
                                         if travel.y.abs() > travel.x.abs() {
+                                            // This touch is now a panel scroll; consume the
+                                            // buffered pointer/touch sequence as one gesture.
                                             self.mode = Mode::Scrolling;
                                             self.held.clear();
                                             self.swallow_pointer_release = self.pointer_down;
                                             moved += *pos - self.last;
                                             self.last = *pos;
                                         } else {
+                                            // A horizontal drag is not a panel scroll. Replay
+                                            // the held start/moves and pass this move unchanged.
                                             self.mode = Mode::Passing;
+                                            self.held.push(event);
                                             out.append(&mut self.held);
                                         }
+                                    } else {
+                                        self.held.push(event);
                                     }
                                 }
                                 Mode::Scrolling => {
