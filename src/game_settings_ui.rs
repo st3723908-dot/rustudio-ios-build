@@ -3726,28 +3726,25 @@ mod tests {
 
     #[test]
     fn game_settings_avatar_type_is_taken_from_the_place_not_the_account() {
-        let mut doc = rustudio_core::doc::Document::empty();
-        let root = doc.dom.root_ref();
-        let starter_player = doc.dom.insert(
-            root,
-            rbx_dom_weak::InstanceBuilder::new("StarterPlayer")
-                .with_name("StarterPlayer")
-                .with_property(
-                    "GameSettingsAvatar",
-                    Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)),
-                ),
-        );
+        let place_with_type = |avatar_type: u32| {
+            let mut doc = rustudio_core::doc::Document::empty();
+            let root = doc.dom.root_ref();
+            doc.dom.insert(
+                root,
+                rbx_dom_weak::InstanceBuilder::new("StarterPlayer")
+                    .with_name("StarterPlayer")
+                    .with_property(
+                        "GameSettingsAvatar",
+                        Variant::Enum(rbx_dom_weak::types::Enum::from_u32(avatar_type)),
+                    ),
+            );
+            doc
+        };
 
         // An explicit R15 place setting remains R15 regardless of the
         // signed-in account's own avatar rig; this function reads only the place.
-        assert_eq!(place_avatar_type(&doc), 1);
-
-        doc.dom.set_property(
-            starter_player,
-            rbx_dom_weak::ustr("GameSettingsAvatar"),
-            Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0)),
-        );
-        assert_eq!(place_avatar_type(&doc), 0);
+        assert_eq!(place_avatar_type(&place_with_type(1)), 1);
+        assert_eq!(place_avatar_type(&place_with_type(0)), 0);
     }
 
     #[test]
