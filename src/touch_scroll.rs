@@ -1,4 +1,4 @@
-use egui::{Event, Modifiers, MouseWheelUnit, Pos2, TouchId, TouchPhase, Vec2};
+use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, TouchId, TouchPhase, Vec2};
 use rustudio_core::time::Instant;
 
 const START_DISTANCE: f32 = 10.0;
@@ -26,6 +26,11 @@ pub struct TouchScroll {
     held: Vec<Event>,
     velocity: Vec2,
     fling: bool,
+    /// A synthetic pointer release that belongs to an intercepted touch scroll.
+    swallow_pointer_release: bool,
+    /// Touch events that arrive after the synthesized pointer release was swallowed.
+    swallow_touch_id: Option<TouchId>,
+    pointer_down: bool,
     tick: Instant,
 }
 
@@ -39,6 +44,9 @@ impl Default for TouchScroll {
             held: Vec::new(),
             velocity: Vec2::ZERO,
             fling: false,
+            swallow_pointer_release: false,
+            swallow_touch_id: None,
+            pointer_down: false,
             tick: Instant::now(),
         }
     }
@@ -70,9 +78,19 @@ impl TouchScroll {
         let events = std::mem::take(&mut raw.events);
         let mut out = Vec::with_capacity(events.len() + 2);
         let mut moved = Vec2::ZERO;
+
         for event in events {
             match &event {
                 Event::Touch { id, phase, pos, .. } => {
+                    // A release may arrive as a separate native Touch event after
+                    // the browser/OS already sent the synthetic pointer release.
+                    if self.swallow_touch_id == Some(*id) {
+                        if matches!(phase, TouchPhase::End | TouchPhase::Cancel) {
+                            self.swallow_touch_id = None;
+                        }
+                        continue;
+                    }
+
                     match phase {
                         TouchPhase::Start if self.id.is_none() => {
                             self.id = Some(*id);
@@ -82,66 +100,128 @@ impl TouchScroll {
                             self.velocity = Vec2::ZERO;
                             self.fling = false;
                             self.mode = if eligible(*pos) { Mode::Pending } else { Mode::Passing };
+                            if self.mode == Mode::Pending {
+                                // Do not let a dock-panel touch reach the game until
+                                // it is known to be a tap/drag or a vertical scroll.
+                                self.held.push(event);
+                            } else {
+                                out.push(event);
+                            }
                         }
                         TouchPhase::Start if self.id != Some(*id) => {
-                            // Second finger touched down (pinch/multi-touch): bail out cleanly.
-                            if self.mode == Mode::Pending {
-                                out.append(&mut self.held);
+                            match self.mode {
+                                Mode::Pending => {
+                                    // Multi-touch started before scroll intent was clear:
+                                    // replay the buffered first finger and pass the gesture.
+                                    out.append(&mut self.held);
+                                    self.mode = Mode::Passing;
+                                    out.push(event);
+                                }
+                                Mode::Scrolling => {
+                                    // The vertical scroll already owns this gesture.
+                                    // A second finger must not leak into the game input path.
+                                }
+                                Mode::Passing | Mode::Idle => out.push(event),
                             }
-                            self.mode = Mode::Passing;
-                            self.fling = false;
-                            self.velocity = Vec2::ZERO;
                         }
                         TouchPhase::Move if self.id == Some(*id) => {
-                            if self.mode == Mode::Pending {
-                                let travel = *pos - self.start;
-                                if travel.length() > START_DISTANCE {
-                                    if travel.y.abs() > travel.x.abs() {
-                                        self.mode = Mode::Scrolling;
-                                        self.held.clear();
-                                    } else {
-                                        self.mode = Mode::Passing;
-                                        out.append(&mut self.held);
+                            match self.mode {
+                                Mode::Pending => {
+                                    self.held.push(event);
+                                    let travel = *pos - self.start;
+                                    if travel.length() > START_DISTANCE {
+                                        if travel.y.abs() > travel.x.abs() {
+                                            self.mode = Mode::Scrolling;
+                                            self.held.clear();
+                                            self.swallow_pointer_release = self.pointer_down;
+                                            moved += *pos - self.last;
+                                            self.last = *pos;
+                                        } else {
+                                            self.mode = Mode::Passing;
+                                            out.append(&mut self.held);
+                                        }
                                     }
                                 }
-                            }
-                            if self.mode == Mode::Scrolling {
-                                moved += *pos - self.last;
-                                self.last = *pos;
+                                Mode::Scrolling => {
+                                    moved += *pos - self.last;
+                                    self.last = *pos;
+                                }
+                                Mode::Passing | Mode::Idle => out.push(event),
                             }
                         }
-                        TouchPhase::Cancel if self.id == Some(*id) => {
-                            if self.mode == Mode::Pending {
-                                out.append(&mut self.held);
+                        (TouchPhase::End | TouchPhase::Cancel) if self.id == Some(*id) => {
+                            match self.mode {
+                                Mode::Pending => {
+                                    // A tap or a drag too short to classify remains a real
+                                    // touch interaction. Replay its original event order.
+                                    out.append(&mut self.held);
+                                    out.push(event);
+                                    self.finish(false);
+                                }
+                                Mode::Scrolling => {
+                                    let fling = matches!(phase, TouchPhase::End)
+                                        && self.velocity.length() > MIN_FLING;
+                                    if matches!(phase, TouchPhase::Cancel) {
+                                        self.swallow_pointer_release = false;
+                                    }
+                                    self.finish(fling);
+                                }
+                                Mode::Passing => {
+                                    out.push(event);
+                                    self.finish(false);
+                                }
+                                Mode::Idle => out.push(event),
                             }
-                            self.finish(false);
                         }
-                        _ => {}
+                        _ => out.push(event),
                     }
-                    out.push(event);
                 }
-                Event::PointerButton { pressed: true, .. } if self.mode == Mode::Pending => {
+                Event::PointerMoved(_) if self.mode == Mode::Pending => {
                     self.held.push(event);
                 }
-                Event::PointerButton { pressed: false, .. } => match self.mode {
-                    Mode::Pending => {
-                        out.append(&mut self.held);
+                Event::PointerMoved(_) if self.mode == Mode::Scrolling => {
+                    // Synthetic pointer motion accompanies touch scrolling on
+                    // iOS. Passing it through can look like game movement.
+                }
+                Event::PointerButton { button: PointerButton::Primary, pressed: true, .. } => {
+                    self.pointer_down = true;
+                    if self.mode == Mode::Pending {
+                        self.held.push(event);
+                    } else if self.mode != Mode::Scrolling {
+                        // A new press proves any stale release-suppression state
+                        // belongs to an older, already completed touch sequence.
+                        self.swallow_pointer_release = false;
                         out.push(event);
-                        self.finish(false);
                     }
-                    Mode::Scrolling => {
-                        let fling = self.velocity.length() > MIN_FLING;
-                        self.finish(fling);
+                }
+                Event::PointerButton { button: PointerButton::Primary, pressed: false, .. } => {
+                    self.pointer_down = false;
+                    match self.mode {
+                        Mode::Pending => {
+                            out.append(&mut self.held);
+                            out.push(event);
+                            self.finish(false);
+                        }
+                        Mode::Scrolling => {
+                            let fling = self.velocity.length() > MIN_FLING;
+                            self.swallow_touch_id = self.id;
+                            self.swallow_pointer_release = false;
+                            self.finish(fling);
+                        }
+                        Mode::Passing => {
+                            out.push(event);
+                            self.finish(false);
+                        }
+                        Mode::Idle if self.swallow_pointer_release => {
+                            self.swallow_pointer_release = false;
+                        }
+                        Mode::Idle => out.push(event),
                     }
-                    Mode::Passing => {
-                        out.push(event);
-                        self.finish(false);
-                    }
-                    Mode::Idle => out.push(event),
-                },
+                }
                 _ => out.push(event),
             }
         }
+
         let mut repaint = false;
         if moved != Vec2::ZERO {
             out.push(wheel(moved));
@@ -206,7 +286,7 @@ mod tests {
             ..Default::default()
         };
         assert!(!ts.process_with_dt(&mut raw, 0.016, |_| true));
-        assert!(!raw.events.iter().any(|e| matches!(e, Event::PointerButton { .. })));
+        assert!(raw.events.is_empty(), "pending touch events must not reach the game before the gesture is classified");
 
         let mut raw = egui::RawInput {
             events: vec![touch(1, TouchPhase::End, 52.0, 52.0), ptr_btn(false, 52.0, 52.0)],
@@ -222,6 +302,11 @@ mod tests {
             })
             .collect();
         assert_eq!(buttons, vec![true, false]);
+        let phases: Vec<TouchPhase> = raw.events.iter().filter_map(|e| match e {
+            Event::Touch { phase, .. } => Some(*phase),
+            _ => None,
+        }).collect();
+        assert_eq!(phases, vec![TouchPhase::Start, TouchPhase::End]);
     }
 
     #[test]
@@ -232,9 +317,13 @@ mod tests {
             ..Default::default()
         };
         ts.process_with_dt(&mut raw, 0.016, |_| true);
+        assert!(raw.events.is_empty(), "the initial touch and synthetic press must be buffered");
 
         let mut raw = egui::RawInput {
-            events: vec![touch(1, TouchPhase::Move, 50.0, 160.0)],
+            events: vec![
+                touch(1, TouchPhase::Move, 50.0, 160.0),
+                egui::Event::PointerMoved(Pos2::new(50.0, 160.0)),
+            ],
             ..Default::default()
         };
         assert!(ts.process_with_dt(&mut raw, 0.016, |_| true));
@@ -242,13 +331,20 @@ mod tests {
             e,
             Event::MouseWheel { delta, .. } if delta.y < -30.0
         )));
+        assert!(!raw.events.iter().any(|e| matches!(
+            e,
+            Event::Touch { .. } | Event::PointerMoved(_) | Event::PointerButton { .. }
+        )), "panel-scroll touch and pointer events must not leak into game controls");
 
         let mut raw = egui::RawInput {
             events: vec![touch(1, TouchPhase::End, 50.0, 160.0), ptr_btn(false, 50.0, 160.0)],
             ..Default::default()
         };
         assert!(ts.process_with_dt(&mut raw, 0.016, |_| true));
-        assert!(!raw.events.iter().any(|e| matches!(e, Event::PointerButton { .. })));
+        assert!(!raw.events.iter().any(|e| matches!(
+            e,
+            Event::Touch { .. } | Event::PointerButton { .. } | Event::PointerMoved(_)
+        )), "ending a scroll must not send a click or touch release to the game");
         assert!(raw.events.iter().any(|e| matches!(e, Event::MouseWheel { .. })));
     }
 
