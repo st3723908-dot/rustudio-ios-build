@@ -96,8 +96,8 @@ impl PendingEdits {
             return;
         }
         // User-owned experiences allow Edit only for Roblox friends. For a
-        // group-owned experience, individual users are Play-only; group roles
-        // receive Edit through the group's role-permission controls.
+        // group-owned experience, individual users are Play-only even when
+        // they are friends; group roles use the group's role-permission controls.
         let allowed_actions = match (owner_type, hit.subject_type, hit.is_friend) {
             (CreatorKind::User, SubjectType::User, true) => {
                 vec![CollaboratorAction::Play, CollaboratorAction::Edit]
