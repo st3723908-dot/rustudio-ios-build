@@ -41,6 +41,73 @@ pub mod templates;
 
 type Listing = Option<Result<Vec<Experience>, String>>;
 
+/// Roblox exposes collaborators through the Start Page's "Shared with Me"
+/// experience list, not as a separate pending-invite object. Rustudio presents
+/// newly shared experiences as join prompts and remembers the user's response.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct CollaborationInvitePrefs {
+    #[serde(default)]
+    responded_universes: Vec<u64>,
+}
+
+impl CollaborationInvitePrefs {
+    fn file() -> PathBuf {
+        std::env::var_os("RUSTUDIO_COLLAB_INVITES")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| rustudio_core::paths::config().join("rustudio").join("collaboration-invites.json"))
+    }
+
+    fn load() -> Self {
+        #[cfg(target_arch = "wasm32")]
+        {
+            return web_sys::window()
+                .and_then(|w| w.local_storage().ok().flatten())
+                .and_then(|s| s.get_item("rustudio_collaboration_invites_v1").ok().flatten())
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        std::fs::read_to_string(Self::file())
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn has_responded(&self, universe_id: u64) -> bool {
+        self.responded_universes.contains(&universe_id)
+    }
+
+    fn respond(&mut self, universe_id: u64) -> Result<(), String> {
+        if universe_id == 0 {
+            return Err("The shared experience has no valid universe ID.".into());
+        }
+        if !self.responded_universes.contains(&universe_id) {
+            self.responded_universes.push(universe_id);
+        }
+        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        #[cfg(target_arch = "wasm32")]
+        {
+            let storage = web_sys::window()
+                .and_then(|w| w.local_storage().ok().flatten())
+                .ok_or_else(|| "Browser local storage is unavailable.".to_string())?;
+            storage
+                .set_item("rustudio_collaboration_invites_v1", &text)
+                .map_err(|e| format!("Could not save invitation response: {e:?}"))?;
+            return Ok(());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let file = Self::file();
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            }
+            let tmp = file.with_extension("json.tmp");
+            std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+            std::fs::rename(&tmp, &file).map_err(|e| format!("{}: {e}", file.display()))
+        }
+    }
+}
+
 /// Lists carry the load generation they were asked in ([`StartPage::gen`]):
 /// one from before a Refresh or account switch is dropped.
 enum Msg {
@@ -90,6 +157,8 @@ pub struct StartPage {
     groups: Option<Result<Vec<GroupInfo>, String>>,
     icons: HashMap<u64, egui::TextureHandle>,
     icons_asked: HashSet<u64>,
+    /// Local accept/dismiss choices for the Shared with Me invite inbox.
+    invites: CollaborationInvitePrefs,
     /// Whether the lists were loaded for a signed-in session yet.
     loaded_signed_in: bool,
     /// Studio's templates in its order: Roblox's list once it arrives,
@@ -156,6 +225,7 @@ impl Default for StartPage {
             icons: HashMap::new(),
             icons_asked: HashSet::new(),
             loaded_signed_in: false,
+            invites: CollaborationInvitePrefs::load(),
             templates: templates::measured(),
             templates_asked: false,
             template_tab: None,
@@ -195,6 +265,8 @@ enum Do {
     OpenFile(Option<PathBuf>),
     OpenFolder,
     Cloud(u64, bool),
+    AcceptInvite { universe_id: u64, place_id: u64 },
+    DeclineInvite(u64),
     Forget(u64),
     ForgetFile(PathBuf),
     Refresh,
@@ -342,7 +414,7 @@ impl StartPage {
     /// RUSTUDIO_START_PAGE=recent|mine|shared|files|group:<id>: start
     /// scrolled there.
     pub fn open_page(&mut self, name: &str) {
-        if matches!(name, "recent" | "mine" | "shared" | "files") || group_id(name).is_some() {
+        if matches!(name, "recent" | "mine" | "shared" | "files" | "invites") || group_id(name).is_some() {
             self.jump = Some(name.to_string());
         }
     }
@@ -930,6 +1002,15 @@ impl Editor {
                     self.start.url_error = None;
                     self.open_cloud(p, None, copy);
                 }
+                Do::AcceptInvite { universe_id, place_id } => {
+                    self.start.url_error = self.start.invites.respond(universe_id).err();
+                    if self.start.url_error.is_none() {
+                        self.open_cloud(place_id, None, false);
+                    }
+                }
+                Do::DeclineInvite(universe_id) => {
+                    self.start.url_error = self.start.invites.respond(universe_id).err();
+                }
                 Do::Forget(p) => {
                     let _ = self.cloud.cache.forget(p);
                 }
@@ -1073,6 +1154,7 @@ impl Editor {
         let mut entries: Vec<(String, String, bool)> = vec![
             ("recent".into(), "Recent".into(), false),
             ("files".into(), "Recent Files".into(), false),
+            ("invites".into(), "Collaborate".into(), false),
             ("mine".into(), "My Experiences".into(), false),
             ("shared".into(), "Shared with Me".into(), false),
         ];
@@ -1241,6 +1323,7 @@ impl Editor {
                     for (key, label, _indent) in entries {
                         let short = match key.as_str() {
                             "files" => "Files".to_string(),
+                            "invites" => "Collab".to_string(),
                             "shared" => "Shared".to_string(),
                             _ => label,
                         };
@@ -1506,6 +1589,8 @@ impl Editor {
             ui.add_space(8.0);
         }
 
+        self.start_collaboration_invites_section(ui, searching, touch, todo);
+
         let files = self.ui.recent.iter().filter(|p| self.matches(&p.display().to_string())).count();
         if !(searching && files == 0) && self.fold_header(ui, "files", "Recent Files", Some(files.to_string()), touch, todo) {
             self.start_files(ui, usize::MAX, touch, todo);
@@ -1556,6 +1641,123 @@ impl Editor {
         }
 
         ui.add_space(24.0);
+    }
+
+    /// New experiences in Roblox's Shared with Me list, shown as explicit
+    /// join/decline decisions before they are opened from Rustudio.
+    fn start_collaboration_invites_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        searching: bool,
+        touch: bool,
+        todo: &mut Vec<Do>,
+    ) {
+        let shared = self.start.lists.get(&ExperienceSource::Shared).and_then(|p| p.list.clone());
+        let all = match &shared {
+            Some(Ok(items)) => items,
+            _ => {
+                if !searching {
+                    if self.fold_header(ui, "invites", "Collaborate", None, touch, todo) {
+                        match shared {
+                            None => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(RichText::new("Checking shared experiences…").color(theme::text_dim()));
+                                });
+                            }
+                            Some(Err(e)) => {
+                                ui.label(RichText::new(format!("Could not load collaboration invitations: {e}")).color(theme::warn()));
+                            }
+                            Some(Ok(_)) => {}
+                        }
+                        ui.add_space(8.0);
+                    }
+                }
+                return;
+            }
+        };
+
+        let invites: Vec<Experience> = all
+            .iter()
+            .filter(|e| !self.start.invites.has_responded(e.id))
+            .filter(|e| e.root_place_id.is_some())
+            .filter(|e| self.matches(&e.name) || self.matches(&creator(e)))
+            .cloned()
+            .collect();
+
+        if searching && invites.is_empty() {
+            return;
+        }
+        let count = invites.len().to_string();
+        if !self.fold_header(ui, "invites", "Collaborate · Invitations", Some(count), touch, todo) {
+            ui.add_space(8.0);
+            return;
+        }
+
+        if invites.is_empty() {
+            ui.label(RichText::new(
+                "No new collaboration invitations. Experiences already shared with you remain under Shared with Me.",
+            ).color(theme::text_dim()));
+            ui.add_space(8.0);
+            return;
+        }
+
+        let missing: Vec<u64> = invites
+            .iter()
+            .map(|e| e.id)
+            .filter(|id| !self.start.icons_asked.contains(id))
+            .collect();
+        if !missing.is_empty() {
+            self.start_icons(missing);
+        }
+
+        for invite in invites {
+            let place_id = invite.root_place_id.unwrap_or(0);
+            let universe_id = invite.id;
+            let icon = self.start.icons.get(&universe_id).map(|t| t.id());
+            egui::Frame::new()
+                .fill(theme::panel())
+                .stroke(Stroke::new(1.0, theme::divider()))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(if touch { 10 } else { 8 }))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (thumb_rect, _) = ui.allocate_exact_size(Vec2::splat(if touch { 48.0 } else { 42.0 }), Sense::hover());
+                        icon_thumb(ui.painter(), thumb_rect, icon, &invite.name);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&invite.name).strong().color(theme::text()));
+                            ui.label(RichText::new(format!("Creator: {}", creator(&invite))).size(12.0).color(theme::text_dim()));
+                            ui.label(RichText::new(if invite.team_create == Some(true) {
+                                "Live Team Create is enabled"
+                            } else {
+                                "Team Create is off · opens the latest saved place"
+                            }).size(11.5).color(theme::text_dim()));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let no = ui.add_sized(
+                                [if touch { 64.0 } else { 56.0 }, if touch { 36.0 } else { 30.0 }],
+                                egui::Button::new("No").fill(theme::panel_dark()),
+                            ).on_hover_text("Dismiss in Rustudio only; Roblox sharing permissions are unchanged.");
+                            if no.clicked() {
+                                todo.push(Do::DeclineInvite(universe_id));
+                            }
+                            let yes = ui.add_sized(
+                                [if touch { 92.0 } else { 80.0 }, if touch { 36.0 } else { 30.0 }],
+                                egui::Button::new(RichText::new("Yes · Join").color(Color32::WHITE))
+                                    .fill(theme::accent()),
+                            ).on_hover_text("Open this shared experience. If Team Create is enabled, Rustudio joins the live session.");
+                            if yes.clicked() && place_id != 0 {
+                                todo.push(Do::AcceptInvite { universe_id, place_id });
+                            }
+                        });
+                    });
+                });
+            ui.add_space(6.0);
+        }
+        ui.label(RichText::new(
+            "Invitations are identified from Roblox's Shared with Me list. Declining hides the prompt in Rustudio; it does not remove your Roblox access.",
+        ).size(11.0).color(theme::text_dim()));
+        ui.add_space(8.0);
     }
 
     /// "Open a Template", as Studio's Home page has it: Roblox's templates
