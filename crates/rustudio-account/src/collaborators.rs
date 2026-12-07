@@ -1010,6 +1010,8 @@ impl CloudApi {
             }
         }
 
+        // Keep browser permission choices consistent with native builds.
+        restrict_user_edit_permissions(owner_type, &mut collaborators, &friends);
         collaborators.sort_by(|a, b| {
             b.is_owner
                 .cmp(&a.is_owner)
