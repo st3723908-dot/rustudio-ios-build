@@ -184,6 +184,9 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
         self.redraw_wanted = None;
         #[cfg(any(target_os = "ios", target_os = "android"))]
         rustudio_account::quick_login::set_app_suspended(true);
+        if let Some(app) = self.app_handle.borrow().as_ref().and_then(Weak::upgrade) {
+            app.borrow_mut().on_suspended();
+        }
         rustudio_core::rustudio_settings::flush();
         #[cfg(target_os = "android")]
         {
@@ -321,7 +324,28 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if cfg!(any(target_os = "ios", target_os = "android")) && self.suspended {
+        if self.suspended {
+            // UIKit forbids Metal command submissions while an iOS app is
+            // backgrounded. A user-started BGContinuedProcessingTask (iOS 26+),
+            // or the short UIApplication background-task allowance on older
+            // releases, keeps the process eligible to tick its CPU simulation.
+            // Only the hidden/headless Play path runs here; it never renders.
+            #[cfg(target_os = "ios")]
+            if rustudio_core::ios_ffi::background_run_active() {
+                let now = Instant::now();
+                let next = self
+                    .app_handle
+                    .borrow()
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .and_then(|app| app.borrow_mut().tick_between_frames(now, true));
+                if let Some(deadline) = next {
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                } else {
+                    event_loop.set_control_flow(ControlFlow::Wait);
+                }
+                return;
+            }
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
