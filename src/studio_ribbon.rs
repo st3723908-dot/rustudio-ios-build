@@ -651,6 +651,23 @@ impl Editor {
             if mode.is_none() && resp.clicked() {
                 self.start_run(self.ui.run_type);
             }
+
+            // Run is a separate server-only action: it executes scripts and
+            // physics without creating a client or spawning a local player.
+            let run_resp = ui
+                .add_enabled(
+                    mode.is_none(),
+                    egui::Button::new(egui::RichText::new("Run").size(11.5))
+                        .min_size(Vec2::new(38.0, 24.0)),
+                )
+                .on_hover_text("Run (F8): execute server scripts and physics without a client or character");
+            self.ui_rects.insert("test.run", run_resp.rect);
+            if mode.is_none() && run_resp.clicked() {
+                let selected_type = self.ui.run_type;
+                self.start_run(RunType::Run);
+                self.ui.run_type = selected_type;
+            }
+
             let resp = top_icon(ui, "player-pause-filled", theme::text(), false).on_hover_text("Pause: not in rustudio yet");
             self.ui_rects.insert("test.pause", resp.rect);
             let stop_tip = if self.game.is_multi_window() {
@@ -2261,6 +2278,7 @@ mod tests {
         let left_keys = [
             "test.type",
             "test.play",
+            "test.run",
             "test.pause",
             "test.stop",
             "test.device_simulator",
