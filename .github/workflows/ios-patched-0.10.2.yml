@@ -39,7 +39,7 @@ jobs:
           VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' /dev/stdin <<< "$PLIST")
           BUILD=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' /dev/stdin <<< "$PLIST")
           test "$VERSION" = "0.10.2"
-          test "$BUILD" = "7"
+          test "$BUILD" = "22"
           echo "Verified $VERSION build $BUILD: $IPA"
       - uses: actions/upload-artifact@v4
         with:
