@@ -35,9 +35,11 @@ jobs:
           unzip -t "$IPA"
           unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/Rustudio'
           unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/api-dump.json'
-          PLIST=$(unzip -p "$IPA" Payload/Rustudio.app/Info.plist)
-          VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' /dev/stdin <<< "$PLIST")
-          BUILD=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' /dev/stdin <<< "$PLIST")
+          TMP_PLIST=$(mktemp)
+          unzip -p "$IPA" Payload/Rustudio.app/Info.plist > "$TMP_PLIST"
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$TMP_PLIST")
+          BUILD=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$TMP_PLIST")
+          rm -f "$TMP_PLIST"
           test "$VERSION" = "0.10.2"
           test "$BUILD" = "22"
           echo "Verified $VERSION build $BUILD: $IPA"
