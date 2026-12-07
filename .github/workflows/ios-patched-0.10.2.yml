@@ -10,7 +10,7 @@ permissions:
 
 env:
   CARGO_INCREMENTAL: 0
-  IOS_BUILD_NUMBER: 7
+  IOS_BUILD_NUMBER: 21
 
 jobs:
   ios-patched-build:
