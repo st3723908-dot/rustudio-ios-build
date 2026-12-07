@@ -414,12 +414,19 @@ impl MobileUiState {
     /// These areas must not also become a 3D viewport look/gizmo gesture.
     /// The fly joystick and altitude rocker are intentionally excluded:
     /// their dedicated touch handlers own them.
-    pub fn blocks_viewport_touch(&self, pos: Pos2) -> bool {
-        self.widget_rects.iter().any(|(id, rect)| {
-            !matches!(id.as_str(), "joystick" | "altitude")
-                && rect.is_positive()
-                && rect.contains(pos)
+    /// Returns a snapshot-friendly iterator over mobile UI rectangles that
+    /// own their own touch gestures. The viewport collects these before
+    /// processing touches so its routing closure does not borrow MobileUiState
+    /// while the same frame updates joystick and viewport-touch state.
+    pub fn viewport_touch_exclusion_rects(&self) -> impl Iterator<Item = Rect> + '_ {
+        self.widget_rects.iter().filter_map(|(id, rect)| {
+            (!matches!(id.as_str(), "joystick" | "altitude") && rect.is_positive())
+                .then_some(*rect)
         })
+    }
+
+    pub fn blocks_viewport_touch(&self, pos: Pos2) -> bool {
+        self.viewport_touch_exclusion_rects().any(|rect| rect.contains(pos))
     }
 
     /// Smoothed `[0, 1]` horizontal slide progress for a right-docked drawer
