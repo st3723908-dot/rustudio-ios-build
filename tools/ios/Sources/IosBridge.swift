@@ -293,7 +293,12 @@ private final class RustudioIosBridge: NSObject {
             self?.expireLegacyRunTask()
         }
 
-        guard identifier != .invalid else { return }
+        guard identifier != .invalid else {
+            // BGContinuedProcessingTask can still grant background time even
+            // when UIKit cannot issue the shorter legacy assertion.
+            startBackgroundWakeTimerIfNeeded()
+            return
+        }
         lock.lock()
         let keep = runSessionActive && appIsBackgrounded && !legacyRunTaskActive
         if keep {
