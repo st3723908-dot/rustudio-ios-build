@@ -355,6 +355,39 @@ mod tests {
     }
 
     #[test]
+    fn pointer_release_before_touch_end_is_consumed() {
+        let mut ts = TouchScroll::default();
+        let mut raw = egui::RawInput {
+            events: vec![touch(7, TouchPhase::Start, 80.0, 220.0), ptr_btn(true, 80.0, 220.0)],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+        assert!(raw.events.is_empty());
+
+        let mut raw = egui::RawInput {
+            events: vec![touch(7, TouchPhase::Move, 80.0, 170.0)],
+            ..Default::default()
+        };
+        assert!(ts.process_with_dt(&mut raw, 0.016, |_| true));
+        assert!(!raw.events.iter().any(|e| matches!(e, Event::Touch { .. })));
+
+        // Some iOS/browser input streams deliver pointerup before touchend.
+        let mut raw = egui::RawInput {
+            events: vec![ptr_btn(false, 80.0, 170.0)],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+        assert!(!raw.events.iter().any(|e| matches!(e, Event::PointerButton { .. })));
+
+        let mut raw = egui::RawInput {
+            events: vec![touch(7, TouchPhase::End, 80.0, 170.0)],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+        assert!(!raw.events.iter().any(|e| matches!(e, Event::Touch { .. })));
+    }
+
+    #[test]
     fn horizontal_drag_passes_through_without_scrolling() {
         let mut ts = TouchScroll::default();
         let mut raw = egui::RawInput {
@@ -369,6 +402,8 @@ mod tests {
         };
         assert!(!ts.process_with_dt(&mut raw, 0.016, |_| true));
         assert!(raw.events.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. })));
+        assert!(raw.events.iter().any(|e| matches!(e, Event::Touch { phase: TouchPhase::Start, .. })));
+        assert!(raw.events.iter().any(|e| matches!(e, Event::Touch { phase: TouchPhase::Move, .. })));
         assert!(!raw.events.iter().any(|e| matches!(e, Event::MouseWheel { .. })));
     }
 
