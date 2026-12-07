@@ -242,6 +242,36 @@ fn parse_roblox_error(body: &str, status: u16, what: &str) -> Error {
     }
 }
 
+/// Restricts individual-user Edit choices to Roblox's supported ownership
+/// rules before the snapshot reaches the collaborator UI:
+/// - user-owned experience: only Roblox friends can receive Edit;
+/// - group-owned experience: individual users receive Play, while group
+///   rolesets carry Edit permissions.
+fn restrict_user_edit_permissions(
+    owner_type: CreatorKind,
+    collaborators: &mut [CollaboratorEntry],
+    friends: &[CollaboratorSearchHit],
+) {
+    let friend_ids: HashSet<u64> = friends
+        .iter()
+        .filter(|friend| friend.subject_type == SubjectType::User && friend.is_friend)
+        .map(|friend| friend.subject_id)
+        .collect();
+
+    for entry in collaborators
+        .iter_mut()
+        .filter(|entry| entry.subject_type == SubjectType::User && !entry.is_owner)
+    {
+        let edit_allowed =
+            owner_type == CreatorKind::User && friend_ids.contains(&entry.subject_id);
+        if !edit_allowed {
+            // Set a non-empty list so CollaboratorEntry::can_grant cannot
+            // fall back to its permissive legacy default.
+            entry.allowed_actions = vec![CollaboratorAction::Play];
+        }
+    }
+}
+
 fn percent_encode_query(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -478,6 +508,7 @@ impl CloudApi {
         }
 
         // Sort collaborators cleanly: owner first, then users, groups, rolesets alphabetically.
+        restrict_user_edit_permissions(owner_type, &mut collaborators, &friends);
         collaborators.sort_by(|a, b| {
             b.is_owner
                 .cmp(&a.is_owner)
@@ -1284,6 +1315,38 @@ mod tests {
     }
 
     #[test]
+    fn individual_user_edit_requires_friendship_and_user_owned_experience() {
+        let user_entry = |id| CollaboratorEntry {
+            subject_type: SubjectType::User,
+            subject_id: id,
+            name: format!("user_{id}"),
+            display_name: None,
+            group_id: None,
+            group_name: None,
+            role_rank: None,
+            action: CollaboratorAction::Edit,
+            allowed_actions: vec![CollaboratorAction::Play, CollaboratorAction::Edit],
+            is_owner: false,
+        };
+        let friends = vec![CollaboratorSearchHit {
+            subject_type: SubjectType::User,
+            subject_id: 303,
+            name: "friend".into(),
+            display_name: "Friend".into(),
+            is_friend: true,
+        }];
+        let mut collaborators = vec![user_entry(202), user_entry(303)];
+
+        restrict_user_edit_permissions(CreatorKind::User, &mut collaborators, &friends);
+        assert_eq!(collaborators[0].allowed_actions, vec![CollaboratorAction::Play]);
+        assert!(collaborators[1].can_grant(CollaboratorAction::Edit));
+
+        restrict_user_edit_permissions(CreatorKind::Group, &mut collaborators, &friends);
+        assert_eq!(collaborators[1].allowed_actions, vec![CollaboratorAction::Play]);
+        assert!(!collaborators[1].can_grant(CollaboratorAction::Edit));
+    }
+
+    #[test]
     fn fetch_collaborators_parses_users_groups_rolesets_active_and_friends() {
         let mock = MockServer::start(Arc::new(|req: &MockRequest| {
             match (req.method.as_str(), path_only(&req.path)) {
@@ -1337,6 +1400,8 @@ mod tests {
         assert_eq!(snap.active_members[0].user_id, 202);
         assert_eq!(snap.friends.len(), 1);
         assert_eq!(snap.friends[0].name, "alice");
+        let bob = snap.collaborators.iter().find(|entry| entry.subject_id == 202).unwrap();
+        assert_eq!(bob.allowed_actions, vec![CollaboratorAction::Play]);
 
         // Non-owner Edit collaborator must NOT get can_manage even though
         // develop/v1/universes/{id}/permissions returns canManage: true.
