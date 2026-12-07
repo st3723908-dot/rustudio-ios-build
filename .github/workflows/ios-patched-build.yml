@@ -34,6 +34,10 @@ jobs:
           grep -q 'retryable_transport_error' src/toolbox/api.rs
           grep -q 'Checking ownership' src/toolbox/model.rs
           grep -q 'Browse Files' tools/ios/Sources/IosBridge.swift
+          grep -q 'blocks_viewport_touch' src/mobile_ui.rs
+          grep -q 'self.mobile_ui.blocks_viewport_touch(p)' src/viewport.rs
+          grep -q 'CollaborationInvitePrefs' src/start_page.rs
+          grep -q 'AcceptInvite' src/start_page.rs
       - name: Build unsigned iOS IPA
         env:
           IOS_BUILD_NUMBER: ${{ github.run_number }}
