@@ -48,6 +48,9 @@ unsafe extern "C" {
 
     fn rustudio_ios_alert(title: *const c_char, body: *const c_char);
     fn rustudio_ios_fallback_fonts() -> *mut c_char;
+    fn rustudio_ios_begin_run_session();
+    fn rustudio_ios_end_run_session();
+    fn rustudio_ios_background_run_active() -> bool;
     fn rustudio_ios_is_ipad() -> bool;
 }
 
@@ -172,6 +175,21 @@ pub fn fallback_font_files() -> Vec<String> {
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+/// Starts the native background-continuation request for a user-started Run/Play session.
+pub fn begin_run_session() {
+    unsafe { rustudio_ios_begin_run_session() };
+}
+
+/// Ends the native background-continuation request when the user stops Run/Play.
+pub fn end_run_session() {
+    unsafe { rustudio_ios_end_run_session() };
+}
+
+/// True only while an active Run/Play session has an iOS background execution grant.
+pub fn background_run_active() -> bool {
+    unsafe { rustudio_ios_background_run_active() }
 }
 
 /// True when running on an iPad (`UIDevice.current.userInterfaceIdiom == .pad`).
