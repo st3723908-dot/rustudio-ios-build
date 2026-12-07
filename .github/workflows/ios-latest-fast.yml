@@ -14,7 +14,7 @@ concurrency:
 
 env:
   CARGO_INCREMENTAL: 0
-  IOS_BUILD_NUMBER: 31
+  IOS_BUILD_NUMBER: 32
 
 jobs:
   ios-latest-ipa:
@@ -22,6 +22,10 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '26.2'
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -49,13 +53,13 @@ jobs:
           VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$TMP_PLIST")
           BUILD=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$TMP_PLIST")
           test "$VERSION" = "0.10.2"
-          test "$BUILD" = "31"
+          test "$BUILD" = "32"
           plutil -extract BGTaskSchedulerPermittedIdentifiers xml1 -o - "$TMP_PLIST" | grep -q 'io.github.rippelz.rustudio.continued-run'
           rm -f "$TMP_PLIST"
-          echo "Verified latest source $GITHUB_SHA as Rustudio $VERSION build $BUILD: $IPA"
+          echo "Verified latest source $GITHUB_SHA as Rustudio $VERSION build $BUILD with Xcode 26.2: $IPA"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rustudio-0.10.2-background-ios-build31
+          name: rustudio-0.10.2-background-ios-build32
           path: target/ios/rustudio-*-ios.ipa
           retention-days: 14
