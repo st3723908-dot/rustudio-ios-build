@@ -1520,6 +1520,12 @@ impl Editor {
         if crate::project::name_of(&path).ends_with(".project.json") {
             return self.open_project(&path);
         }
+        // .rbxm/.rbxmx files are insertions, not replacement places. This is
+        // especially important on iOS, where Files passes both formats here.
+        if is_roblox_model_path(&path) {
+            self.insert_model_file(path);
+            return;
+        }
         match Document::open(&path) {
             Ok(d) => {
                 let n = d.dom.descendants().count();
@@ -1888,10 +1894,16 @@ impl Editor {
             return;
         }
         if lower.ends_with(".rbxm") || lower.ends_with(".rbxmx") {
-            let parent = self.paste_target(false);
-            let refs = self.game.doc.paste(bytes, parent, "Insert from file");
-            self.info(format!("Inserted {} object(s) from {name}", refs.len()));
-            self.select(refs);
+            let parent = self.ensure_workspace_for_model_import();
+            match rustudio_core::asset_import::import_local_bytes(
+                name,
+                bytes,
+                None,
+                rustudio_core::asset_import::TargetKind::Workspace,
+            ) {
+                Ok(dom) => self.paste_imported_dom(dom, parent, None, name),
+                Err(e) => self.error(format!("Failed to insert {name}: {e}")),
+            }
             return;
         }
         match Document::from_place_bytes(bytes, name.to_string()) {
@@ -1973,6 +1985,22 @@ impl Editor {
         }
     }
 
+    /// Ensure model imports always have a real place Workspace to land in.
+    /// A standalone Model document has no Workspace; import should start a
+    /// fresh place instead of creating children directly under DataModel.
+    fn ensure_workspace_for_model_import(&mut self) -> Ref {
+        if self.game.doc.kind != DocKind::Place {
+            self.new_place();
+        }
+        if self.game.doc.workspace().is_none() {
+            self.game.doc.ensure_services();
+        }
+        self.game
+            .doc
+            .workspace()
+            .unwrap_or_else(|| self.game.doc.dom.root_ref())
+    }
+
     pub fn insert_from_file(&mut self) {
         use crate::file_dialog::{Kind, Purpose};
         let d = rfd::AsyncFileDialog::new()
@@ -2001,8 +2029,14 @@ impl Editor {
             let rect = self.game.viewport_rect;
             (rect.is_positive() && rect.contains(pos)).then(|| self.toolbox_drop_target(rect, pos))
         });
-        let parent = self.paste_target(false);
-        let target = if drop_target.is_some() {
+        let workspace_model = is_workspace_model_import_path(&path);
+        let workspace = if workspace_model {
+            Some(self.ensure_workspace_for_model_import())
+        } else {
+            None
+        };
+        let parent = workspace.unwrap_or_else(|| self.paste_target(false));
+        let target = if drop_target.is_some() || workspace_model {
             rustudio_core::asset_import::TargetKind::Workspace
         } else {
             self.import_target_kind(parent)
@@ -6316,6 +6350,79 @@ fn paste_target_for(doc: &Document, into: bool) -> Ref {
             _ => doc.default_parent(),
         },
         None => doc.default_parent(),
+    }
+}
+
+
+/// .rbxm/.rbxmx are model documents that must be inserted into an existing
+/// place when selected via File > Open; .rbxl/.rbxlx remain whole-place opens.
+fn is_roblox_model_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rbxm") || ext.eq_ignore_ascii_case("rbxmx"))
+}
+
+/// Local 3D scene/model files always import into Workspace. Images and audio
+/// can still use the current selection as their contextual parent.
+fn is_workspace_model_import_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ["rbxm", "rbxmx", "fbx", "obj", "gltf", "glb", "mesh"]
+                .iter()
+                .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+        })
+}
+
+#[cfg(test)]
+mod model_import_path_tests {
+    use super::{is_roblox_model_path, is_workspace_model_import_path, DocKind, Document};
+    use std::path::Path;
+
+    #[test]
+    fn open_file_distinguishes_models_from_whole_places_case_insensitively() {
+        assert!(is_roblox_model_path(Path::new("/tmp/character.rbxm")));
+        assert!(is_roblox_model_path(Path::new("/tmp/character.RBXMX")));
+        assert!(!is_roblox_model_path(Path::new("/tmp/game.rbxl")));
+        assert!(!is_roblox_model_path(Path::new("/tmp/game.RBXLX")));
+        assert!(!is_roblox_model_path(Path::new("/tmp/character.fbx")));
+    }
+
+    #[test]
+    fn scene_models_import_to_workspace_but_images_and_audio_keep_context() {
+        for file in ["model.rbxm", "model.rbxmx", "model.fbx", "model.obj", "model.gltf", "model.glb", "model.mesh"] {
+            assert!(is_workspace_model_import_path(Path::new(file)), "{file}");
+        }
+        for file in ["texture.png", "sound.ogg", "clip.mp3"] {
+            assert!(!is_workspace_model_import_path(Path::new(file)), "{file}");
+        }
+    }
+
+    #[test]
+    fn binary_model_fixture_pastes_into_workspace_without_replacing_place() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/laser-tag-9912496701.rbxm");
+        let bytes = std::fs::read(&path).expect("model fixture");
+        let mut place = Document::new_place();
+        let workspace = place.workspace().expect("place Workspace");
+        let imported = rustudio_core::asset_import::import_local_bytes(
+            "laser-tag-9912496701.rbxm",
+            &bytes,
+            None,
+            rustudio_core::asset_import::TargetKind::Workspace,
+        )
+        .expect("decode model fixture");
+
+        let roots = place.try_paste_dom(imported, workspace, "Insert from file");
+        assert!(!roots.is_empty(), "fixture should contain root instances");
+        assert!(roots.iter().all(|r| {
+            place
+                .dom
+                .get_by_ref(*r)
+                .is_some_and(|instance| instance.parent() == workspace)
+        }));
+        assert_eq!(place.kind, DocKind::Place, "model insertion keeps the active place");
+        assert_eq!(place.workspace(), Some(workspace));
     }
 }
 
