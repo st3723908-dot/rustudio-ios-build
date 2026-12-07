@@ -15,7 +15,7 @@ concurrency:
 
 env:
   CARGO_INCREMENTAL: 0
-  IOS_BUILD_NUMBER: 25
+  IOS_BUILD_NUMBER: 26
 
 jobs:
   ios-patched-build:
@@ -48,7 +48,7 @@ jobs:
           BUILD=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$TMP_PLIST")
           rm -f "$TMP_PLIST"
           test "$VERSION" = "0.10.2"
-          test "$BUILD" = "25"
+          test "$BUILD" = "26"
           echo "Verified $VERSION build $BUILD: $IPA"
       - uses: actions/upload-artifact@v4
         with:
