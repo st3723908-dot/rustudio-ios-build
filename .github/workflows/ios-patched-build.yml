@@ -39,6 +39,15 @@ jobs:
           grep -q 'viewport_touch_exclusion_rects' src/mobile_ui.rs
           grep -q 'CollaborationInvitePrefs' src/start_page.rs
           grep -q 'AcceptInvite' src/start_page.rs
+          grep -q 'owner_type == CreatorKind::User && hit.is_friend' src/collaborate_ui.rs
+          grep -q 'entry.can_grant(action)' src/collaborate_ui.rs
+          grep -q 'resolve_place_avatar_rig' crates/rustudio-player/src/play.rs
+          grep -q 'doc.avatar_type()' src/cloud_ui.rs
+      - name: Test collaboration permission and avatar rig regressions
+        run: |
+          cargo test -p rustudio --lib new_collaborator_edit_is_limited_to_friends_of_user_owned_experiences
+          cargo test -p rustudio --lib group_owned_experiences_do_not_grant_edit_to_individual_users
+          cargo test -p rustudio-player --lib place_avatar_rig_tests
       - name: Build unsigned iOS IPA
         env:
           IOS_BUILD_NUMBER: ${{ github.run_number }}
