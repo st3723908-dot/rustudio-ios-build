@@ -142,7 +142,7 @@ impl PendingEdits {
         action: CollaboratorAction,
     ) {
         if let Some(existing) = baseline.iter().find(|e| e.key() == key) {
-            if !existing.can_grant(action) {
+            if existing.is_owner || !existing.can_grant(action) {
                 return;
             }
             if action == existing.action {
