@@ -85,10 +85,19 @@ impl TouchScroll {
                     // A release may arrive as a separate native Touch event after
                     // the browser/OS already sent the synthetic pointer release.
                     if self.swallow_touch_id == Some(*id) {
-                        if matches!(phase, TouchPhase::End | TouchPhase::Cancel) {
-                            self.swallow_touch_id = None;
+                        match phase {
+                            TouchPhase::End | TouchPhase::Cancel | TouchPhase::Move => {
+                                if matches!(phase, TouchPhase::End | TouchPhase::Cancel) {
+                                    self.swallow_touch_id = None;
+                                }
+                                continue;
+                            }
+                            TouchPhase::Start => {
+                                // Some mobile event streams can drop the old End.
+                                // A reused id starts a new gesture, not a continuation.
+                                self.swallow_touch_id = None;
+                            }
                         }
-                        continue;
                     }
 
                     match phase {
@@ -168,7 +177,12 @@ impl TouchScroll {
                                     let fling = matches!(phase, TouchPhase::End)
                                         && self.velocity.length() > MIN_FLING;
                                     if matches!(phase, TouchPhase::Cancel) {
-                                        self.swallow_pointer_release = false;
+                                        // Cancel ends the touch, but the platform can still
+                                        // emit its synthetic pointer-up afterward.
+                                        self.swallow_pointer_release = self.pointer_down;
+                                        self.pointer_down = false;
+                                    } else {
+                                        self.pointer_down = false;
                                     }
                                     self.finish(fling);
                                 }
@@ -385,6 +399,67 @@ mod tests {
         };
         ts.process_with_dt(&mut raw, 0.016, |_| true);
         assert!(!raw.events.iter().any(|e| matches!(e, Event::Touch { .. })));
+    }
+
+    #[test]
+    fn reused_touch_id_starts_a_new_gesture_after_missing_end() {
+        let mut ts = TouchScroll::default();
+        let mut raw = egui::RawInput {
+            events: vec![touch(9, TouchPhase::Start, 80.0, 220.0), ptr_btn(true, 80.0, 220.0)],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+
+        let mut raw = egui::RawInput {
+            events: vec![touch(9, TouchPhase::Move, 80.0, 170.0)],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+
+        // Simulate an OS that dropped both the pointer-up and TouchEnd.
+        // The same TouchId may be reused by the next physical gesture.
+        let mut raw = egui::RawInput {
+            events: vec![touch(9, TouchPhase::Start, 260.0, 220.0)],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+
+        let mut raw = egui::RawInput {
+            events: vec![touch(9, TouchPhase::End, 260.0, 220.0), ptr_btn(false, 260.0, 220.0)],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+        assert!(raw.events.iter().any(|e| matches!(e, Event::Touch { phase: TouchPhase::Start, .. })));
+        assert!(raw.events.iter().any(|e| matches!(e, Event::Touch { phase: TouchPhase::End, .. })));
+    }
+
+    #[test]
+    fn cancel_consumes_the_later_synthetic_pointer_release() {
+        let mut ts = TouchScroll::default();
+        let mut raw = egui::RawInput {
+            events: vec![touch(11, TouchPhase::Start, 80.0, 220.0), ptr_btn(true, 80.0, 220.0)],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+
+        let mut raw = egui::RawInput {
+            events: vec![touch(11, TouchPhase::Move, 80.0, 170.0)],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+
+        let mut raw = egui::RawInput {
+            events: vec![touch(11, TouchPhase::Cancel, 80.0, 170.0)],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+
+        let mut raw = egui::RawInput {
+            events: vec![ptr_btn(false, 80.0, 170.0)],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+        assert!(!raw.events.iter().any(|e| matches!(e, Event::PointerButton { .. })));
     }
 
     #[test]
