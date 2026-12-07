@@ -30,6 +30,8 @@ pub struct TouchScroll {
     swallow_pointer_release: bool,
     /// Touch events that arrive after the synthesized pointer release was swallowed.
     swallow_touch_id: Option<TouchId>,
+    /// Secondary fingers that joined after a vertical panel scroll claimed the gesture.
+    suppressed_touches: Vec<TouchId>,
     pointer_down: bool,
     tick: Instant,
 }
@@ -46,6 +48,7 @@ impl Default for TouchScroll {
             fling: false,
             swallow_pointer_release: false,
             swallow_touch_id: None,
+            suppressed_touches: Vec::new(),
             pointer_down: false,
             tick: Instant::now(),
         }
@@ -82,6 +85,20 @@ impl TouchScroll {
         for event in events {
             match &event {
                 Event::Touch { id, phase, pos, .. } => {
+                    if let Some(index) = self.suppressed_touches.iter().position(|other| other == id) {
+                        match phase {
+                            TouchPhase::End | TouchPhase::Cancel => {
+                                self.suppressed_touches.swap_remove(index);
+                                continue;
+                            }
+                            TouchPhase::Move => continue,
+                            TouchPhase::Start => {
+                                // Recover if an OS drops the previous finger's End.
+                                self.suppressed_touches.swap_remove(index);
+                            }
+                        }
+                    }
+
                     // A release may arrive as a separate native Touch event after
                     // the browser/OS already sent the synthetic pointer release.
                     if self.swallow_touch_id == Some(*id) {
@@ -128,7 +145,8 @@ impl TouchScroll {
                                 }
                                 Mode::Scrolling => {
                                     // The vertical scroll already owns this gesture.
-                                    // A second finger must not leak into the game input path.
+                                    // Suppress the second finger through its End/Cancel too.
+                                    self.suppressed_touches.push(*id);
                                 }
                                 Mode::Passing | Mode::Idle => out.push(event),
                             }
@@ -436,6 +454,42 @@ mod tests {
         ts.process_with_dt(&mut raw, 0.016, |_| true);
         assert!(raw.events.iter().any(|e| matches!(e, Event::Touch { phase: TouchPhase::Start, .. })));
         assert!(raw.events.iter().any(|e| matches!(e, Event::Touch { phase: TouchPhase::End, .. })));
+    }
+
+    #[test]
+    fn secondary_fingers_do_not_leak_into_game_input_during_panel_scroll() {
+        let mut ts = TouchScroll::default();
+        let mut raw = egui::RawInput {
+            events: vec![touch(21, TouchPhase::Start, 80.0, 220.0), ptr_btn(true, 80.0, 220.0)],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+
+        let mut raw = egui::RawInput {
+            events: vec![touch(21, TouchPhase::Move, 80.0, 170.0)],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+
+        let mut raw = egui::RawInput {
+            events: vec![touch(22, TouchPhase::Start, 260.0, 220.0)],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+        assert!(!raw.events.iter().any(|e| matches!(e, Event::Touch { .. })));
+
+        let mut raw = egui::RawInput {
+            events: vec![
+                touch(22, TouchPhase::Move, 280.0, 210.0),
+                touch(22, TouchPhase::End, 280.0, 210.0),
+                touch(21, TouchPhase::End, 80.0, 170.0),
+                ptr_btn(false, 80.0, 170.0),
+            ],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+        assert!(!raw.events.iter().any(|e| matches!(e, Event::Touch { .. })));
+        assert!(!raw.events.iter().any(|e| matches!(e, Event::PointerButton { .. })));
     }
 
     #[test]
