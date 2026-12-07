@@ -734,9 +734,10 @@ impl CloudUi {
         self.conflict = None;
         self.save_pending = true;
         let (dom, roots) = doc.save_snapshot();
-        let avatar_type = (job.vt == VersionType::Published)
-            .then(|| doc.explicit_avatar_type())
-            .flatten();
+        // Publish the effective Game Settings value, including the R15
+        // default when the place has no explicit enum property. Otherwise
+        // Roblox can retain Player Choice and resolve an R6 account as R6.
+        let avatar_type = (job.vt == VersionType::Published).then(|| doc.avatar_type());
         let cache = self.cache.clone();
         self.spawn(self.factory(client), move |api, tx| {
             let result = (|| {
@@ -2560,7 +2561,7 @@ impl Editor {
                                                 .as_ref()
                                                 .map(|o| o.universe_id)
                                                 .or_else(|| self.game.doc.cloud.as_ref().map(|o| o.universe_id)),
-                                            self.game.doc.explicit_avatar_type(),
+                                            Some(self.game.doc.avatar_type()),
                                         ) {
                                             let client = self.game.account.shared_client();
                                             self.cloud.spawn(self.cloud.factory(client), move |api, tx| {
