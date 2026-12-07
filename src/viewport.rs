@@ -2072,8 +2072,15 @@ impl Editor {
                 .open_drawer
                 .is_some_and(crate::mobile_ui::MobileDrawer::is_wide_bottom_in_landscape)
                 && self.mobile_ui.wide_drawer_fullscreen));
+        // Snapshot the touch-exclusion rectangles before routing any input.
+        // The closure below must not borrow self.mobile_ui because this same
+        // frame mutates its joystick and viewport-touch state.
+        let mobile_touch_exclusions: Vec<Rect> =
+            self.mobile_ui.viewport_touch_exclusion_rects().collect();
         let is_viewport_layer = |p: Pos2| -> bool {
-            if (modal_open && !immersive) || self.mobile_ui.blocks_viewport_touch(p) {
+            if (modal_open && !immersive)
+                || mobile_touch_exclusions.iter().any(|rect| rect.contains(p))
+            {
                 return false;
             }
             match ctx.layer_id_at(p) {
