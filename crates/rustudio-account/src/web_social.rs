@@ -530,7 +530,9 @@ impl Read {
                 "inventory",
                 format!(
                     "/v1/users/{user}/items/{}/{id}/is-owned",
-                    if *bundle { "Bundle" } else { "asset" }
+                    // The Inventory API itemType enum is case-sensitive.
+                    // Lowercase "asset" makes valid ownership checks fail.
+                    if *bundle { "Bundle" } else { "Asset" }
                 ),
                 None,
             ),
@@ -1260,7 +1262,7 @@ mod tests {
                     id: 7,
                     bundle: false,
                 },
-                "/inventory/v1/users/1/items/asset/7/is-owned",
+                "/inventory/v1/users/1/items/Asset/7/is-owned",
             ),
             (
                 Read::Owns {
