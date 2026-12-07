@@ -14,12 +14,12 @@ concurrency:
 
 env:
   CARGO_INCREMENTAL: 0
-  IOS_BUILD_NUMBER: 32
+  IOS_BUILD_NUMBER: 33
 
 jobs:
   ios-background-ipa:
     timeout-minutes: 45
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v5
       - uses: maxim-lobanov/setup-xcode@v1
@@ -47,10 +47,10 @@ jobs:
           VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$TMP_PLIST")
           BUILD=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$TMP_PLIST")
           test "$VERSION" = "0.10.2"
-          test "$BUILD" = "32"
+          test "$BUILD" = "33"
           plutil -extract BGTaskSchedulerPermittedIdentifiers xml1 -o - "$TMP_PLIST" | grep -q 'io.github.rippelz.rustudio.continued-run'
           rm -f "$TMP_PLIST"
-          echo "Verified $VERSION build $BUILD with Xcode 26.2 and continued-processing identifier: $IPA"
+          echo "Verified $VERSION build $BUILD on macOS 26 with Xcode 26.2 and continued-processing identifier: $IPA"
       - uses: actions/upload-artifact@v4
         with:
           name: rustudio-0.10.2-background-ios-ipa
