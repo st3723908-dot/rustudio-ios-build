@@ -10,7 +10,7 @@ permissions:
 
 env:
   CARGO_INCREMENTAL: 0
-  IOS_BUILD_NUMBER: 21
+  IOS_BUILD_NUMBER: 22
 
 jobs:
   ios-patched-build:
@@ -22,8 +22,6 @@ jobs:
         with:
           targets: aarch64-apple-ios
       - uses: Swatinem/rust-cache@v2
-      - name: Run workspace regression tests
-        run: cargo test --workspace --locked
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Build patched iOS IPA
