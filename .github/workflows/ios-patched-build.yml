@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: rustudio-0.10.2-patched-ios-cached
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 env:
   CARGO_INCREMENTAL: 0
