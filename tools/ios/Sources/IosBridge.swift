@@ -58,7 +58,6 @@ private final class RustudioIosBridge: NSObject {
             lock.unlock()
         }
         configureAudioSession()
-        registerContinuedRunTaskIfAvailable()
         installObservers()
         ensureDocumentsDir()
         scanInbox()
@@ -106,6 +105,16 @@ private final class RustudioIosBridge: NSObject {
 
     private func installObservers() {
         let nc = NotificationCenter.default
+
+        // The bridge installs before UIApplicationMain; register BackgroundTasks
+        // at the actual app-launch notification, as required by iOS lifecycle.
+        nc.addObserver(
+            forName: UIApplication.didFinishLaunchingNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.registerContinuedRunTaskIfAvailable()
+        }
 
         nc.addObserver(
             forName: AVAudioSession.interruptionNotification,
