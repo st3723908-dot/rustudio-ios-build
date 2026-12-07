@@ -22,10 +22,8 @@ jobs:
         with:
           targets: aarch64-apple-ios
       - uses: Swatinem/rust-cache@v2
-      - name: Run touch scroll and top-row regression tests
-        run: |
-          cargo test -p rustudio --locked touch_scroll::tests
-          cargo test -p rustudio --locked studio_ribbon::tests::studio_top_row_never_overlaps_across_widths
+      - name: Run full workspace regression suite
+        run: cargo test --workspace --locked
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Build patched iOS IPA
