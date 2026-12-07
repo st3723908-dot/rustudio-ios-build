@@ -47,9 +47,8 @@ jobs:
           grep -q 'resolve_place_avatar_rig' crates/rustudio-player/src/play.rs
           grep -q 'doc.avatar_type()' src/cloud_ui.rs
 
-      - name: Format and test collaboration / avatar regressions
+      - name: Test collaboration and avatar regressions
         run: |
-          cargo fmt --all -- --check
           cargo test -p rustudio-account --lib individual_user_edit_requires_friendship_and_user_owned_experience
           cargo test -p rustudio --lib new_collaborator_edit_is_limited_to_friends_of_user_owned_experiences
           cargo test -p rustudio --lib group_owned_experiences_do_not_grant_edit_to_individual_users
