@@ -2073,7 +2073,7 @@ impl Editor {
                 .is_some_and(crate::mobile_ui::MobileDrawer::is_wide_bottom_in_landscape)
                 && self.mobile_ui.wide_drawer_fullscreen));
         let is_viewport_layer = |p: Pos2| -> bool {
-            if modal_open && !immersive {
+            if (modal_open && !immersive) || self.mobile_ui.blocks_viewport_touch(p) {
                 return false;
             }
             match ctx.layer_id_at(p) {
