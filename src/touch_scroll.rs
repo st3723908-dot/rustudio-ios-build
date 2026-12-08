@@ -242,6 +242,11 @@ impl TouchScroll {
 
         let mut repaint = false;
         if moved != Vec2::ZERO {
+            // ScrollArea determines wheel ownership using the current pointer
+            // hover position. Keep the finger position on the UI layer so the
+            // wheel is consumed by the panel, but never forward a pressed pointer
+            // or the raw touch drag into the 3D viewport.
+            out.push(Event::PointerMoved(self.last));
             out.push(wheel(moved));
             self.velocity = self.velocity * 0.5 + (moved / dt) * 0.5;
             repaint = true;
@@ -349,10 +354,14 @@ mod tests {
             e,
             Event::MouseWheel { delta, .. } if delta.y < -30.0
         )));
+        assert!(raw.events.iter().any(|e| matches!(
+            e,
+            Event::PointerMoved(pos) if *pos == Pos2::new(50.0, 160.0)
+        )), "ScrollArea needs the finger's current hover position to claim the wheel");
         assert!(!raw.events.iter().any(|e| matches!(
             e,
-            Event::Touch { .. } | Event::PointerMoved(_) | Event::PointerButton { .. }
-        )), "panel-scroll touch and pointer events must not leak into game controls");
+            Event::Touch { .. } | Event::PointerButton { pressed: true, .. }
+        )), "panel-scroll touch must not forward a pressed pointer or raw touch drag into the viewport");
 
         let mut raw = egui::RawInput {
             events: vec![touch(1, TouchPhase::End, 50.0, 160.0), ptr_btn(false, 50.0, 160.0)],
