@@ -674,11 +674,10 @@ impl Game {
     /// (MessageReceived, the window and the bubble). Player:Kick too.
     fn pump_text_chat(&mut self) {
         use rustudio_engine::runtime::domains::players_chat as pc;
+        // game_inputs runs with the server DataModel already in front.
         // Text chat's server pipeline returns every UserId allowed by the
-        // channel's TextSources / ShouldDeliverCallback. Always enter with
-        // the server DataModel in front so each recipient's client slot can
-        // be swapped in independently.
-        self.server_front();
+        // channel's TextSources / ShouldDeliverCallback; each recipient's
+        // client slot can then be swapped in independently.
         let Some((player, sender_idx, multi_client, user_ids)) = self
             .play
             .as_ref()
