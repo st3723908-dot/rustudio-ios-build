@@ -674,7 +674,16 @@ impl Game {
     /// (MessageReceived, the window and the bubble). Player:Kick too.
     fn pump_text_chat(&mut self) {
         use rustudio_engine::runtime::domains::players_chat as pc;
-        let Some(player) = self.play.as_ref().map(|p| p.player) else {
+        // Text chat's server pipeline returns every UserId allowed by the
+        // channel's TextSources / ShouldDeliverCallback. Always enter with
+        // the server DataModel in front so each recipient's client slot can
+        // be swapped in independently.
+        self.server_front();
+        let Some((player, sender_idx, multi_client, user_ids)) = self
+            .play
+            .as_ref()
+            .map(|s| (s.player, s.active_client, s.multi_client, s.client_user_ids.clone()))
+        else {
             return;
         };
         let out = self
@@ -692,14 +701,33 @@ impl Game {
                 },
                 None => None,
             };
-            let to = self
+            let recipients = self
                 .with_side(Side::Server, |rt, _, _| {
                     let ids = pc::server_receive(&rt.lua, player, server_ch, &m);
                     rt.dispatch();
                     ids
                 })
                 .unwrap_or_default();
-            if to.contains(&uid) {
+
+            // Each multi-client Player owns a separate Client runtime. The
+            // previous code only echoed messages when the sender's UID was
+            // in the recipient list, so other approved players never saw it.
+            let recipient_slots: Vec<usize> = if multi_client {
+                user_ids
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, recipient_uid)| {
+                        recipients.contains(recipient_uid).then_some(idx)
+                    })
+                    .collect()
+            } else if recipients.contains(&uid) {
+                vec![sender_idx]
+            } else {
+                Vec::new()
+            };
+
+            for recipient_idx in recipient_slots {
+                self.swap_client(recipient_idx);
                 let client_ch = server_ch.and_then(|sc| self.client_of(sc));
                 if m.kind == "legacy" || client_ch.is_some() {
                     self.with_side(Side::Client, |rt, _, _| {
@@ -708,6 +736,9 @@ impl Game {
                     });
                 }
             }
+            // Keep the caller's viewed client active for subsequent input,
+            // and leave the server DataModel in front until the play tick ends.
+            self.swap_client(sender_idx);
         }
         if let Some(msg) = pc::take_kick() {
             if let Some(s) = self.play.as_mut() {
