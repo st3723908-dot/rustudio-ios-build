@@ -22,10 +22,6 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
-	<key>BGTaskSchedulerPermittedIdentifiers</key>
-	<array>
-		<string>io.github.rippelz.rustudio.continued-run</string>
-	</array>
 	<key>NSHumanReadableCopyright</key>
 	<string>GPL-3.0-only. Not affiliated with Roblox Corporation.</string>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
