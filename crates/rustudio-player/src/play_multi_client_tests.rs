@@ -1,6 +1,7 @@
 //! End-to-end multi-client ("Server & Clients") integration tests covering
 //! both classic Play and Server Authority (`Workspace.AuthorityMode = Server`).
 
+use rbx_dom_weak::types::{Enum, Variant};
 use rbx_dom_weak::InstanceBuilder;
 use rustudio_engine::runtime::Side;
 
@@ -81,6 +82,79 @@ fn multi_client_join_identities_and_characters() {
         end)()"#,
     );
     assert_eq!(xs, "true|true|true");
+}
+
+
+/// TextChatService: server-approved messages in RBXGeneral reach every
+/// Server & Clients recipient, not just the client that sent the message.
+#[test]
+fn multi_client_text_chat_broadcasts_to_all_general_channel_members() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+
+    let root = game.doc.dom.root_ref();
+    let tcs = game
+        .doc
+        .find_child(root, "TextChatService")
+        .unwrap_or_else(|| {
+            game.doc
+                .dom
+                .insert(root, InstanceBuilder::new("TextChatService").with_name("TextChatService"))
+        });
+    if let Some(instance) = game.doc.dom.get_by_ref_mut(tcs) {
+        instance
+            .properties
+            .insert("ChatVersion".into(), Variant::Enum(Enum::from_u32(1)));
+        instance
+            .properties
+            .insert("CreateDefaultTextChannels".into(), Variant::Bool(true));
+        instance
+            .properties
+            .insert("CreateDefaultCommands".into(), Variant::Bool(true));
+    }
+
+    game.start_play_multi_joined(2);
+    tick(&mut game, 18);
+
+    for idx in 0..2 {
+        assert_eq!(
+            game.run_luau_client(
+                idx,
+                r#"
+                local tcs = game:GetService("TextChatService")
+                local channels = tcs:FindFirstChild("TextChannels")
+                assert(channels and channels:FindFirstChild("RBXGeneral"), "RBXGeneral channel missing")
+                local ch = channels.RBXGeneral
+                _G.chat_received = {}
+                ch.MessageReceived:Connect(function(message)
+                    local sender = message.TextSource and message.TextSource.UserId or 0
+                    table.insert(_G.chat_received, tostring(sender) .. ":" .. tostring(message.Text))
+                end)
+                "#,
+            ),
+            None
+        );
+    }
+
+    assert_eq!(
+        game.run_luau_client(
+            0,
+            r#"game:GetService("TextChatService").TextChannels.RBXGeneral:SendAsync("hello from player 1")"#,
+        ),
+        None
+    );
+    tick(&mut game, 4);
+
+    assert_eq!(
+        eval_client(&mut game, 0, r#"table.concat(_G.chat_received, "|")"#),
+        "-1:hello from player 1",
+        "Player1 should receive its own accepted TextChat message"
+    );
+    assert_eq!(
+        eval_client(&mut game, 1, r#"table.concat(_G.chat_received, "|")"#),
+        "-1:hello from player 1",
+        "Player2 must receive Player1's server-approved TextChat message"
+    );
 }
 
 /// FireClient routes ONLY to the target player, FireAllClients broadcasts to
