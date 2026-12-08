@@ -408,15 +408,12 @@ pub struct MobileUiState {
 
 impl MobileUiState {
     /// Returns true when a position belongs to a mobile HUD control, dock, or drawer.
-    pub(crate) fn blocks_viewport_input_at(&self, pos: Pos2) -> bool {
-        self.joystick_zone_rect.contains(pos)
-            || self.altitude_zone_rect.contains(pos)
-            || self.widget_rects.values().any(|rect| rect.is_positive() && rect.contains(pos))
-    }
-
     /// Snapshot the interactive mobile areas for use while the viewport is
     /// resolving the current frame's gesture owner.
-    pub(crate) fn viewport_input_rects(&self) -> Vec<Rect> {
+    pub(crate) fn viewport_input_rects(&self, include_editor_controls: bool) -> Vec<Rect> {
+        if !include_editor_controls {
+            return Vec::new();
+        }
         let mut rects: Vec<Rect> = self.widget_rects.values().copied().filter(|r| r.is_positive()).collect();
         rects.extend([self.joystick_zone_rect, self.altitude_zone_rect].into_iter().filter(|r| r.is_positive()));
         rects

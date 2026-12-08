@@ -477,7 +477,7 @@ mod tests {
         let ended = [touch(51, TouchPhase::End, 180.0, 180.0)];
         let frame = guard.process(&ended, view, false, |p| p.x >= 100.0);
         assert!(frame.ui_touch_ids.contains(&TouchId(51)));
-        let frame = guard.process(&[], false, |p| p.x >= 100.0);
+        let frame = guard.process(&[], view, false, |p| p.x >= 100.0);
         assert!(!frame.ui_pointer_owned);
         assert!(frame.ui_touch_ids.is_empty());
     }
@@ -494,7 +494,7 @@ mod tests {
 
         let release = [ptr_btn(false, 250.0, 170.0)];
         assert!(guard.process(&release, view, false, |p| p.x >= 100.0).ui_pointer_owned);
-        assert!(!guard.process(&[], false, |p| p.x >= 100.0).ui_pointer_owned);
+        assert!(!guard.process(&[], view, false, |p| p.x >= 100.0).ui_pointer_owned);
     }
 
     #[test]

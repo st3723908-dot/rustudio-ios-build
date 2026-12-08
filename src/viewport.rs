@@ -2075,7 +2075,7 @@ impl Editor {
         // A dock/control gesture belongs to that UI for its entire lifetime.
         // Check explicit mobile widget hit-rects as well as egui's layer stack:
         // iOS can deliver synthetic pointer events in a different frame from TouchStart.
-        let mobile_overlay_rects = self.mobile_ui.viewport_input_rects();
+        let mobile_overlay_rects = self.mobile_ui.viewport_input_rects(!self.game.is_client_playing() && !immersive);
         let is_viewport_layer = |p: Pos2| -> bool {
             if !rect.contains(p)
                 || mobile_overlay_rects.iter().any(|r| r.contains(p))
@@ -2112,6 +2112,8 @@ impl Editor {
             || gesture_owner.ui_pointer_owned
             || ptr_press_origin.is_some_and(|p| !is_viewport_layer(p))
             || (!vp_drag_active && ptr_hover.or(ptr_interact).is_some_and(|p| !is_viewport_layer(p)));
+        let ui_scroll_blocked = over_ui_layer
+            && ctx.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::MouseWheel { .. })));
         let over_selector = native_view_selector
             && !driving_play
             && !over_ui_layer
@@ -2442,7 +2444,7 @@ impl Editor {
             self.game.extra_highlights = highlights;
             // Same game input path, without editor gizmos, selection, context
             // menus or native plugin tools intercepting clicks.
-            self.game.game_viewport(ui, rect, &resp, gui_took);
+            self.game.game_viewport_with_gesture_guard(ui, rect, &resp, gui_took, gesture_owner.ui_pointer_owned, ui_scroll_blocked);
             return;
         }
         self.game.finish_view_gui(&ctx, rect, dt);
@@ -2493,7 +2495,7 @@ impl Editor {
         let over_handle = self.drag.is_some()
             || (self.tool != Tool::None
                 && pointer.is_some_and(|p| self.handle_at(rect, &handles, p).is_some()));
-        let in_game = self.game.game_viewport(ui, rect, &resp, gui_took || over_handle) || plugin_took;
+        let in_game = self.game.game_viewport_with_gesture_guard(ui, rect, &resp, gui_took || over_handle, gesture_owner.ui_pointer_owned, ui_scroll_blocked) || plugin_took;
         let picking_ref = self.props.ref_pick.is_some();
         if picking_ref && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.props.ref_pick = None;

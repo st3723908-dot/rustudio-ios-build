@@ -2919,6 +2919,21 @@ impl Game {
         resp: &egui::Response,
         gui_took: bool,
     ) -> bool {
+        self.game_viewport_with_gesture_guard(ui, rect, resp, gui_took, false, false)
+    }
+
+    /// The editor's mobile panels can sit above the live game viewport. Keep a
+    /// UI-origin gesture out of player input until release, even if the pointer
+    /// or finger subsequently crosses into the 3D view.
+    pub fn game_viewport_with_gesture_guard(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        resp: &egui::Response,
+        gui_took: bool,
+        ui_pointer_blocked: bool,
+        ui_scroll_blocked: bool,
+    ) -> bool {
         // Only Client view owns the viewport as a live game; Server view
         // behaves like Run/Edit so users can select, drag, and transform parts.
         let Some(side) = self
@@ -2955,7 +2970,7 @@ impl Game {
         });
         let core_menu = rustudio_engine::gui::share().core_menu_open;
         let menu = self.show_core_gui && self.play.as_ref().is_some_and(|s| s.game.menu_open);
-        let over_gui = gui_took || self.gui.pointer_over_sink() || core_menu || menu;
+        let over_gui = gui_took || self.gui.pointer_over_sink() || core_menu || menu || ui_pointer_blocked || ui_scroll_blocked;
         let mut pointer = if threaded {
             pointer
         } else {
@@ -3151,6 +3166,15 @@ impl Game {
         // `draw_view_gui` with per-finger GUI hit-testing. Otherwise fall back
         // to `TouchEmu` mouse-as-touch for desktop Device Simulator.
         let mut touch_events = Vec::new();
+        if ui_pointer_blocked {
+            // A dock/HUD-origin gesture is not a game touch. Reset synthesized
+            // touch state as well, so the character cannot keep moving after a
+            // panel swipe or after iOS drops the matching touchend.
+            self.multi_touch_frame_events.clear();
+            self.multi_touch.clear();
+            self.touch = Default::default();
+            self.touch_gpe.clear();
+        }
         if self.touch_mode() {
             if self.multi_touch_active_frame || self.native_touch_mode() {
                 // Flush any desktop TouchEmu fingers cleanly if switching from
@@ -3180,7 +3204,11 @@ impl Game {
                     }
                     self.touch = Default::default();
                 }
-                touch_events.extend(std::mem::take(&mut self.multi_touch_frame_events));
+                if !ui_pointer_blocked {
+                    touch_events.extend(std::mem::take(&mut self.multi_touch_frame_events));
+                } else {
+                    self.multi_touch_frame_events.clear();
+                }
                 // On real touchscreens (mobile web / Android), replace browser/egui
                 // mouse-compatibility button events with per-finger TouchEvent::Tap so
                 // equipped Tools (Tool.Activated / Mouse.Button1Down) and ClickDetectors
@@ -3252,7 +3280,8 @@ impl Game {
                         }
                     }
                 }
-            } else if let Some((centre, screen)) = self.touch_frame() {
+            } else if !ui_pointer_blocked {
+                if let Some((centre, screen)) = self.touch_frame() {
                 let (alt, shift, down, t) = ctx.input(|i| (i.modifiers.alt, i.modifiers.shift, i.pointer.primary_down(), i.time));
                 let pos = ctx
                     .input(|i| i.pointer.latest_pos())
@@ -3283,6 +3312,7 @@ impl Game {
                         _ => self.touch_gpe.get(&pointer_id).copied().unwrap_or(over_gui),
                     };
                     touch_events.push((e, gpe));
+                }
                 }
             }
             uis.clear();

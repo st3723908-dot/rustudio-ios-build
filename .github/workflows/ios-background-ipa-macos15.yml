@@ -33,6 +33,12 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Run mobile gesture ownership regression tests
+        run: |
+          cargo test -p rustudio --lib ui_touch_drag_stays_out_of_viewport_after_crossing_into_view
+          cargo test -p rustudio --lib ui_pointer_drag_stays_blocked_until_release_frame_finishes
+          cargo test -p rustudio --lib viewport_origin_gesture_remains_eligible_for_camera
+
       - name: Install XcodeGen
         run: brew install xcodegen
 
