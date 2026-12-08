@@ -3,7 +3,7 @@ name: Latest Rustudio iOS IPA (macOS 15 Intel with Xcode 26.2)
 on:
   push:
     branches:
-      - build/0.10.2-patched-macos15-ipa
+      - fix/mobile-studio-toolbar-touch-scroll
 
 permissions:
   contents: read
@@ -14,7 +14,7 @@ concurrency:
 
 env:
   CARGO_INCREMENTAL: 0
-  IOS_BUILD_NUMBER: 35
+  IOS_BUILD_NUMBER: 36
 
 jobs:
   ios-latest-ipa:
@@ -53,13 +53,13 @@ jobs:
           VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$TMP_PLIST")
           BUILD=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$TMP_PLIST")
           test "$VERSION" = "0.10.2"
-          test "$BUILD" = "35"
+          test "$BUILD" = "36"
           plutil -extract BGTaskSchedulerPermittedIdentifiers xml1 -o - "$TMP_PLIST" | grep -q 'io.github.rippelz.rustudio.continued-run'
           rm -f "$TMP_PLIST"
           echo "Verified latest source $GITHUB_SHA as Rustudio $VERSION build $BUILD with Xcode 26.2: $IPA"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rustudio-0.10.2-background-ios-build35-macos15
+          name: rustudio-0.10.2-studio-toolbar-build36-macos15
           path: target/ios/rustudio-*-ios.ipa
           retention-days: 14
