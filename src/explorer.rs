@@ -1455,7 +1455,7 @@ impl Editor {
                 ui.close();
             }
             let csg_sel: &[Ref] = if selected { &self.game.doc.selection } else { std::slice::from_ref(&r) };
-            let edit_ok = !self.game.is_playing();
+            let edit_ok = self.game.editor_interactions_enabled();
             let can_union = edit_ok
                 && csg_sel.len() >= 2
                 && csg_sel.iter().all(|&x| rustudio_engine::runtime::domains::geometry::ops::is_csg_part(&self.game.doc, x));

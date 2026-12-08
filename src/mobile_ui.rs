@@ -374,6 +374,8 @@ pub struct MobileUiState {
     pub add_action_category: usize,
     /// Last rendered screen rects of each widget (used by Customize Mode overlay).
     widget_rects: HashMap<String, Rect>,
+    /// Pointer/touch gesture ownership shared with the 3D viewport.
+    pub(crate) viewport_gesture_guard: crate::touch_scroll::ViewportGestureGuard,
     drag_edit: Option<HudDragEdit>,
     /// User-dragged top-left position of the Playtest Stop/FPS pill (`None` = default top-right).
     play_pill_pos: Option<Pos2>,
@@ -405,6 +407,21 @@ pub struct MobileUiState {
 }
 
 impl MobileUiState {
+    /// Returns true when a position belongs to a mobile HUD control, dock, or drawer.
+    pub(crate) fn blocks_viewport_input_at(&self, pos: Pos2) -> bool {
+        self.joystick_zone_rect.contains(pos)
+            || self.altitude_zone_rect.contains(pos)
+            || self.widget_rects.values().any(|rect| rect.is_positive() && rect.contains(pos))
+    }
+
+    /// Snapshot the interactive mobile areas for use while the viewport is
+    /// resolving the current frame's gesture owner.
+    pub(crate) fn viewport_input_rects(&self) -> Vec<Rect> {
+        let mut rects: Vec<Rect> = self.widget_rects.values().copied().filter(|r| r.is_positive()).collect();
+        rects.extend([self.joystick_zone_rect, self.altitude_zone_rect].into_iter().filter(|r| r.is_positive()));
+        rects
+    }
+
     /// Currently open drawer, or the drawer still animating closed.
     pub fn active_or_closing_drawer(&self) -> Option<MobileDrawer> {
         self.open_drawer.or(self.anims.last_drawer)
@@ -474,6 +491,7 @@ impl Default for MobileUiState {
             new_dd_icon_idx: 0,
             add_action_category: 0,
             widget_rects: HashMap::new(),
+            viewport_gesture_guard: crate::touch_scroll::ViewportGestureGuard::default(),
             drag_edit: None,
             play_pill_pos: None,
             play_pill_size: Vec2::ZERO,
@@ -878,7 +896,7 @@ impl Editor {
             return;
         }
         let customizing = mobile_on && self.mobile_ui.customize_mode;
-        if self.game.is_playing()
+        if self.game.is_client_playing()
             || (mobile_on && !self.mobile_ui.show_fly_pad && !customizing)
             || (desktop_on && self.ui.viewport_hidden)
         {
@@ -1605,7 +1623,8 @@ impl Editor {
             self.mobile_ui.customize_mode = false;
         }
 
-        let playing = self.game.is_playing();
+        // Run has no client character: keep the mobile Studio workspace visible.
+        let playing = self.game.is_client_playing();
         let screen = ctx.content_rect();
         let portrait = screen.height() > screen.width();
         let insets = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
@@ -1825,7 +1844,7 @@ impl Editor {
 
     /// True when the Animation Editor's distraction-free Split View is active.
     pub fn mobile_anim_split_active(&self) -> bool {
-        !self.game.is_playing()
+        self.game.editor_interactions_enabled()
             && !self.mobile_ui.customize_mode
             && self.mobile_ui.open_drawer == Some(MobileDrawer::Anim)
             && self.mobile_ui.anim_split_view
@@ -1834,7 +1853,7 @@ impl Editor {
     /// True when a fullscreen drawer or Split View hides the surrounding mobile
     /// HUD chrome (top bars, tools, Panels Dock, ViewCube, fly joystick).
     pub fn mobile_chrome_hidden(&self) -> bool {
-        if self.mobile_ui.customize_mode || self.game.is_playing() {
+        if self.mobile_ui.customize_mode || self.game.is_client_playing() {
             return false;
         }
         (self.mobile_ui.open_drawer == Some(MobileDrawer::Scripts) && self.mobile_ui.scripts_fullscreen)
@@ -3859,7 +3878,7 @@ impl Editor {
             MobileAction::Ungroup => self.action_state("ungroup").0,
             MobileAction::Undo => self.action_state("undo").0,
             MobileAction::Redo => self.action_state("redo").0,
-            MobileAction::DeviceSimulator => !self.game.is_playing(),
+            MobileAction::DeviceSimulator => self.game.editor_interactions_enabled(),
             _ => true,
         }
     }
@@ -6998,7 +7017,7 @@ impl Editor {
         let max_w = (safe.width() - 8.0).max(200.0);
         let max_h = (safe.height() - 8.0).max(160.0);
 
-        let anim_open = !self.game.is_playing() && self.mobile_ui.open_drawer == Some(MobileDrawer::Anim);
+        let anim_open = self.game.editor_interactions_enabled() && self.mobile_ui.open_drawer == Some(MobileDrawer::Anim);
         if anim_open {
             if let Some(slot) = anim_slot {
                 still_open.insert(slot);

@@ -2424,7 +2424,7 @@ impl Editor {
         Self::name_text(p, row_rect, 1.0, "Preview", text(), None);
         self.props.drawn.push("Preview".to_string());
 
-        let edit = self.game.play.is_none();
+        let edit = self.game.editor_interactions_enabled();
         let (playing, pos, len) = self.game.edit_audio.preview_state(r);
         let btn = Rect::from_min_size(Pos2::new(v.min.x + 1.0, v.center().y - 9.0), Vec2::splat(18.0));
         let slider = Rect::from_min_max(Pos2::new(btn.max.x + 6.0, v.min.y + 1.0), Pos2::new(v.max.x, v.max.y - 1.0));

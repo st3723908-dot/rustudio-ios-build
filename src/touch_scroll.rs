@@ -1,6 +1,86 @@
 use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, TouchId, TouchPhase, Vec2};
 use rustudio_core::time::Instant;
 
+/// Tracks which side owns each pointer gesture before egui routes it to the
+/// editor viewport. UI-originated drags remain UI-owned until their release.
+#[derive(Default)]
+pub struct ViewportGestureGuard {
+    ui_touches: Vec<TouchId>,
+    ui_pointer: bool,
+    pointer_release_pending: bool,
+}
+
+#[derive(Default, Debug)]
+pub struct ViewportGestureFrame {
+    pub ui_touch_ids: Vec<TouchId>,
+    pub ui_pointer_owned: bool,
+}
+
+impl ViewportGestureGuard {
+    pub fn process(
+        &mut self,
+        events: &[Event],
+        viewport: egui::Rect,
+        has_active_input: bool,
+        mut is_viewport_target: impl FnMut(Pos2) -> bool,
+    ) -> ViewportGestureFrame {
+        if self.pointer_release_pending {
+            self.ui_pointer = false;
+            self.pointer_release_pending = false;
+        }
+
+        let mut frame_touches = self.ui_touches.clone();
+        for event in events {
+            match event {
+                Event::Touch { id, phase, pos, .. } => match phase {
+                    TouchPhase::Start => {
+                        self.ui_touches.retain(|other| other != id);
+                        frame_touches.retain(|other| other != id);
+                        if !viewport.contains(*pos) || !is_viewport_target(*pos) {
+                            self.ui_touches.push(*id);
+                            frame_touches.push(*id);
+                        }
+                    }
+                    TouchPhase::Move => {
+                        if self.ui_touches.contains(id) && !frame_touches.contains(id) {
+                            frame_touches.push(*id);
+                        }
+                    }
+                    TouchPhase::End | TouchPhase::Cancel => {
+                        if self.ui_touches.contains(id) && !frame_touches.contains(id) {
+                            frame_touches.push(*id);
+                        }
+                        self.ui_touches.retain(|other| other != id);
+                    }
+                },
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed, .. } => {
+                    if *pressed {
+                        self.ui_pointer = !viewport.contains(*pos) || !is_viewport_target(*pos);
+                        self.pointer_release_pending = false;
+                    } else if self.ui_pointer {
+                        // Keep this frame blocked too; clear on the next frame.
+                        self.pointer_release_pending = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let ui_pointer_owned = self.ui_pointer || !frame_touches.is_empty();
+        if !has_active_input {
+            self.ui_touches.clear();
+            if !self.pointer_release_pending {
+                self.ui_pointer = false;
+            }
+        }
+        ViewportGestureFrame {
+            ui_touch_ids: frame_touches,
+            ui_pointer_owned,
+        }
+    }
+}
+
+
 const START_DISTANCE: f32 = 10.0;
 const MIN_FLING: f32 = 240.0;
 const STOP_SPEED: f32 = 40.0;
@@ -376,6 +456,58 @@ mod tests {
             pressed,
             modifiers: Modifiers::NONE,
         }
+    }
+
+    #[test]
+    fn ui_touch_drag_stays_out_of_viewport_after_crossing_into_view() {
+        let mut guard = ViewportGestureGuard::default();
+        let view = egui::Rect::from_min_max(Pos2::new(100.0, 0.0), Pos2::new(500.0, 400.0));
+        let start = [touch(51, TouchPhase::Start, 40.0, 180.0)];
+        let frame = guard.process(&start, view, true, |p| p.x >= 100.0);
+        assert!(frame.ui_touch_ids.contains(&TouchId(51)));
+        assert!(frame.ui_pointer_owned);
+
+        let moved = [touch(51, TouchPhase::Move, 180.0, 180.0)];
+        let frame = guard.process(&moved, view, true, |p| p.x >= 100.0);
+        assert!(
+            frame.ui_touch_ids.contains(&TouchId(51)),
+            "moving a finger from a dock onto the 3D view must not transfer camera ownership"
+        );
+
+        let ended = [touch(51, TouchPhase::End, 180.0, 180.0)];
+        let frame = guard.process(&ended, view, false, |p| p.x >= 100.0);
+        assert!(frame.ui_touch_ids.contains(&TouchId(51)));
+        let frame = guard.process(&[], false, |p| p.x >= 100.0);
+        assert!(!frame.ui_pointer_owned);
+        assert!(frame.ui_touch_ids.is_empty());
+    }
+
+    #[test]
+    fn ui_pointer_drag_stays_blocked_until_release_frame_finishes() {
+        let mut guard = ViewportGestureGuard::default();
+        let view = egui::Rect::from_min_max(Pos2::new(100.0, 0.0), Pos2::new(500.0, 400.0));
+        let press = [ptr_btn(true, 30.0, 170.0)];
+        assert!(guard.process(&press, view, true, |p| p.x >= 100.0).ui_pointer_owned);
+
+        let move_into_view = [Event::PointerMoved(Pos2::new(250.0, 170.0))];
+        assert!(guard.process(&move_into_view, view, true, |p| p.x >= 100.0).ui_pointer_owned);
+
+        let release = [ptr_btn(false, 250.0, 170.0)];
+        assert!(guard.process(&release, view, false, |p| p.x >= 100.0).ui_pointer_owned);
+        assert!(!guard.process(&[], false, |p| p.x >= 100.0).ui_pointer_owned);
+    }
+
+    #[test]
+    fn viewport_origin_gesture_remains_eligible_for_camera() {
+        let mut guard = ViewportGestureGuard::default();
+        let view = egui::Rect::from_min_max(Pos2::new(100.0, 0.0), Pos2::new(500.0, 400.0));
+        let start = [touch(52, TouchPhase::Start, 200.0, 180.0)];
+        let frame = guard.process(&start, view, true, |p| p.x >= 100.0);
+        assert!(!frame.ui_pointer_owned);
+        assert!(frame.ui_touch_ids.is_empty());
+        let moved = [touch(52, TouchPhase::Move, 260.0, 180.0)];
+        let frame = guard.process(&moved, view, true, |p| p.x >= 100.0);
+        assert!(!frame.ui_pointer_owned);
     }
 
     #[test]

@@ -1424,6 +1424,23 @@ impl Game {
         self.play.is_some()
     }
 
+    /// True for Studio's server-only Run mode. It has no player character,
+    /// so the editor viewport, Explorer, Properties and mobile edit controls
+    /// remain available while server scripts and physics keep running.
+    pub fn is_run_mode(&self) -> bool {
+        self.play.as_ref().is_some_and(|session| session.mode == RunMode::Run)
+    }
+
+    /// Whether editor manipulation is available alongside the simulation.
+    pub fn editor_interactions_enabled(&self) -> bool {
+        self.play.is_none() || self.is_run_mode()
+    }
+
+    /// True only when a client character owns the viewport (Play / Test).
+    pub fn is_client_playing(&self) -> bool {
+        self.play.as_ref().is_some_and(|session| session.mode == RunMode::Play)
+    }
+
     /// Runs a full Luau garbage collection pass + orphan DOM sweep on any active
     /// Play VMs to reclaim transient script allocations and destroyed zone parts
     /// under iOS/mobile memory pressure. Must be called outside a play tick

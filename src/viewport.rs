@@ -2072,8 +2072,15 @@ impl Editor {
                 .open_drawer
                 .is_some_and(crate::mobile_ui::MobileDrawer::is_wide_bottom_in_landscape)
                 && self.mobile_ui.wide_drawer_fullscreen));
+        // A dock/control gesture belongs to that UI for its entire lifetime.
+        // Check explicit mobile widget hit-rects as well as egui's layer stack:
+        // iOS can deliver synthetic pointer events in a different frame from TouchStart.
+        let mobile_overlay_rects = self.mobile_ui.viewport_input_rects();
         let is_viewport_layer = |p: Pos2| -> bool {
-            if modal_open && !immersive {
+            if !rect.contains(p)
+                || mobile_overlay_rects.iter().any(|r| r.contains(p))
+                || (modal_open && !immersive)
+            {
                 return false;
             }
             match ctx.layer_id_at(p) {
@@ -2081,6 +2088,14 @@ impl Editor {
                 Some(l) => l == vp_layer || l.order == egui::Order::Background,
             }
         };
+        let raw_gesture_events = ctx.input(|i| i.events.clone());
+        let has_active_pointer_or_touch = ctx.input(|i| i.any_touches() || i.pointer.any_down());
+        let gesture_owner = self.mobile_ui.viewport_gesture_guard.process(
+            &raw_gesture_events,
+            rect,
+            has_active_pointer_or_touch,
+            is_viewport_layer,
+        );
         let (ptr_hover, ptr_interact, ptr_press_origin) = ctx.input(|i| {
             (
                 i.pointer.hover_pos(),
@@ -2094,6 +2109,7 @@ impl Editor {
             || self.marquee.is_some()
             || self.mobile_ui.look_touch.is_some();
         let over_ui_layer = ui_popup_open
+            || gesture_owner.ui_pointer_owned
             || ptr_press_origin.is_some_and(|p| !is_viewport_layer(p))
             || (!vp_drag_active && ptr_hover.or(ptr_interact).is_some_and(|p| !is_viewport_layer(p)));
         let over_selector = native_view_selector
@@ -2295,7 +2311,7 @@ impl Editor {
             Vec::new()
         };
         let pre_handles_state = (pre_handles_computed
-            && !self.game.is_playing()
+            && self.game.editor_interactions_enabled()
             && self.drag.is_none()
             && self.part_drag.is_none())
         .then(|| {
@@ -2374,7 +2390,7 @@ impl Editor {
         self.hud.viewport_drawn |= self.game.viewport_drawn;
         self.hud.viewport_layer = Some(resp.layer_id);
 
-        let playing = self.game.is_playing();
+        let playing = self.game.is_client_playing();
         let show_gui = self.ui.show_gui;
         self.game.show_core_gui = self.ui.show_core_gui;
         let gui_took = self.game.draw_view_gui(&ctx, &painter, rect, &resp, show_gui);
@@ -2581,7 +2597,8 @@ impl Editor {
                 i.events
                     .iter()
                     .filter_map(|ev| match *ev {
-                        egui::Event::Touch { id, phase, pos, .. } => Some((id, phase, pos)),
+                        egui::Event::Touch { id, phase, pos, .. }
+                            if !gesture_owner.ui_touch_ids.contains(&id) => Some((id, phase, pos)),
                         _ => None,
                     })
                     .collect()
@@ -3059,7 +3076,9 @@ impl Editor {
                 self.mobile_ui.suppress_look_until_no_touches = false;
             }
             let multi_touch = ctx.input(|i| i.multi_touch());
-            let two_finger_viewport_gesture = !self.mobile_ui.joystick_active
+            let two_finger_viewport_gesture = gesture_owner.ui_touch_ids.is_empty()
+                && !gesture_owner.ui_pointer_owned
+                && !self.mobile_ui.joystick_active
                 && self.mobile_ui.altitude_touch.is_none()
                 && self.drag.is_none()
                 && multi_touch.is_some_and(|mt| is_viewport_layer(mt.center_pos));
@@ -3466,7 +3485,7 @@ impl Editor {
         let handles = if self.part_drag.is_some() || plugin_owns_viewport {
             Vec::new()
         } else if pre_handles_state.is_some_and(|pre| {
-            !self.game.is_playing()
+            self.game.editor_interactions_enabled()
                 && self.drag.is_none()
                 && self.pinch_scale.is_none()
                 && self.part_drag.is_none()
