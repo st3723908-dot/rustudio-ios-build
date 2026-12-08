@@ -2093,7 +2093,8 @@ impl Editor {
             || self.part_drag.is_some()
             || self.marquee.is_some()
             || self.mobile_ui.look_touch.is_some();
-        let over_ui_layer = ui_popup_open
+        let over_ui_layer = self.touch_scroll_intercepted
+            || ui_popup_open
             || ptr_press_origin.is_some_and(|p| !is_viewport_layer(p))
             || (!vp_drag_active && ptr_hover.or(ptr_interact).is_some_and(|p| !is_viewport_layer(p)));
         let over_selector = native_view_selector
@@ -2477,7 +2478,12 @@ impl Editor {
         let over_handle = self.drag.is_some()
             || (self.tool != Tool::None
                 && pointer.is_some_and(|p| self.handle_at(rect, &handles, p).is_some()));
-        let in_game = self.game.game_viewport(ui, rect, &resp, gui_took || over_handle) || plugin_took;
+        let in_game = self.game.game_viewport(
+            ui,
+            rect,
+            &resp,
+            gui_took || over_handle || self.touch_scroll_intercepted,
+        ) || plugin_took;
         let picking_ref = self.props.ref_pick.is_some();
         if picking_ref && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.props.ref_pick = None;
@@ -2567,7 +2573,7 @@ impl Editor {
             rect,
             &resp,
             pointer,
-            customizing || in_game || press_taken || brushing || picking_ref || self.tool == Tool::Lock,
+            customizing || in_game || press_taken || brushing || picking_ref || self.tool == Tool::Lock || self.touch_scroll_intercepted,
         );
         let box_select_active = touch_look_mode && self.mobile_ui.box_select_mode;
 
