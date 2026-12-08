@@ -1,5 +1,21 @@
 # Profiling rustudio (for agents)
 
+## Live Performance Monitor
+
+The editor status bar's FPS control opens the live Performance Monitor. It
+reports a rolling one-second display-frame window:
+
+- Rolling FPS and average frame interval.
+- 95th-percentile frame interval and 1% low FPS (derived from the 99th-percentile interval).
+- CPU frame work, measured separately from the complete interval between frames.
+- A short frame-time graph with the 60 Hz (16.67 ms) budget line.
+
+The monitor drops intervals above 250 ms from the sample window. This avoids
+treating app suspension, debugger pauses or resume stalls as representative
+rendered frames. It does not promise a fixed FPS: actual frame rate depends on
+the device, scene, render workload, thermal state and display refresh rate.
+Open View > MicroProfiler for CPU scopes and GPU timing lanes.
+
 Captures are files; you read them with the CLI. The MicroProfiler window
 (View > MicroProfiler, Ctrl+F6; Ctrl+F6 in the standalone player)
 opens the same files.

@@ -493,6 +493,7 @@ pub const WINDOW: &[M] = &[
     Sub("Debug", &[I("Breakpoints", "", "breakpoints"), I("Call Stack", "", "call_stack"), I("Watch", "", "watch")]),
     Sub("Localization", &[I("Localization Tools", "", "localization_tools")]),
     Sub("Performance Summary", &[
+        I("Performance Monitor", "", "performance_monitor"),
         I("Performance Diagnostics", "", "perf_diagnostics"),
         I("MicroProfiler", "Ctrl+F6", "microprofiler"),
         I("Network Summary", "Ctrl+Shift+F3", "net_summary"),

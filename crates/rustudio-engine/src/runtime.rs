@@ -7003,10 +7003,75 @@ local req_parent = {}
 local asset_modules, asset_loading = {}, {}
 local NIL_RESULT = newproxy(false) -- a module that returned nil, cached
 local FAILED = newproxy(false) -- a module whose code raised
--- Require by string (Luau's require-by-string, as Studio's own messages
--- read): "./X" is a sibling of the requiring script, "../X" one level up,
--- "@self/X" its child, "@game/Service/X" from the DataModel (estimated); ".." inside a
--- path goes to the parent. Children are found, not waited for.
+-- Require by string: "./X" is a sibling, "../X" is one level up,
+-- "@self/X" starts at the requiring script, and "@game/X" starts at the DataModel.
+-- Custom aliases come from the nearest ancestor .config ModuleScript that defines
+-- the name. Children are found immediately; paths never wait for descendants.
+local require_impl
+local resolving_config = {}
+
+local function resolve_relative_path(path, base, fail)
+    local node, rest
+    if path:sub(1, 2) == "./" then
+        node, rest = base, path:sub(3)
+    elseif path:sub(1, 3) == "../" then
+        node, rest = base, path
+    else
+        fail("alias target must start with ./ or ../")
+    end
+    if not node then fail("could not get base folder for alias") end
+    for comp in rest:gmatch("[^/]+") do
+        if comp == ".." then
+            node = node.Parent
+            if not node then fail('could not resolve parent component "' .. comp .. '"') end
+        elseif comp ~= "." then
+            local child = node:FindFirstChild(comp)
+            if not child then fail('could not resolve child component "' .. comp .. '"') end
+            node = child
+        end
+    end
+    return node
+end
+
+local function resolve_config_alias(path, ctx, fail)
+    local alias, suffix = path:match("^@([^/]*)/?(.*)$")
+    if not alias or alias == "" then fail("invalid custom alias") end
+    local folder = ctx.Parent
+    while folder do
+        local config = folder:FindFirstChild(".config")
+        if config and config:IsA("ModuleScript") then
+            if resolving_config[config] then
+                fail('recursive alias lookup while loading ".config"')
+            end
+            resolving_config[config] = true
+            local ok, result = pcall(require_impl, config, nil)
+            resolving_config[config] = nil
+            if not ok then
+                fail('could not load ".config": ' .. tostring(result))
+            end
+            local aliases
+            if type(result) == "table" and type(result.luau) == "table" then
+                aliases = result.luau.aliases
+            end
+            if type(aliases) == "table" then
+                local target = aliases[alias]
+                if target ~= nil then
+                    if type(target) ~= "string" then
+                        fail('alias "' .. alias .. '" must map to a string path')
+                    end
+                    local combined = target
+                    if suffix ~= "" then
+                        combined = combined:gsub("/+$", "") .. "/" .. suffix
+                    end
+                    return resolve_relative_path(combined, folder, fail)
+                end
+            end
+        end
+        folder = folder.Parent
+    end
+    fail('could not resolve alias "' .. alias .. '" from an ancestor .config')
+end
+
 local function require_path(path, ctx)
     -- Studio's require raises without a position (RE-GLOBALS.md require.*).
     local function fail(why) error(string.format('error requiring "%s": %s', path, why), 0) end
@@ -7021,7 +7086,7 @@ local function require_path(path, ctx)
         alias, rest = path:match("^@([^/]*)/?(.*)$")
         if alias == "self" then node = ctx
         elseif alias == "game" then node = game
-        else fail('could not resolve alias "' .. tostring(alias) .. '"') end
+        else return resolve_config_alias(path, ctx, fail) end
     else
         fail("require path must start with a valid prefix: ./, ../, or @")
     end
@@ -7031,14 +7096,15 @@ local function require_path(path, ctx)
             node = node.Parent
             if not node then fail('could not get parent of component "' .. comp .. '"') end
         elseif comp ~= "." then
-            local c = node:FindFirstChild(comp)
-            if not c then fail('could not resolve child component "' .. comp .. '"') end
-            node = c
+            local child = node:FindFirstChild(comp)
+            if not child then fail('could not resolve child component "' .. comp .. '"') end
+            node = child
         end
     end
     return node
 end
-local function require_impl(m, script)
+
+require_impl = function(m, script)
     if type(m) == "string" then
         -- The requiring script: the calling function's environment's `script`.
         m = require_path(m, script or __rs_caller_script())
@@ -12221,6 +12287,76 @@ mod legacy_tests {
             text.iter().any(|t| t.starts_with("prefix") && t.contains("must start with a valid prefix")),
             "{text:?}"
         );
+    }
+
+    /// Roblox's DataModel .config aliases: nested configs override an outer
+    /// alias with the same name, and each alias target is relative to its config.
+    #[test]
+    fn require_by_string_aliases_use_nearest_config_module() {
+        let module = |name: &str, source: &str| {
+            InstanceBuilder::new("ModuleScript")
+                .with_name(name)
+                .with_property("Source", source.to_string())
+        };
+        let script = |name: &str, source: &str| {
+            InstanceBuilder::new("Script")
+                .with_name(name)
+                .with_property("Source", source.to_string())
+        };
+
+        let mut doc = Document::new_place();
+        let sss = doc
+            .find_child(doc.dom.root_ref(), "ServerScriptService")
+            .unwrap();
+        doc.dom.insert(
+            sss,
+            module(".config", r#"
+                return { luau = { aliases = { Packages = "./Packages" } } }
+            "#),
+        );
+        let root_packages = doc.dom.insert(
+            sss,
+            InstanceBuilder::new("Folder").with_name("Packages"),
+        );
+        doc.dom.insert(root_packages, module("Value", "return 'root-package'"));
+
+        let nested = doc.dom.insert(
+            sss,
+            InstanceBuilder::new("Folder").with_name("Nested"),
+        );
+        doc.dom.insert(
+            nested,
+            module(".config", r#"
+                return { luau = { aliases = { Packages = "./NestedPackages" } } }
+            "#),
+        );
+        let nested_packages = doc.dom.insert(
+            nested,
+            InstanceBuilder::new("Folder").with_name("NestedPackages"),
+        );
+        doc.dom.insert(nested_packages, module("Value", "return 'nested-package'"));
+
+        let root_script = doc.dom.insert(
+            sss,
+            script("RootAliasTest", "print('ALIAS_ROOT', require('@Packages/Value'))"),
+        );
+        let nested_script = doc.dom.insert(
+            nested,
+            script("NestedAliasTest", "print('ALIAS_NESTED', require('@Packages/Value'))"),
+        );
+
+        let runtime = Runtime::new().unwrap();
+        runtime.enter(World::new(doc, RunMode::Run));
+        runtime.bind_globals().unwrap();
+        runtime.run_script(root_script);
+        runtime.run_script(nested_script);
+        runtime.step(1.0 / 60.0);
+        let output = runtime.leave().output;
+        let lines: Vec<&str> = output.iter().map(|(_, text)| text.as_str()).collect();
+
+        assert!(lines.iter().any(|line| line.starts_with("ALIAS_ROOT root-package")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.starts_with("ALIAS_NESTED nested-package")), "{lines:?}");
+        assert!(output.iter().all(|(level, _)| *level != Level::Error), "{output:?}");
     }
 
     /// Scripts under an Actor run in a VM of their own: its `_G` and

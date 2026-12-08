@@ -1,7 +1,7 @@
 //! The editor: state shared by every panel, menus, toolbar, shortcuts and
 //! the docked layout.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use rustudio_core::time::{Duration, Instant};
 
@@ -252,6 +252,73 @@ pub struct PendingAssetRetry {
     pub next_at: Instant,
 }
 
+#[derive(Debug, Default)]
+struct FrameHistory {
+    samples_ms: VecDeque<f32>,
+    total_ms: f32,
+}
+
+impl FrameHistory {
+    const WINDOW_MS: f32 = 1_000.0;
+    const MAX_SAMPLES: usize = 240;
+    const RESUME_SPIKE_MS: f32 = 250.0;
+
+    fn push_ms(&mut self, frame_ms: f32) {
+        if !frame_ms.is_finite() || frame_ms <= 0.0 {
+            return;
+        }
+        // App suspension, debugger pauses and OS scheduling stalls are not
+        // representative rendered frames. Drop the old window and wait for
+        // fresh samples instead of displaying a misleading one-frame FPS.
+        if frame_ms > Self::RESUME_SPIKE_MS {
+            self.clear();
+            return;
+        }
+        self.samples_ms.push_back(frame_ms);
+        self.total_ms += frame_ms;
+        while self.samples_ms.len() > 1
+            && (self.total_ms > Self::WINDOW_MS || self.samples_ms.len() > Self::MAX_SAMPLES)
+        {
+            if let Some(oldest) = self.samples_ms.pop_front() {
+                self.total_ms = (self.total_ms - oldest).max(0.0);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.samples_ms.clear();
+        self.total_ms = 0.0;
+    }
+
+    fn len(&self) -> usize {
+        self.samples_ms.len()
+    }
+
+    fn average_ms(&self) -> Option<f32> {
+        (!self.samples_ms.is_empty() && self.total_ms > 0.0)
+            .then(|| self.total_ms / self.samples_ms.len() as f32)
+    }
+
+    fn fps(&self) -> Option<f32> {
+        self.average_ms().map(|ms| 1_000.0 / ms)
+    }
+
+    fn percentile_ms(&self, percentile: f32) -> Option<f32> {
+        if self.samples_ms.is_empty() {
+            return None;
+        }
+        let mut sorted: Vec<f32> = self.samples_ms.iter().copied().collect();
+        sorted.sort_by(f32::total_cmp);
+        let p = percentile.clamp(0.0, 1.0);
+        let index = (((sorted.len() - 1) as f32) * p).ceil() as usize;
+        sorted.get(index.min(sorted.len() - 1)).copied()
+    }
+
+    fn one_percent_low_fps(&self) -> Option<f32> {
+        self.percentile_ms(0.99).filter(|ms| *ms > 0.0).map(|ms| 1_000.0 / ms)
+    }
+}
+
 const ASSET_RETRY_DELAYS_SECS: [u64; 5] = [2, 4, 8, 15, 30];
 
 pub struct Editor {
@@ -394,7 +461,11 @@ pub struct Editor {
     pub hover_outline_refs: (Option<(rbx_dom_weak::types::Ref, u64, u64)>, Vec<rbx_dom_weak::types::Ref>),
     pub harness: Harness,
     pub last_frame: Instant,
+    /// Rolling one-second display-frame history used by the status bar and
+    /// the Performance Monitor. CPU work is tracked separately in last_work_ms.
+    frame_history: FrameHistory,
     pub fps: f32,
+    performance_monitor_open: bool,
     pub confirm_discard: Option<PendingAction>,
     /// Deferred action waiting for an async save (Roblox upload or Save As dialog)
     /// triggered from `confirm_discard`.
@@ -872,7 +943,9 @@ impl RustudioApp {
             selection_info: Default::default(),
             harness,
             last_frame: Instant::now(),
+            frame_history: FrameHistory::default(),
             fps: 0.0,
+            performance_monitor_open: false,
             confirm_discard: None,
             confirm_saving: None,
             last_selection: Vec::new(),
@@ -3036,6 +3109,7 @@ impl Editor {
             return;
         }
         match a {
+            "performance_monitor" => self.performance_monitor_open = !self.performance_monitor_open,
             "undo" => self.undo(),
             "redo" => self.redo(),
             a if (a.starts_with("device") || a == "device_simulator") && self.device_sim_action(a) => {}
@@ -3255,6 +3329,7 @@ impl Editor {
 impl Editor {
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         self.hud.status_drawn = true;
+        let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
             self.live_status_ui(ui);
             let sel = self.game.doc.selection.len();
@@ -3283,10 +3358,140 @@ impl Editor {
             } else {
                 "Snap off".into()
             });
+            let fps = self.fps;
+            let avg_ms = self.frame_history.average_ms();
+            let label = if fps > 0.0 {
+                format!("{fps:.0} FPS  ·  {:.1} ms", avg_ms.unwrap_or(0.0))
+            } else {
+                "FPS --".to_string()
+            };
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(format!("{:.0} fps", self.fps)).color(theme::text_dim()));
+                if ui.small_button(label).on_hover_text("Open the live Performance Monitor").clicked() {
+                    self.performance_monitor_open = !self.performance_monitor_open;
+                }
             });
         });
+
+        if self.performance_monitor_open {
+            let samples: Vec<f32> = self.frame_history.samples_ms.iter().copied().collect();
+            let sample_count = samples.len();
+            let average_ms = self.frame_history.average_ms();
+            let p95_ms = self.frame_history.percentile_ms(0.95);
+            let p99_ms = self.frame_history.percentile_ms(0.99);
+            let one_percent_low = self.frame_history.one_percent_low_fps();
+            let fps = self.fps;
+            let cpu_work_ms = self.last_work_ms;
+            let mut open_microprofiler = false;
+
+            egui::Window::new("Performance Monitor")
+                .id(egui::Id::new("rustudio-performance-monitor"))
+                .open(&mut self.performance_monitor_open)
+                .default_width(340.0)
+                .resizable(true)
+                .show(&ctx, |ui| {
+                    egui::Grid::new("rustudio-performance-values")
+                        .num_columns(2)
+                        .spacing(egui::vec2(18.0, 6.0))
+                        .show(ui, |ui| {
+                            ui.label("Rolling FPS");
+                            ui.strong(if sample_count > 0 { format!("{fps:.1}") } else { "--".into() });
+                            ui.end_row();
+
+                            ui.label("Average frame");
+                            ui.strong(average_ms.map_or("--".into(), |v| format!("{v:.2} ms")));
+                            ui.end_row();
+
+                            ui.label("95th percentile");
+                            ui.strong(p95_ms.map_or("--".into(), |v| format!("{v:.2} ms")));
+                            ui.end_row();
+
+                            ui.label("1% low FPS");
+                            ui.strong(one_percent_low.map_or("--".into(), |v| format!("{v:.1}")));
+                            ui.end_row();
+
+                            ui.label("CPU frame work");
+                            ui.strong(format!("{cpu_work_ms:.2} ms"));
+                            ui.end_row();
+
+                            ui.label("Samples in window");
+                            ui.strong(format!("{sample_count}"));
+                            ui.end_row();
+                        });
+
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Recent frame times").strong());
+                    let chart_height = 82.0;
+                    let chart_width = ui.available_width().max(120.0);
+                    let (chart_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(chart_width, chart_height),
+                        egui::Sense::hover(),
+                    );
+                    let painter = ui.painter_at(chart_rect);
+                    painter.rect_filled(chart_rect, 4.0, ui.visuals().extreme_bg_color);
+                    if !samples.is_empty() {
+                        let max_ms = samples.iter().copied().fold(33.34_f32, f32::max).min(100.0);
+                        let budget_y = chart_rect.bottom() - (16.667 / max_ms) * chart_rect.height();
+                        painter.line_segment(
+                            [
+                                egui::pos2(chart_rect.left(), budget_y),
+                                egui::pos2(chart_rect.right(), budget_y),
+                            ],
+                            egui::Stroke::new(1.0, ui.visuals().text_color().gamma_multiply(0.45)),
+                        );
+                        let slot_width = chart_rect.width() / samples.len() as f32;
+                        for (index, sample_ms) in samples.iter().enumerate() {
+                            let height = (sample_ms / max_ms).clamp(0.0, 1.0) * chart_rect.height();
+                            let left = chart_rect.left() + index as f32 * slot_width;
+                            let bar = egui::Rect::from_min_max(
+                                egui::pos2(left, chart_rect.bottom() - height),
+                                egui::pos2((left + slot_width).min(chart_rect.right()), chart_rect.bottom()),
+                            );
+                            if bar.is_positive() {
+                                let color = if *sample_ms > 16.667 {
+                                    egui::Color32::from_rgb(225, 91, 83)
+                                } else {
+                                    egui::Color32::from_rgb(71, 177, 133)
+                                };
+                                painter.rect_filled(bar, 0.0, color);
+                            }
+                        }
+                    } else {
+                        painter.text(
+                            chart_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "Collecting frame samples…",
+                            egui::FontId::proportional(12.0),
+                            ui.visuals().weak_text_color(),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("16.67 ms").small().color(theme::text_dim()));
+                        ui.label(RichText::new("60 FPS frame budget").small().color(theme::text_dim()));
+                    });
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!(
+                            "CPU work: {cpu_work_ms:.2} ms  ·  frame budget remaining: {:.2} ms",
+                            (16.667 - cpu_work_ms).max(0.0)
+                        ))
+                        .small(),
+                    );
+                    ui.label(
+                        RichText::new("Frame interval includes GPU waits and presentation. CPU work is the editor's measured update + submit time. Use View > MicroProfiler to inspect GPU lanes and individual scopes.")
+                            .small()
+                            .color(theme::text_dim()),
+                    );
+                    if ui.button("Open MicroProfiler").clicked() {
+                        open_microprofiler = true;
+                    }
+                    if let Some(p99) = p99_ms {
+                        ui.label(RichText::new(format!("99th percentile frame: {p99:.2} ms")).small());
+                    }
+                });
+            if open_microprofiler {
+                self.ui.panel_requests.push((Tab::Profiler, Some(true)));
+            }
+        }
     }
 
     /// Opens requested scripts as tabs next to the viewport (or focuses
@@ -4493,7 +4698,9 @@ impl RustudioApp {
         self.ed.last_frame = now;
         self.last_hidden_tick = now;
         self.last_plugin_tick = now;
-        self.ed.fps = 60.0;
+        self.ed.frame_history.clear();
+        self.ed.fps = 0.0;
+        self.ed.last_work_ms = 0.0;
         self.ed.mcp.on_resumed();
         if let Some(ctx) = &self.egui_ctx {
             ctx.request_repaint();
@@ -4828,9 +5035,8 @@ impl RustudioApp {
         let dt = now.duration_since(ed.last_frame).as_secs_f32();
         ed.last_frame = now;
         rustudio_core::load_trace::frame(ed.game.frame_no.saturating_sub(1) as u64, dt as f64 * 1000.0);
-        if dt > 0.0 {
-            ed.fps = ed.fps * 0.9 + (1.0 / dt) * 0.1;
-        }
+        ed.frame_history.push_ms(dt * 1_000.0);
+        ed.fps = ed.frame_history.fps().unwrap_or(0.0);
         ed.hud = HudStats::default();
         ed.game.poll_assets();
         ed.flush_output_changes();
@@ -6734,6 +6940,42 @@ fn is_workspace_model_import_path(path: &Path) -> bool {
 }
 
 #[cfg(test)]
+mod frame_history_tests {
+    use super::FrameHistory;
+
+    #[test]
+    fn rolling_fps_and_frame_percentiles_use_recent_one_second_window() {
+        let mut history = FrameHistory::default();
+        for _ in 0..60 {
+            history.push_ms(1_000.0 / 60.0);
+        }
+        assert!((history.fps().unwrap() - 60.0).abs() < 0.2);
+        assert!((history.average_ms().unwrap() - (1_000.0 / 60.0)).abs() < 0.1);
+        assert!(history.len() >= 59);
+
+        history.push_ms(80.0);
+        assert!(history.percentile_ms(0.99).unwrap() >= 79.9);
+        assert!(history.one_percent_low_fps().unwrap() < 13.0);
+    }
+
+    #[test]
+    fn invalid_and_resume_spike_samples_do_not_pollute_fps() {
+        let mut history = FrameHistory::default();
+        for _ in 0..30 {
+            history.push_ms(1_000.0 / 60.0);
+        }
+        history.push_ms(f32::NAN);
+        history.push_ms(0.0);
+        assert!(history.fps().unwrap() > 59.0);
+
+        history.push_ms(2_000.0);
+        assert_eq!(history.len(), 0);
+        assert_eq!(history.fps(), None);
+    }
+}
+
+#[cfg(test)]
+mod patched_model_import_tests#[cfg(test)]
 mod patched_model_import_tests {
     use super::{is_roblox_model_path, is_workspace_model_import_path};
     use std::path::Path;
