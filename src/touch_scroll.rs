@@ -30,6 +30,8 @@ pub struct TouchScroll {
     swallow_touch_id: Option<TouchId>,
     /// Secondary fingers that joined after a vertical panel scroll claimed the gesture.
     suppressed_touches: Vec<TouchId>,
+    /// True only on frames where this filter emitted a wheel event owned by a panel.
+    panel_scroll_active: bool,
     tick: Instant,
 }
 
@@ -45,6 +47,7 @@ impl Default for TouchScroll {
             fling: false,
             swallow_touch_id: None,
             suppressed_touches: Vec::new(),
+            panel_scroll_active: false,
             tick: Instant::now(),
         }
     }
@@ -60,6 +63,11 @@ fn wheel(delta: Vec2) -> Event {
 }
 
 impl TouchScroll {
+    /// Whether the current frame's input was converted into a panel scroll wheel event.
+    pub fn panel_scroll_active(&self) -> bool {
+        self.panel_scroll_active
+    }
+
     pub fn process(&mut self, raw: &mut egui::RawInput, eligible: impl Fn(Pos2) -> bool) -> bool {
         let now = Instant::now();
         let dt = now.duration_since(self.tick).as_secs_f32().clamp(0.008, 0.1);
@@ -91,6 +99,8 @@ impl TouchScroll {
         let events = touch_starts;
         let mut out = Vec::with_capacity(events.len() + 2);
         let mut moved = Vec2::ZERO;
+        let mut emitted_panel_wheel = false;
+        self.panel_scroll_active = false;
 
         for event in events {
             match &event {
@@ -263,6 +273,7 @@ impl TouchScroll {
             // or the raw touch drag into the 3D viewport.
             out.push(Event::PointerMoved(self.last));
             out.push(wheel(moved));
+            emitted_panel_wheel = true;
             self.velocity = self.velocity * 0.5 + (moved / dt) * 0.5;
             repaint = true;
         } else if self.mode == Mode::Scrolling {
@@ -270,6 +281,7 @@ impl TouchScroll {
         }
         if self.fling && self.mode == Mode::Idle {
             out.push(wheel(self.velocity * dt));
+            emitted_panel_wheel = true;
             self.velocity *= (-FRICTION * dt).exp();
             if self.velocity.length() < STOP_SPEED {
                 self.fling = false;
@@ -277,6 +289,7 @@ impl TouchScroll {
             }
             repaint = true;
         }
+        self.panel_scroll_active = emitted_panel_wheel;
         raw.events = out;
         repaint
     }
@@ -398,6 +411,7 @@ mod tests {
             ..Default::default()
         };
         assert!(ts.process_with_dt(&mut raw, 0.016, |_| true));
+        assert!(ts.panel_scroll_active(), "panel scroll must claim the viewport input for this frame");
         assert!(raw.events.iter().any(|e| matches!(
             e,
             Event::MouseWheel { delta, .. } if delta.y < -30.0
@@ -430,6 +444,13 @@ mod tests {
             Event::PointerButton { pressed: true, .. }
         )));
         assert!(raw.events.iter().any(|e| matches!(e, Event::MouseWheel { .. })));
+        assert!(ts.panel_scroll_active(), "fling wheel frames must also own viewport input");
+        for _ in 0..120 {
+            let mut idle = egui::RawInput::default();
+            ts.process_with_dt(&mut idle, 0.1, |_| true);
+            if !ts.panel_scroll_active() { break; }
+        }
+        assert!(!ts.panel_scroll_active(), "scroll ownership must release after fling inertia ends");
     }
 
     #[test]
