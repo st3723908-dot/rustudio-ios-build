@@ -3,7 +3,7 @@ name: Rustudio Performance + Studio Feature Upgrade IPA (alias-targets) (macOS 1
 on:
   push:
     branches:
-      - upgrade/2026-studio-performance-features-v2
+      - upgrade/2026-studio-performance-features-v3
 
 permissions:
   contents: read
