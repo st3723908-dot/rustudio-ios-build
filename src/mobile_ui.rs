@@ -26,6 +26,7 @@ use rustudio_core::mobile_layout::{
 
 use crate::android_bridge::{self, HapticKind};
 use crate::app::{Editor, Tool};
+use crate::studio_ui::RunType;
 use rustudio_engine::theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -705,6 +706,128 @@ fn portrait_dock_tab(
     } else {
         resp.on_hover_text(tip)
     }
+}
+
+
+#[derive(Default)]
+struct MobileTestToolbarActions {
+    selected: Option<RunType>,
+    start_play: bool,
+    start_run: bool,
+    stop: bool,
+    device_simulator: bool,
+}
+
+fn mobile_test_toolbar_icon(
+    ui: &mut egui::Ui,
+    icon: &str,
+    side: f32,
+    enabled: bool,
+    tint: Color32,
+    tip: &str,
+) -> egui::Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), sense);
+    let p = ui.painter();
+    if enabled && response.hovered() {
+        p.rect_filled(rect, 6.0, glass_ink(25));
+    }
+    let color = if enabled { tint } else { tint.gamma_multiply(0.38) };
+    rustudio_engine::ti::paint(
+        p,
+        Rect::from_center_size(rect.center(), Vec2::splat((side * 0.58).clamp(14.0, 20.0))),
+        icon,
+        color,
+    );
+    if ui.input(|i| i.has_touch_screen()) {
+        response
+    } else {
+        response.on_hover_text(tip)
+    }
+}
+
+/// The mobile editor's Test / Play / Run / Pause / Stop / Device strip.
+/// RunType actions are returned to the caller so no editor state is mutated
+/// while an Area is being drawn.
+fn mobile_test_toolbar(
+    ui: &mut egui::Ui,
+    selected: RunType,
+    active: bool,
+    portrait: bool,
+    screen_width: f32,
+) -> MobileTestToolbarActions {
+    let mut actions = MobileTestToolbarActions::default();
+    ui.spacing_mut().item_spacing = Vec2::new(3.0, 0.0);
+    let height = if portrait { 26.0 } else { 28.0 };
+    let icon_side = if portrait { 25.0 } else { 27.0 };
+    let mode_width = if screen_width < 370.0 { 86.0 } else if portrait { 102.0 } else { 116.0 };
+    let font_size = if portrait { 10.5 } else { 11.5 };
+
+    let mut picked = None;
+    egui::ComboBox::from_id_salt("mobile_studio_run_type")
+        .width(mode_width)
+        .selected_text(RichText::new(selected.label()).size(font_size).color(theme::text()))
+        .show_ui(ui, |menu| {
+            menu.set_min_width(mode_width.max(112.0));
+            for kind in RunType::ALL {
+                let response = menu.selectable_label(selected == kind, kind.label());
+                if response.clicked() {
+                    picked = Some(kind);
+                }
+            }
+        });
+    actions.selected = picked;
+
+    let play = mobile_test_toolbar_icon(
+        ui,
+        "player-play-filled",
+        icon_side,
+        !active,
+        theme::accent(),
+        "Play: start the selected Test mode",
+    );
+    actions.start_play = !active && play.clicked();
+
+    let run = ui.add_enabled(
+        !active,
+        egui::Button::new(RichText::new("Run").size(font_size).color(theme::text()).strong())
+            .min_size(Vec2::new(if portrait { 34.0 } else { 40.0 }, height))
+            .fill(glass_ink(18))
+            .corner_radius(6.0),
+    );
+    actions.start_run = !active && run.clicked();
+
+    // Rustudio does not currently implement pausing a live simulation.
+    let pause = mobile_test_toolbar_icon(
+        ui,
+        "player-pause-filled",
+        icon_side,
+        false,
+        theme::text_dim(),
+        "Pause is not implemented yet",
+    );
+    let _ = pause;
+
+    let stop = mobile_test_toolbar_icon(
+        ui,
+        "player-stop-filled",
+        icon_side,
+        active,
+        theme::error(),
+        "Stop the running simulation",
+    );
+    actions.stop = active && stop.clicked();
+
+    let device = mobile_test_toolbar_icon(
+        ui,
+        "device-mobile",
+        icon_side,
+        !active,
+        theme::text(),
+        "Device Simulator",
+    );
+    actions.device_simulator = !active && device.clicked();
+    actions
 }
 
 fn safe_bounds(screen: Rect, insets: [f32; 4], right_reserved: f32) -> [f32; 4] {
@@ -2360,7 +2483,7 @@ impl Editor {
         };
         let area_resp = egui::Area::new(egui::Id::new("mobile_play_top_pill"))
             .order(egui::Order::Middle)
-            .sense(Sense::click_and_drag())
+            .sense(Sense::hover())
             .fixed_pos(pill_pos)
             .constrain(false)
             .show(ctx, |ui| {
@@ -3863,7 +3986,11 @@ impl Editor {
         let widgets = self.mobile_ui.layout.widgets.clone();
         let mut pending_action: Option<MobileAction> = None;
         let mut pending_dropdown: Option<(String, Pos2)> = None;
-        let mut pending_play = false;
+        let mut pending_run_type: Option<RunType> = None;
+        let mut pending_start_play = false;
+        let mut pending_start_run = false;
+        let mut pending_stop_play = false;
+        let mut pending_device_simulator = false;
         let mut pending_play_pill_drag: Option<(String, [f32; 4], [f32; 2], [f32; 2], bool)> = None;
         let mut pending_switch_drawer_page: Option<usize> = None;
 
@@ -3884,7 +4011,7 @@ impl Editor {
                         .widget_rects
                         .get(&w.id)
                         .map(|r| [r.width(), r.height()])
-                        .unwrap_or([118.0 * pl.scale, 36.0 * pl.scale]);
+                        .unwrap_or([if portrait && screen.width() < 430.0 { 282.0 } else { 350.0 } * pl.scale, 38.0 * pl.scale]);
                     let use_full = w.id == "play_pill" && !portrait;
                     let b = if use_full { full_bounds } else { bounds };
                     let [x, y] = resolve_widget_top_left(pl, screen, b, if use_full { 0.0 } else { drawer_w }, est);
@@ -3901,43 +4028,41 @@ impl Editor {
                                 ui.multiply_opacity(hud_alpha);
                             }
                             glass_frame(Margin::symmetric(6, 4), 16, effective_op).show(ui, |ui| {
-                                let play_w = (if compact_top { 62.0 } else { 70.0 }) * pl.scale;
                                 let play_h = (if compact_top { 26.0 } else { 28.0 }) * pl.scale;
                                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                     ui.set_min_height(play_h);
-                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
-                                    let play_btn = egui::Button::new(
-                                        RichText::new("▶ Play").size(12.5 * pl.scale.clamp(0.85, 1.25)).color(Color32::WHITE).strong(),
-                                    )
-                                    .fill(theme::accent())
-                                    .corner_radius(12.0);
-                                    if ui.add_sized([play_w, play_h], play_btn).clicked() {
-                                        pending_play = true;
-                                    }
-                                    if !portrait || screen.width() >= 340.0 {
-                                        let fps_w = 56.0 * pl.scale.clamp(0.85, 1.25);
+                                    let actions = mobile_test_toolbar(
+                                        ui,
+                                        self.ui.run_type,
+                                        self.game.is_playing(),
+                                        portrait,
+                                        screen.width(),
+                                    );
+                                    pending_run_type = actions.selected.or(pending_run_type);
+                                    pending_start_play |= actions.start_play;
+                                    pending_start_run |= actions.start_run;
+                                    pending_stop_play |= actions.stop;
+                                    pending_device_simulator |= actions.device_simulator;
+
+                                    // Keep the FPS grip only in wider layouts. The old full-width
+                                    // Area drag sense captured touches intended for the dock panels.
+                                    if !portrait || screen.width() >= 430.0 {
+                                        ui.add_space(2.0);
+                                        let fps_w = 48.0 * pl.scale.clamp(0.85, 1.0);
                                         let (fr, fps_resp) = ui.allocate_exact_size(
                                             Vec2::new(fps_w, play_h),
                                             if pill_interact { Sense::drag() } else { Sense::hover() },
                                         );
                                         if fps_resp.dragged() {
-                                            ui.painter().rect_filled(fr, 10.0, glass_ink(28));
+                                            ui.painter().rect_filled(fr, 8.0, glass_ink(28));
                                         }
-                                        let text_center = Pos2::new(fr.center().x - 4.0, fr.center().y);
                                         ui.painter().text(
-                                            text_center,
+                                            fr.center(),
                                             Align2::CENTER_CENTER,
-                                            format!("{:.0} fps", self.fps),
-                                            FontId::monospace(11.0 * pl.scale.clamp(0.85, 1.2)),
+                                            format!("{:.0}", self.fps),
+                                            FontId::monospace(10.5),
                                             if fps_resp.dragged() { theme::text() } else { theme::text_dim() },
                                         );
-                                        let dot_col = theme::text_dim().gamma_multiply(if fps_resp.dragged() { 0.9 } else { 0.45 });
-                                        for row in -1i32..=1 {
-                                            for col in 0i32..=1 {
-                                                let dp = Pos2::new(fr.max.x - 6.0 + col as f32 * 3.0, fr.center().y + row as f32 * 3.5);
-                                                ui.painter().circle_filled(dp, 1.0, dot_col);
-                                            }
-                                        }
                                         if fps_resp.drag_started() {
                                             android_bridge::haptic(HapticKind::Tick);
                                         }
@@ -4846,9 +4971,28 @@ impl Editor {
             }
             ctx.request_repaint();
         }
-        if pending_play {
+        if let Some(kind) = pending_run_type {
+            self.ui.run_type = kind;
+            self.ui.layout_dirty = true;
+        }
+        if pending_start_play {
             android_bridge::haptic(HapticKind::Double);
-            self.ui_action(ctx, "test");
+            self.start_run(self.ui.run_type);
+            ctx.request_repaint();
+        }
+        if pending_start_run {
+            android_bridge::haptic(HapticKind::Double);
+            self.start_run(RunType::Run);
+            ctx.request_repaint();
+        }
+        if pending_stop_play {
+            android_bridge::haptic(HapticKind::Double);
+            self.stop_play();
+            ctx.request_repaint();
+        }
+        if pending_device_simulator {
+            android_bridge::haptic(HapticKind::Tick);
+            self.run_action("device_simulator");
             ctx.request_repaint();
         }
         if let Some((dd_id, pos)) = pending_dropdown {
