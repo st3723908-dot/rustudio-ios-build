@@ -3,7 +3,7 @@ name: Latest Rustudio iOS IPA (macOS 15 Intel with Xcode 26.2)
 on:
   push:
     branches:
-      - fix/mobile-studio-toolbar-touch-scroll
+      - fix/remove-session-banner-chat-movement
 
 permissions:
   contents: read
@@ -14,11 +14,11 @@ concurrency:
 
 env:
   CARGO_INCREMENTAL: 0
-  IOS_BUILD_NUMBER: 36
+  IOS_BUILD_NUMBER: 37
 
 jobs:
   ios-latest-ipa:
-    timeout-minutes: 45
+    timeout-minutes: 90
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v5
@@ -35,6 +35,9 @@ jobs:
 
       - name: Install XcodeGen
         run: brew install xcodegen
+
+      - name: Run Server & Clients chat regression
+        run: cargo test -p rustudio-player --lib multi_client_text_chat_broadcasts_to_all_general_channel_members -- --nocapture
 
       - name: Build latest iOS IPA
         run: |
@@ -53,13 +56,24 @@ jobs:
           VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$TMP_PLIST")
           BUILD=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$TMP_PLIST")
           test "$VERSION" = "0.10.2"
-          test "$BUILD" = "36"
-          plutil -extract BGTaskSchedulerPermittedIdentifiers xml1 -o - "$TMP_PLIST" | grep -q 'io.github.rippelz.rustudio.continued-run'
+          test "$BUILD" = "37"
+          if /usr/libexec/PlistBuddy -c 'Print BGTaskSchedulerPermittedIdentifiers' "$TMP_PLIST" >/dev/null 2>&1; then
+            echo "Unexpected continued-processing task identifier in Info.plist" >&2
+            exit 1
+          fi
+          BIN_TMP=$(mktemp)
+          unzip -p "$IPA" Payload/Rustudio.app/Rustudio > "$BIN_TMP"
+          if strings "$BIN_TMP" | grep -q 'Rustudio Game Session'; then
+            echo "Unexpected Rustudio Live Activity title in app binary" >&2
+            rm -f "$TMP_PLIST" "$BIN_TMP"
+            exit 1
+          fi
+          rm -f "$BIN_TMP"
           rm -f "$TMP_PLIST"
           echo "Verified latest source $GITHUB_SHA as Rustudio $VERSION build $BUILD with Xcode 26.2: $IPA"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rustudio-0.10.2-studio-toolbar-build36-macos15
+          name: rustudio-0.10.2-no-live-activity-chat-movement-build37-macos15
           path: target/ios/rustudio-*-ios.ipa
           retention-days: 14
