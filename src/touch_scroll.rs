@@ -30,6 +30,9 @@ pub struct TouchScroll {
     swallow_touch_id: Option<TouchId>,
     /// Secondary fingers that joined after a vertical panel scroll claimed the gesture.
     suppressed_touches: Vec<TouchId>,
+    /// True when an eligible panel gesture began as a synthesized mouse press
+    /// before the native TouchStart was delivered (or when no Touch event exists).
+    pointer_only: bool,
     tick: Instant,
 }
 
@@ -45,6 +48,7 @@ impl Default for TouchScroll {
             fling: false,
             swallow_touch_id: None,
             suppressed_touches: Vec::new(),
+            pointer_only: false,
             tick: Instant::now(),
         }
     }
@@ -128,6 +132,23 @@ impl TouchScroll {
                     }
 
                     match phase {
+                        TouchPhase::Start if self.id.is_none() && self.pointer_only && self.mode == Mode::Pending => {
+                            // The synthesized pointer-down was received in an
+                            // earlier frame. Attach the late native touch without
+                            // resetting the original gesture or dropping its press.
+                            self.id = Some(*id);
+                            self.held.push(event);
+                        }
+                        TouchPhase::Start if self.id.is_none() && self.pointer_only && self.mode == Mode::Scrolling => {
+                            // Pointer motion already established a panel scroll;
+                            // consume the late native touch lifecycle too.
+                            self.id = Some(*id);
+                            self.swallow_touch_id = Some(*id);
+                        }
+                        TouchPhase::Start if self.id.is_none() && self.pointer_only && self.mode == Mode::Passing => {
+                            self.id = Some(*id);
+                            out.push(event);
+                        }
                         TouchPhase::Start if self.id.is_none() => {
                             self.id = Some(*id);
                             self.start = *pos;
@@ -135,6 +156,7 @@ impl TouchScroll {
                             self.held.clear();
                             self.velocity = Vec2::ZERO;
                             self.fling = false;
+                            self.pointer_only = false;
                             self.mode = if eligible(*pos) { Mode::Pending } else { Mode::Passing };
                             if self.mode == Mode::Pending {
                                 // Do not let a dock-panel touch reach the game until
@@ -215,6 +237,27 @@ impl TouchScroll {
                         _ => out.push(event),
                     }
                 }
+                Event::PointerMoved(pos) if self.mode == Mode::Pending && self.pointer_only => {
+                    let travel = *pos - self.start;
+                    if travel.length() > START_DISTANCE {
+                        if travel.y.abs() > travel.x.abs() {
+                            // A pointer-only vertical drag is a panel scroll.
+                            // Never forward its held down/move events to gameplay.
+                            self.mode = Mode::Scrolling;
+                            self.held.clear();
+                            moved += *pos - self.last;
+                            self.last = *pos;
+                        } else {
+                            // A horizontal gesture remains a UI drag (e.g. a
+                            // horizontally scrolling tab strip), not gameplay.
+                            self.mode = Mode::Passing;
+                            self.held.push(event);
+                            out.append(&mut self.held);
+                        }
+                    } else {
+                        self.held.push(event);
+                    }
+                }
                 Event::PointerMoved(_) if self.mode == Mode::Pending => {
                     self.held.push(event);
                 }
@@ -222,8 +265,21 @@ impl TouchScroll {
                     // Synthetic pointer motion accompanies touch scrolling on
                     // iOS. Passing it through can look like game movement.
                 }
-                Event::PointerButton { button: PointerButton::Primary, pressed: true, .. } => {
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, .. } => {
                     if self.mode == Mode::Pending {
+                        self.held.push(event);
+                    } else if self.mode == Mode::Idle && eligible(*pos) {
+                        // iOS may send the synthesized mouse press in its own
+                        // frame before TouchStart. Hold it until the gesture is
+                        // classified so it cannot activate the 3D viewport.
+                        self.mode = Mode::Pending;
+                        self.id = None;
+                        self.start = *pos;
+                        self.last = *pos;
+                        self.held.clear();
+                        self.velocity = Vec2::ZERO;
+                        self.fling = false;
+                        self.pointer_only = true;
                         self.held.push(event);
                     } else if self.mode != Mode::Scrolling {
                         out.push(event);
@@ -232,6 +288,11 @@ impl TouchScroll {
                 Event::PointerButton { button: PointerButton::Primary, pressed: false, .. } => {
                     match self.mode {
                         Mode::Pending => {
+                            // Preserve a tap, but swallow a native TouchEnd if
+                            // iOS reports it after the synthesized pointer-up.
+                            if self.pointer_only && self.id.is_some() {
+                                self.swallow_touch_id = self.id;
+                            }
                             out.append(&mut self.held);
                             out.push(event);
                             self.finish(false);
@@ -285,6 +346,7 @@ impl TouchScroll {
         self.mode = Mode::Idle;
         self.id = None;
         self.held.clear();
+        self.pointer_only = false;
         self.fling = fling;
         if !fling {
             self.velocity = Vec2::ZERO;
@@ -378,6 +440,102 @@ mod tests {
             e,
             Event::PointerButton { pressed: true, .. } | Event::Touch { .. }
         )), "a panel scroll must never forward the synthetic press or raw touch drag");
+    }
+
+    #[test]
+    fn pointer_only_vertical_panel_drag_never_reaches_game_input() {
+        let mut ts = TouchScroll::default();
+        let mut raw = egui::RawInput {
+            events: vec![ptr_btn(true, 50.0, 200.0)],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+        assert!(
+            raw.events.is_empty(),
+            "an eligible panel mouse-down must be held even when TouchStart is missing"
+        );
+
+        let mut raw = egui::RawInput {
+            events: vec![Event::PointerMoved(Pos2::new(50.0, 160.0))],
+            ..Default::default()
+        };
+        assert!(ts.process_with_dt(&mut raw, 0.016, |_| true));
+        assert!(
+            raw.events.iter().any(|e| matches!(e, Event::MouseWheel { .. })),
+            "a pointer-only vertical drag must scroll the panel"
+        );
+        assert!(
+            !raw.events.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. })),
+            "the held pointer press must never reach gameplay"
+        );
+
+        let mut raw = egui::RawInput {
+            events: vec![ptr_btn(false, 50.0, 160.0)],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+        assert_eq!(
+            raw.events.iter().filter(|e| matches!(e, Event::PointerButton { pressed: false, .. })).count(),
+            1,
+            "the UI still receives one release so it cannot get stuck pressed"
+        );
+        assert!(
+            !raw.events.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. }))
+        );
+    }
+
+    #[test]
+    fn pointer_first_press_can_attach_late_native_touch_start() {
+        let mut ts = TouchScroll::default();
+        let mut raw = egui::RawInput {
+            events: vec![ptr_btn(true, 50.0, 200.0)],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+        assert!(raw.events.is_empty());
+
+        let mut raw = egui::RawInput {
+            events: vec![touch(41, TouchPhase::Start, 50.0, 198.0)],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+        assert!(
+            raw.events.is_empty(),
+            "a late TouchStart must join the pointer-first gesture rather than restarting it"
+        );
+
+        let mut raw = egui::RawInput {
+            events: vec![touch(41, TouchPhase::Move, 50.0, 158.0)],
+            ..Default::default()
+        };
+        assert!(ts.process_with_dt(&mut raw, 0.016, |_| true));
+        assert!(raw.events.iter().any(|e| matches!(e, Event::MouseWheel { .. })));
+        assert!(!raw.events.iter().any(|e| matches!(
+            e,
+            Event::Touch { .. } | Event::PointerButton { pressed: true, .. }
+        )));
+    }
+
+    #[test]
+    fn pointer_only_tap_still_reaches_the_panel_as_a_click() {
+        let mut ts = TouchScroll::default();
+        let mut raw = egui::RawInput {
+            events: vec![ptr_btn(true, 50.0, 200.0)],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+        assert!(raw.events.is_empty());
+
+        let mut raw = egui::RawInput {
+            events: vec![ptr_btn(false, 50.0, 200.0)],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+        let buttons: Vec<bool> = raw.events.iter().filter_map(|e| match e {
+            Event::PointerButton { button: PointerButton::Primary, pressed, .. } => Some(*pressed),
+            _ => None,
+        }).collect();
+        assert_eq!(buttons, vec![true, false], "tap down/up must replay as one click");
     }
 
     #[test]

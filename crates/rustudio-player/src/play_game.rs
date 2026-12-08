@@ -674,9 +674,17 @@ impl Game {
     /// (MessageReceived, the window and the bubble). Player:Kick too.
     fn pump_text_chat(&mut self) {
         use rustudio_engine::runtime::domains::players_chat as pc;
-        let Some(player) = self.play.as_ref().map(|p| p.player) else {
+        let Some((player, sender_index, client_count)) = self
+            .play
+            .as_ref()
+            .map(|p| (p.player, p.active_client, p.client_count))
+        else {
             return;
         };
+        if client_count == 0 || sender_index >= client_count {
+            return;
+        }
+
         let out = self
             .with_side(Side::Client, |rt, _, _| pc::take_outgoing(&rt.lua))
             .unwrap_or_default();
@@ -684,7 +692,11 @@ impl Game {
             Some(Variant::Int64(u)) => u,
             _ => 0,
         };
+
         for m in out {
+            // Resolve the sender's client channel to its server channel before
+            // swapping client slots. The server applies ShouldDeliverCallback
+            // and channel membership once, producing the authoritative UID list.
             let server_ch = match m.channel {
                 Some(c) => match self.server_of(c) {
                     Some(sc) => Some(sc),
@@ -699,16 +711,36 @@ impl Game {
                     ids
                 })
                 .unwrap_or_default();
-            if to.contains(&uid) {
-                let client_ch = server_ch.and_then(|sc| self.client_of(sc));
-                if m.kind == "legacy" || client_ch.is_some() {
-                    self.with_side(Side::Client, |rt, _, _| {
-                        pc::client_receive(&rt.lua, client_ch, uid, &m);
-                        rt.dispatch();
+
+            // The server's recipient list may include every client (general
+            // chat/legacy chat), a team/channel subset, or a whisper pair.
+            // Deliver to each matching client rather than echoing only to the
+            // client that sent the message.
+            for recipient_index in 0..client_count {
+                self.swap_client(recipient_index);
+                let recipient_uid = self
+                    .play
+                    .as_ref()
+                    .map(|p| p.player)
+                    .and_then(|recipient| match self.doc.prop(recipient, "UserId") {
+                        Some(Variant::Int64(value)) => Some(value),
+                        _ => None,
                     });
+                if recipient_uid.is_some_and(|recipient_uid| to.contains(&recipient_uid)) {
+                    let client_ch = server_ch.and_then(|sc| self.client_of(sc));
+                    if m.kind == "legacy" || client_ch.is_some() {
+                        self.with_side(Side::Client, |rt, _, _| {
+                            pc::client_receive(&rt.lua, client_ch, uid, &m);
+                            rt.dispatch();
+                        });
+                    }
                 }
             }
+            // Keep the sender active for the remaining input handling and
+            // for Player:Kick processing below.
+            self.swap_client(sender_index);
         }
+
         if let Some(msg) = pc::take_kick() {
             if let Some(s) = self.play.as_mut() {
                 if s.game.kicked.is_none() {

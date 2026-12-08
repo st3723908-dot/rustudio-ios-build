@@ -168,6 +168,58 @@ fn multi_client_remote_event_routing() {
     );
 }
 
+/// General TextChatService messages are delivered to every joined client,
+/// not just echoed back to the player who called SendAsync.
+#[test]
+fn multi_client_text_chat_broadcasts_to_all_eligible_clients() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 12);
+
+    for idx in 0..2 {
+        assert_eq!(
+            game.run_luau_client(
+                idx,
+                r#"
+                _G.chat_received = {}
+                local text_chat = game:GetService("TextChatService")
+                text_chat.MessageReceived:Connect(function(message)
+                    if message.Status == Enum.TextChatMessageStatus.Success then
+                        table.insert(_G.chat_received, message.Text)
+                    end
+                end)
+                "#,
+            ),
+            None
+        );
+    }
+
+    assert_eq!(
+        game.run_luau_client(
+            0,
+            r#"
+            local channels = game:GetService("TextChatService"):FindFirstChild("TextChannels")
+            assert(channels and channels:FindFirstChild("RBXGeneral"), "RBXGeneral channel exists")
+            channels.RBXGeneral:SendAsync("from-player1")
+            "#,
+        ),
+        None
+    );
+    tick(&mut game, 4);
+
+    assert_eq!(
+        eval_client(&mut game, 0, r#"table.concat(_G.chat_received, ",")"#),
+        "from-player1",
+        "Player1 should receive its own accepted chat message"
+    );
+    assert_eq!(
+        eval_client(&mut game, 1, r#"table.concat(_G.chat_received, ",")"#),
+        "from-player1",
+        "Player2 must receive Player1's accepted chat message"
+    );
+}
+
 /// Concurrent InvokeServer from multiple clients returns each reply ONLY to
 /// the invoking client, and InvokeClient targets ONLY the specified player.
 #[test]
