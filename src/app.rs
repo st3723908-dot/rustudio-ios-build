@@ -4379,7 +4379,9 @@ impl eframe::App for RustudioApp {
                     return false;
                 }
                 let on_viewport = viewport.contains(pos)
-                    && (layer.is_none() || (viewport_layer.is_some() && layer == viewport_layer));
+                    && layer.is_some_and(|layer| {
+                        Some(layer) == viewport_layer || layer.order == egui::Order::Background
+                    });
                 !on_viewport
             });
             if scrolling {
