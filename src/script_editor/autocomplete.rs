@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 use egui::text::{CCursor, CCursorRange};
 use egui::{Color32, Event, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2};
-use rbx_dom_weak::types::Ref;
+use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::WeakDom;
 use rustudio_core::api::{self, Api, Kind as ApiKind};
 use rustudio_engine::theme;
@@ -503,6 +503,7 @@ enum CompletionCtx {
     ServiceString,
     CreatableClassString,
     ClassString,
+    RequireString,
     TypeAnnotation,
 }
 
@@ -549,6 +550,9 @@ fn detect_string_call_ctx(src: &str, quote_pos: usize) -> Option<CompletionCtx> 
 
     match (obj_tok.map(|t| t.text), sep_tok.map(|t| t.text), fn_tok.text) {
         (_, Some(":"), "GetService" | "FindService") => Some(CompletionCtx::ServiceString),
+        // require(...) may follow a bare call, assignment, return, or argument list.
+        (_, None, "require")
+        | (_, Some("=" | "return" | "(" | ","), "require") => Some(CompletionCtx::RequireString),
         (Some("Instance"), Some("."), "new") => Some(CompletionCtx::CreatableClassString),
         (
             _,
@@ -1807,6 +1811,235 @@ fn scan_table_literal_fields(tokens: &[ScanTok<'_>]) -> Vec<TableMember> {
     out
 }
 
+#[derive(Debug, Clone)]
+struct RequireAlias {
+    name: String,
+    target: String,
+    config_folder: Ref,
+}
+
+fn parse_config_aliases(source: &str) -> Vec<(String, String)> {
+    let tokens = scan_significant(source);
+    let mut aliases = Vec::new();
+    let mut i = 0usize;
+
+    while i + 2 < tokens.len() {
+        if tokens[i].text != "aliases"
+            || tokens[i + 1].text != "="
+            || tokens[i + 2].text != "{"
+        {
+            i += 1;
+            continue;
+        }
+
+        let mut depth = 1usize;
+        let mut j = i + 3;
+        while j < tokens.len() && depth > 0 {
+            match tokens[j].text {
+                "{" => {
+                    depth += 1;
+                    j += 1;
+                    continue;
+                }
+                "}" => {
+                    depth = depth.saturating_sub(1);
+                    j += 1;
+                    continue;
+                }
+                _ => {}
+            }
+
+            if depth == 1 {
+                let (key, after_key) = if tokens[j].text == "["
+                    && tokens.get(j + 1).is_some_and(|t| t.tok == Tok::Str)
+                    && tokens.get(j + 2).is_some_and(|t| t.text == "]")
+                {
+                    (unquote_string(tokens[j + 1].text).map(str::to_owned), j + 3)
+                } else if matches!(tokens[j].tok, Tok::Plain | Tok::Global) {
+                    (Some(tokens[j].text.to_owned()), j + 1)
+                } else {
+                    (None, j)
+                };
+
+                if let Some(key) = key {
+                    if tokens.get(after_key).is_some_and(|t| t.text == "=")
+                        && tokens.get(after_key + 1).is_some_and(|t| t.tok == Tok::Str)
+                    {
+                        if let Some(target) = unquote_string(tokens[after_key + 1].text) {
+                            if target.starts_with("./") || target.starts_with("../") {
+                                aliases.push((key, target.to_owned()));
+                            }
+                        }
+                        j = after_key + 2;
+                        continue;
+                    }
+                }
+            }
+            j += 1;
+        }
+        i = j;
+    }
+    aliases
+}
+
+fn collect_require_aliases(dom: &WeakDom, script_ref: Ref) -> Vec<RequireAlias> {
+    let Some(script) = dom.get_by_ref(script_ref) else {
+        return Vec::new();
+    };
+    let mut folder = script.parent();
+    let mut seen_aliases = HashSet::new();
+    let mut aliases = Vec::new();
+
+    // Ancestors are visited nearest-first. The first config defining a name wins.
+    for _ in 0..128 {
+        let Some(folder_inst) = dom.get_by_ref(folder) else {
+            break;
+        };
+        if let Some((config_ref, class)) = find_dom_child_by_name(dom, folder, ".config") {
+            if class == "ModuleScript" {
+                if let Some(config) = dom.get_by_ref(config_ref) {
+                    if let Some(Variant::String(source)) =
+                        config.properties.get(&rbx_dom_weak::ustr("Source"))
+                    {
+                        for (name, target) in parse_config_aliases(source) {
+                            if seen_aliases.insert(name.clone()) {
+                                aliases.push(RequireAlias {
+                                    name,
+                                    target,
+                                    config_folder: folder,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let parent = folder_inst.parent();
+        if parent == folder {
+            break;
+        }
+        folder = parent;
+    }
+    aliases
+}
+
+fn resolve_require_alias_folder(dom: &WeakDom, base: Ref, path: &str) -> Option<Ref> {
+    if !(path.starts_with("./") || path.starts_with("../")) {
+        return None;
+    }
+    let mut current = base;
+    for component in path.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                current = dom.get_by_ref(current)?.parent();
+            }
+            name => {
+                current = find_dom_child_by_name(dom, current, name)?.0;
+            }
+        }
+    }
+    Some(current)
+}
+
+fn gather_require_candidates(
+    span: &mut CompletionSpan,
+    dom: Option<&WeakDom>,
+    script_ref: Option<Ref>,
+    out: &mut Vec<Item>,
+) {
+    let typed = span.prefix.clone();
+    if !typed.starts_with('@') {
+        return;
+    }
+    let Some(dom) = dom else {
+        return;
+    };
+    let Some(script_ref) = script_ref else {
+        return;
+    };
+    let aliases = collect_require_aliases(dom, script_ref);
+
+    let Some((alias_part, suffix)) = typed[1..].split_once('/') else {
+        let prefix = &typed[1..];
+        for alias in aliases {
+            let label = format!("@{}", alias.name);
+            let mut item = Item::new(
+                label.clone(),
+                ItemKind::Instance,
+                format!("require alias · {}", alias.target),
+            );
+            item.insert_text = format!("{label}/");
+            item.sort_boost = 45;
+            out.push(item);
+        }
+        // Match the visible prefix including the @ sigil.
+        span.prefix = format!("@{prefix}");
+        return;
+    };
+
+    let Some(alias) = aliases.iter().find(|candidate| candidate.name == alias_part) else {
+        return;
+    };
+    let Some(mut directory) =
+        resolve_require_alias_folder(dom, alias.config_folder, &alias.target)
+    else {
+        return;
+    };
+
+    let trailing_slash = suffix.ends_with('/');
+    let mut components: Vec<&str> = suffix.split('/').filter(|part| !part.is_empty()).collect();
+    let partial = if trailing_slash {
+        ""
+    } else {
+        components.pop().unwrap_or("")
+    };
+    for component in components {
+        let Some((child, class)) = find_dom_child_by_name(dom, directory, component) else {
+            return;
+        };
+        if class != "Folder" {
+            return;
+        }
+        directory = child;
+    }
+
+    span.prefix = partial.to_owned();
+    let Some(parent) = dom.get_by_ref(directory) else {
+        return;
+    };
+    let full_prefix = if suffix.is_empty() {
+        format!("@{alias_part}/")
+    } else {
+        let prefix = typed.rsplit_once('/').map(|(head, _)| head).unwrap_or(&typed);
+        format!("{prefix}/")
+    };
+
+    for child_ref in parent.children() {
+        let Some(child) = dom.get_by_ref(*child_ref) else {
+            continue;
+        };
+        let class = child.class.as_str();
+        if class != "ModuleScript" && class != "Folder" {
+            continue;
+        }
+        let is_folder = class == "Folder";
+        let mut item = Item::new(
+            child.name.clone(),
+            ItemKind::Instance,
+            if is_folder { "require folder" } else { "ModuleScript" },
+        );
+        item.insert_text = if is_folder {
+            format!("{full_prefix}{}/", child.name)
+        } else {
+            format!("{full_prefix}{}", child.name)
+        };
+        item.sort_boost = if is_folder { 35 } else { 40 };
+        out.push(item);
+    }
+}
+
+// ------------------------------------------------------------------ candidate generation
 // ------------------------------------------------------------------ candidate generation
 
 /// Computes ranked completions for `(src, cursor)`.
@@ -1819,7 +2052,7 @@ pub fn complete(
     cfg: &Cfg,
     manual: bool,
 ) -> Option<(CompletionSpan, Vec<Item>)> {
-    let (span, ctx) = analyze_context(src, cursor, manual)?;
+    let (mut span, ctx) = analyze_context(src, cursor, manual)?;
     let api_db = api::get();
     let index = build_script_index(src, cursor, dom, script_ref, api_db);
     let mut raw: Vec<Item> = Vec::new();
@@ -1845,6 +2078,9 @@ pub fn complete(
         }
         CompletionCtx::ClassString => {
             gather_class_candidates(api_db, false, &mut raw);
+        }
+        CompletionCtx::RequireString => {
+            gather_require_candidates(&mut span, dom, script_ref, &mut raw);
         }
         CompletionCtx::TypeAnnotation => {
             gather_type_candidates(&index, api_db, &mut raw);
@@ -3775,6 +4011,77 @@ mod tests {
     }
 
     #[test]
+    fn require_string_completion_lists_aliases_and_nested_config_children() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let sss = dom.insert(root, InstanceBuilder::new("Folder").with_name("ServerScriptService"));
+        dom.insert(
+            sss,
+            InstanceBuilder::new("ModuleScript")
+                .with_name(".config")
+                .with_property(
+                    "Source",
+                    r#"
+                        return { luau = { aliases = { Packages = "./Packages" } } }
+                    "#.to_owned(),
+                ),
+        );
+        let root_packages = dom.insert(sss, InstanceBuilder::new("Folder").with_name("Packages"));
+        dom.insert(
+            root_packages,
+            InstanceBuilder::new("ModuleScript").with_name("Value").with_property("Source", "return 1".to_owned()),
+        );
+
+        let nested = dom.insert(sss, InstanceBuilder::new("Folder").with_name("Nested"));
+        dom.insert(
+            nested,
+            InstanceBuilder::new("ModuleScript")
+                .with_name(".config")
+                .with_property(
+                    "Source",
+                    r#"
+                        return { luau = { aliases = { Packages = "./NestedPackages" } } }
+                    "#.to_owned(),
+                ),
+        );
+        let nested_packages = dom.insert(nested, InstanceBuilder::new("Folder").with_name("NestedPackages"));
+        dom.insert(
+            nested_packages,
+            InstanceBuilder::new("ModuleScript").with_name("Signal").with_property("Source", "return 2".to_owned()),
+        );
+        let script_ref = dom.insert(
+            nested,
+            InstanceBuilder::new("Script").with_name("Main").with_property("Source", String::new()),
+        );
+
+        let aliases = complete_at(
+            r#"require("@Pac|")"#,
+            Some(&dom),
+            Some(script_ref),
+            &CFG,
+            false,
+        );
+        let alias_items = aliases.as_ref().map(|(_, items)| items).unwrap();
+        assert!(alias_items.iter().any(|item| item.label == "@Packages"), "{alias_items:?}");
+        let alias_item = alias_items.iter().find(|item| item.label == "@Packages").unwrap();
+        assert_eq!(alias_item.insert_text, "@Packages/");
+
+        let children = complete_at(
+            r#"require("@Packages/Si|")"#,
+            Some(&dom),
+            Some(script_ref),
+            &CFG,
+            false,
+        );
+        let child_items = children.as_ref().map(|(_, items)| items).unwrap();
+        assert!(child_items.iter().any(|item| item.label == "Signal"), "{child_items:?}");
+        assert!(!child_items.iter().any(|item| item.label == "Value"), "{child_items:?}");
+        let signal = child_items.iter().find(|item| item.label == "Signal").unwrap();
+        assert_eq!(signal.insert_text, "@Packages/Signal");
+    }
+
+    #[test]
+    fn stdlib_datatypes_and_enums() {    #[test]
     fn stdlib_datatypes_and_enums() {
         // Stdlib `math.`, `task.`, `string.`, `table.`
         assert_eq!(labels(&complete_at("math.cl|", None, None, &CFG, false)).first().copied(), Some("clamp"));
