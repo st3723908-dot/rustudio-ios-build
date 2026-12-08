@@ -74,6 +74,21 @@ impl TouchScroll {
         eligible: impl Fn(Pos2) -> bool,
     ) -> bool {
         let events = std::mem::take(&mut raw.events);
+        // On iOS, egui-winit can report the synthetic mouse press before the
+        // native TouchStart in the same frame. Move touch starts ahead of the
+        // pointer events so the pending-touch filter owns that press before it
+        // can reach the viewport. Preserve order within both groups.
+        let mut touch_starts = Vec::new();
+        let mut remaining = Vec::with_capacity(events.len());
+        for event in events {
+            if matches!(&event, Event::Touch { phase: TouchPhase::Start, .. }) {
+                touch_starts.push(event);
+            } else {
+                remaining.push(event);
+            }
+        }
+        touch_starts.extend(remaining);
+        let events = touch_starts;
         let mut out = Vec::with_capacity(events.len() + 2);
         let mut moved = Vec2::ZERO;
 
@@ -330,6 +345,39 @@ mod tests {
             _ => None,
         }).collect();
         assert_eq!(phases, vec![TouchPhase::Start, TouchPhase::End]);
+    }
+
+
+    #[test]
+    fn pointer_press_before_touch_start_is_buffered_before_viewport_can_drag() {
+        let mut ts = TouchScroll::default();
+        let mut raw = egui::RawInput {
+            // Some iOS event batches put the synthesized mouse-down first.
+            events: vec![
+                ptr_btn(true, 50.0, 200.0),
+                touch(31, TouchPhase::Start, 50.0, 200.0),
+            ],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+        assert!(
+            raw.events.is_empty(),
+            "the reordered touch start must claim the synthetic press before it reaches game input"
+        );
+
+        let mut raw = egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(Pos2::new(50.0, 160.0)),
+                touch(31, TouchPhase::Move, 50.0, 160.0),
+            ],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+        assert!(raw.events.iter().any(|e| matches!(e, Event::MouseWheel { .. })));
+        assert!(!raw.events.iter().any(|e| matches!(
+            e,
+            Event::PointerButton { pressed: true, .. } | Event::Touch { .. }
+        )), "a panel scroll must never forward the synthetic press or raw touch drag");
     }
 
     #[test]
