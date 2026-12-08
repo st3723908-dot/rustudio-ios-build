@@ -1401,7 +1401,7 @@ impl Editor {
     }
 
     pub(crate) fn flush_camera_state(&mut self) {
-        if self.game.play.is_some() || self.place_loading() {
+        if !self.game.editor_interactions_enabled() || self.place_loading() {
             return;
         }
         let active = crate::camera_store::enabled(&self.harness);
@@ -1410,7 +1410,7 @@ impl Editor {
     }
 
     pub(crate) fn save_camera_state_now(&mut self) {
-        if self.game.play.is_some() {
+        if !self.game.editor_interactions_enabled() {
             return;
         }
         let active = crate::camera_store::enabled(&self.harness);
@@ -1419,7 +1419,7 @@ impl Editor {
     }
 
     pub(crate) fn tick_camera_state(&mut self) {
-        if self.game.play.is_some()
+        if !self.game.editor_interactions_enabled()
             || self.place_loading()
             || self.game.cam.view_transition.is_some()
         {
@@ -3078,7 +3078,7 @@ impl Editor {
             "focus" => self.focus_selection(),
             "focus_props_filter" => self.ui.panel_requests.push((Tab::Properties, Some(true))),
             "audio_preview" => {
-                if self.game.play.is_none() && self.game.doc.selection.len() == 1 {
+                if self.game.editor_interactions_enabled() && self.game.doc.selection.len() == 1 {
                     let r = self.game.doc.selection[0];
                     if matches!(self.game.doc.class_of(r).as_deref(), Some("Sound" | "AudioPlayer")) {
                         self.game.edit_audio_preview_toggle(r);
@@ -5683,7 +5683,7 @@ impl RustudioApp {
         // first tap inside `touchend`.
         let menu_open = ed.game.play.as_ref().is_some_and(|s| s.game.menu_open);
         if ed.hud.viewport_drawn && ed.ui.show_gui && !menu_open {
-            let playing = ed.game.is_playing();
+            let playing = !ed.game.editor_interactions_enabled();
             let inline_target = (!playing)
                 .then(|| ed.gui_gizmo.inline_text.as_ref().map(|e| e.r))
                 .flatten();
@@ -5871,7 +5871,7 @@ impl RustudioApp {
                 ed.viewport_ui(ui);
             });
         // Open plugin widgets as fixed panels over the view (no dock here).
-        if ed.game.play.is_none() {
+        if ed.game.editor_interactions_enabled() {
             ed.plugin_noui_widgets(ctx);
         }
         ed.user_screenshot_tick(ctx);

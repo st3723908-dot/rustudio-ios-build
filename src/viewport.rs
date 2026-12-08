@@ -1978,10 +1978,10 @@ impl Editor {
         let mut sim_actions = Vec::new();
         let panel = if self.device_sim.shown && !immersive {
             if mobile {
-                self.mobile_device_sim_panel(full, ui.ctx(), self.game.is_playing())
+                self.mobile_device_sim_panel(full, ui.ctx(), !self.game.editor_interactions_enabled())
             } else {
                 let bar = Rect::from_min_size(full.min, egui::vec2(full.width(), mech::DEVICE_BAR_HEIGHT));
-                let playing = self.game.is_playing();
+                let playing = !self.game.editor_interactions_enabled();
                 sim_actions = crate::device_sim::toolbar::toolbar(ui, bar, &self.device_sim, playing, &mut self.ui_rects);
                 Rect::from_min_max(egui::pos2(full.min.x, bar.max.y), full.max)
             }
@@ -3967,7 +3967,7 @@ impl Editor {
             return;
         }
         let vp = self.game.cam.view_proj(rect);
-        let reuse = !self.game.is_playing();
+        let reuse = self.game.editor_interactions_enabled();
         // Nothing the per-part key reads has changed since a cached outline
         // of these parts (QuickKey): replay it without walking the parts.
         if reuse {
@@ -4801,7 +4801,7 @@ impl Editor {
     fn marquee_pick(&mut self, rect: Rect, area: Rect) -> Vec<Ref> {
         let _p = rustudio_core::bench::scope("marquee_pick");
         let key = (self.game.doc.id, self.game.doc.journal_end(), self.show_constraint_details);
-        if self.marquee_centres.key != Some(key) || self.game.is_playing() {
+        if self.marquee_centres.key != Some(key) || !self.game.editor_interactions_enabled() {
             self.marquee_centres = MarqueeCentres {
                 key: Some(key),
                 targets: self.collect_marquee_centres(),

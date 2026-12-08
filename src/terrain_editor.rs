@@ -411,7 +411,7 @@ impl Editor {
     }
 
     fn terrain_editing_allowed(&self) -> bool {
-        self.game.play.is_none() && self.game.doc.kind == rustudio_core::doc::DocKind::Place
+        self.game.editor_interactions_enabled() && self.game.doc.kind == rustudio_core::doc::DocKind::Place
     }
 
     /// A box for Select / Generate / Import when there is none: Studio
