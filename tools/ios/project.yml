@@ -43,7 +43,6 @@ targets:
           - "-lz"
     dependencies:
       - sdk: AVFoundation.framework
-      - sdk: BackgroundTasks.framework
       - sdk: AudioToolbox.framework
       - sdk: CFNetwork.framework
       - sdk: CoreAudio.framework
