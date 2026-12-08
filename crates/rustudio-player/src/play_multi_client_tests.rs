@@ -155,6 +155,30 @@ fn multi_client_text_chat_broadcasts_to_all_general_channel_members() {
         "-1:hello from player 1",
         "Player2 must receive Player1's server-approved TextChat message"
     );
+
+    // Switch the viewed client to Player2 and prove the same fanout works in
+    // the reverse direction as well.
+    game.play.as_mut().unwrap().viewed_client = 1;
+    assert_eq!(
+        game.run_luau_client(
+            1,
+            r#"game:GetService("TextChatService").TextChannels.RBXGeneral:SendAsync("hello from player 2")"#,
+        ),
+        None
+    );
+    tick(&mut game, 4);
+
+    let expected = "-1:hello from player 1|-2:hello from player 2";
+    assert_eq!(
+        eval_client(&mut game, 0, r#"table.concat(_G.chat_received, "|")"#),
+        expected,
+        "Player1 must also receive Player2's message"
+    );
+    assert_eq!(
+        eval_client(&mut game, 1, r#"table.concat(_G.chat_received, "|")"#),
+        expected,
+        "Player2 should receive its own message without duplicating Player1's"
+    );
 }
 
 /// FireClient routes ONLY to the target player, FireAllClients broadcasts to
