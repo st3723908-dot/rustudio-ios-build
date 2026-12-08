@@ -438,6 +438,8 @@ pub struct Editor {
     pub switch_to_viewport: bool,
     /// Opt-in customizable touch-first Mobile Studio UI & Edit fly pad.
     pub mobile_ui: crate::mobile_ui::MobileUiState,
+    /// The touch-scroll filter owns pointer input this frame; the 3D viewport must not move.
+    pub(crate) touch_scroll_intercepted: bool,
     /// In-flight yielding Command Bar evaluations `(play_side, eval_id)`.
     pub(crate) command_evals: Vec<(Option<rustudio_engine::runtime::Side>, u64)>,
     pub(crate) command_eval_seq: u64,
@@ -894,6 +896,7 @@ impl RustudioApp {
             bytecode_panel: Default::default(),
             switch_to_viewport: false,
             mobile_ui: crate::mobile_ui::MobileUiState::default(),
+            touch_scroll_intercepted: false,
             command_evals: Vec::new(),
             command_eval_seq: 0,
             model_imports_tx,
@@ -4384,6 +4387,12 @@ impl eframe::App for RustudioApp {
                     });
                 !on_viewport
             });
+            self.ed.touch_scroll_intercepted = self.touch_scroll.panel_scroll_active();
+            if self.ed.touch_scroll_intercepted {
+                // A panel swipe owns the entire gesture. Drop any stale one-finger
+                // viewport look capture so its remaining movement cannot turn the camera.
+                self.ed.mobile_ui.look_touch = None;
+            }
             if scrolling {
                 ctx.request_repaint();
             }
