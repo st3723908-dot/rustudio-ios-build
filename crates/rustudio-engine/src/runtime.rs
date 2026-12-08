@@ -7010,16 +7010,24 @@ local FAILED = newproxy(false) -- a module whose code raised
 local require_impl
 local resolving_config = {}
 
-local function resolve_relative_path(path, base, fail)
+local function resolve_relative_path(path, base, config_module, fail)
     local node, rest
-    if path:sub(1, 2) == "./" then
+    if path == "@self" then
+        node, rest = config_module, ""
+    elseif path:sub(1, 6) == "@self/" then
+        node, rest = config_module, path:sub(7)
+    elseif path == "@game" then
+        node, rest = game, ""
+    elseif path:sub(1, 6) == "@game/" then
+        node, rest = game, path:sub(7)
+    elseif path:sub(1, 2) == "./" then
         node, rest = base, path:sub(3)
     elseif path:sub(1, 3) == "../" then
         node, rest = base, path
     else
-        fail("alias target must start with ./ or ../")
+        fail("alias target must start with ./, ../, @self, or @game")
     end
-    if not node then fail("could not get base folder for alias") end
+    if not node then fail("could not get base instance for alias") end
     for comp in rest:gmatch("[^/]+") do
         if comp == ".." then
             node = node.Parent
@@ -7063,7 +7071,7 @@ local function resolve_config_alias(path, ctx, fail)
                     if suffix ~= "" then
                         combined = combined:gsub("/+$", "") .. "/" .. suffix
                     end
-                    return resolve_relative_path(combined, folder, fail)
+                    return resolve_relative_path(combined, folder, config, fail)
                 end
             end
         end
@@ -12308,12 +12316,22 @@ mod legacy_tests {
         let sss = doc
             .find_child(doc.dom.root_ref(), "ServerScriptService")
             .unwrap();
-        doc.dom.insert(
+        let root_config = doc.dom.insert(
             sss,
             module(".config", r#"
-                return { luau = { aliases = { Packages = "./Packages" } } }
+                return {
+                    marker = "root-config",
+                    luau = { aliases = {
+                        Packages = "./Packages",
+                        ConfigSelf = "@self",
+                        SelfModules = "@self/Inner",
+                    } },
+                }
             "#),
         );
+        let config_inner = doc.dom.insert(root_config, InstanceBuilder::new("Folder").with_name("Inner"));
+        doc.dom.insert(config_inner, module("Value", "return 'self-package'"));
+
         let root_packages = doc.dom.insert(
             sss,
             InstanceBuilder::new("Folder").with_name("Packages"),
@@ -12338,7 +12356,14 @@ mod legacy_tests {
 
         let root_script = doc.dom.insert(
             sss,
-            script("RootAliasTest", "print('ALIAS_ROOT', require('@Packages/Value'))"),
+            script(
+                "RootAliasTest",
+                r#"
+                    print('ALIAS_ROOT', require('@Packages/Value'))
+                    print('ALIAS_SELF_CONFIG', require('@ConfigSelf').marker)
+                    print('ALIAS_SELF_CHILD', require('@SelfModules/Value'))
+                "#,
+            ),
         );
         let nested_script = doc.dom.insert(
             nested,
@@ -12355,6 +12380,8 @@ mod legacy_tests {
         let lines: Vec<&str> = output.iter().map(|(_, text)| text.as_str()).collect();
 
         assert!(lines.iter().any(|line| line.starts_with("ALIAS_ROOT root-package")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.starts_with("ALIAS_SELF_CONFIG root-config")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.starts_with("ALIAS_SELF_CHILD self-package")), "{lines:?}");
         assert!(lines.iter().any(|line| line.starts_with("ALIAS_NESTED nested-package")), "{lines:?}");
         assert!(output.iter().all(|(level, _)| *level != Level::Error), "{output:?}");
     }

@@ -1816,6 +1816,7 @@ struct RequireAlias {
     name: String,
     target: String,
     config_folder: Ref,
+    config_module: Ref,
 }
 
 fn parse_config_aliases(source: &str) -> Vec<(String, String)> {
@@ -1866,7 +1867,13 @@ fn parse_config_aliases(source: &str) -> Vec<(String, String)> {
                         && tokens.get(after_key + 1).is_some_and(|t| t.tok == Tok::Str)
                     {
                         if let Some(target) = unquote_string(tokens[after_key + 1].text) {
-                            if target.starts_with("./") || target.starts_with("../") {
+                            if target.starts_with("./")
+                                || target.starts_with("../")
+                                || target == "@self"
+                                || target.starts_with("@self/")
+                                || target == "@game"
+                                || target.starts_with("@game/")
+                            {
                                 aliases.push((key, target.to_owned()));
                             }
                         }
@@ -1907,6 +1914,7 @@ fn collect_require_aliases(dom: &WeakDom, script_ref: Ref) -> Vec<RequireAlias> 
                                     name,
                                     target,
                                     config_folder: folder,
+                                    config_module: config_ref,
                                 });
                             }
                         }
@@ -1923,12 +1931,28 @@ fn collect_require_aliases(dom: &WeakDom, script_ref: Ref) -> Vec<RequireAlias> 
     aliases
 }
 
-fn resolve_require_alias_folder(dom: &WeakDom, base: Ref, path: &str) -> Option<Ref> {
-    if !(path.starts_with("./") || path.starts_with("../")) {
+fn resolve_require_alias_folder(
+    dom: &WeakDom,
+    base: Ref,
+    config_module: Ref,
+    path: &str,
+) -> Option<Ref> {
+    let (mut current, rest) = if path == "@self" {
+        (config_module, "")
+    } else if let Some(rest) = path.strip_prefix("@self/") {
+        (config_module, rest)
+    } else if path == "@game" {
+        (dom.root_ref(), "")
+    } else if let Some(rest) = path.strip_prefix("@game/") {
+        (dom.root_ref(), rest)
+    } else if let Some(rest) = path.strip_prefix("./") {
+        (base, rest)
+    } else if path.starts_with("../") {
+        (base, path)
+    } else {
         return None;
-    }
-    let mut current = base;
-    for component in path.split('/') {
+    };
+    for component in rest.split('/') {
         match component {
             "" | "." => {}
             ".." => {
@@ -1981,9 +2005,12 @@ fn gather_require_candidates(
     let Some(alias) = aliases.iter().find(|candidate| candidate.name == alias_part) else {
         return;
     };
-    let Some(mut directory) =
-        resolve_require_alias_folder(dom, alias.config_folder, &alias.target)
-    else {
+    let Some(mut directory) = resolve_require_alias_folder(
+        dom,
+        alias.config_folder,
+        alias.config_module,
+        &alias.target,
+    ) else {
         return;
     };
 
@@ -4033,16 +4060,24 @@ mod tests {
         );
 
         let nested = dom.insert(sss, InstanceBuilder::new("Folder").with_name("Nested"));
-        dom.insert(
+        let nested_config = dom.insert(
             nested,
             InstanceBuilder::new("ModuleScript")
                 .with_name(".config")
                 .with_property(
                     "Source",
                     r#"
-                        return { luau = { aliases = { Packages = "./NestedPackages" } } }
+                        return { luau = { aliases = {
+                            Packages = "./NestedPackages",
+                            ConfigModules = "@self/InnerPackages",
+                        } } }
                     "#.to_owned(),
                 ),
+        );
+        let config_inner = dom.insert(nested_config, InstanceBuilder::new("Folder").with_name("InnerPackages"));
+        dom.insert(
+            config_inner,
+            InstanceBuilder::new("ModuleScript").with_name("Value").with_property("Source", "return 3".to_owned()),
         );
         let nested_packages = dom.insert(nested, InstanceBuilder::new("Folder").with_name("NestedPackages"));
         dom.insert(
@@ -4078,6 +4113,18 @@ mod tests {
         assert!(!child_items.iter().any(|item| item.label == "Value"), "{child_items:?}");
         let signal = child_items.iter().find(|item| item.label == "Signal").unwrap();
         assert_eq!(signal.insert_text, "@Packages/Signal");
+
+        let config_self_children = complete_at(
+            r#"require("@ConfigModules/Val|")"#,
+            Some(&dom),
+            Some(script_ref),
+            &CFG,
+            false,
+        );
+        let self_items = config_self_children.as_ref().map(|(_, items)| items).unwrap();
+        assert!(self_items.iter().any(|item| item.label == "Value"), "{self_items:?}");
+        let value = self_items.iter().find(|item| item.label == "Value").unwrap();
+        assert_eq!(value.insert_text, "@ConfigModules/Value");
     }
 
     #[test]
