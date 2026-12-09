@@ -85,6 +85,12 @@ const START_DISTANCE: f32 = 10.0;
 const MIN_FLING: f32 = 240.0;
 const STOP_SPEED: f32 = 40.0;
 const FRICTION: f32 = 3.2;
+// Keep input smoothing independent of the display refresh rate. A fixed
+// per-frame multiplier made a scroll feel different at 30, 60 and 120 Hz.
+const VELOCITY_RESPONSE: f32 = 18.0;
+const HOLD_VELOCITY_DECAY: f32 = 10.0;
+const MAX_SCROLL_SPEED: f32 = 4_000.0;
+const MAX_FLING_STEP: f32 = 120.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -404,13 +410,28 @@ impl TouchScroll {
             // or the raw touch drag into the 3D viewport.
             out.push(Event::PointerMoved(self.last));
             out.push(wheel(moved));
-            self.velocity = self.velocity * 0.5 + (moved / dt) * 0.5;
+            let mut instantaneous = moved / dt;
+            let speed = instantaneous.length();
+            if speed > MAX_SCROLL_SPEED {
+                instantaneous *= MAX_SCROLL_SPEED / speed;
+            }
+            let alpha = 1.0 - (-VELOCITY_RESPONSE * dt).exp();
+            self.velocity += (instantaneous - self.velocity) * alpha;
             repaint = true;
         } else if self.mode == Mode::Scrolling {
-            self.velocity *= 0.6;
+            // A stationary finger slows the fling estimate by elapsed time,
+            // not by a fixed amount per rendered frame.
+            self.velocity *= (-HOLD_VELOCITY_DECAY * dt).exp();
         }
         if self.fling && self.mode == Mode::Idle {
-            out.push(wheel(self.velocity * dt));
+            let mut step = self.velocity * dt;
+            // A delayed iOS frame must not emit one enormous wheel event and
+            // jump several screens. Normal 60/120 Hz scrolling is unaffected.
+            let step_len = step.length();
+            if step_len > MAX_FLING_STEP {
+                step *= MAX_FLING_STEP / step_len;
+            }
+            out.push(wheel(step));
             self.velocity *= (-FRICTION * dt).exp();
             if self.velocity.length() < STOP_SPEED {
                 self.fling = false;
@@ -668,6 +689,73 @@ mod tests {
             _ => None,
         }).collect();
         assert_eq!(buttons, vec![true, false], "tap down/up must replay as one click");
+    }
+
+    #[test]
+    fn velocity_filter_is_consistent_at_different_frame_rates() {
+        let mut fast = TouchScroll::default();
+        fast.mode = Mode::Scrolling;
+        fast.id = Some(TouchId(81));
+        fast.last = Pos2::ZERO;
+        for y in [16.0, 32.0] {
+            let mut raw = egui::RawInput {
+                events: vec![touch(81, TouchPhase::Move, 0.0, y)],
+                ..Default::default()
+            };
+            fast.process_with_dt(&mut raw, 0.016, |_| true);
+        }
+
+        let mut slow = TouchScroll::default();
+        slow.mode = Mode::Scrolling;
+        slow.id = Some(TouchId(82));
+        slow.last = Pos2::ZERO;
+        let mut raw = egui::RawInput {
+            events: vec![touch(82, TouchPhase::Move, 0.0, 32.0)],
+            ..Default::default()
+        };
+        slow.process_with_dt(&mut raw, 0.032, |_| true);
+
+        assert!(
+            (fast.velocity.y - slow.velocity.y).abs() < 0.1,
+            "velocity should depend on elapsed time, not frame count: fast={} slow={}",
+            fast.velocity.y,
+            slow.velocity.y
+        );
+    }
+
+    #[test]
+    fn stationary_drag_decay_is_time_based() {
+        let mut fast = TouchScroll::default();
+        fast.mode = Mode::Scrolling;
+        fast.id = Some(TouchId(83));
+        fast.velocity = Vec2::new(900.0, -1200.0);
+        for _ in 0..2 {
+            let mut raw = egui::RawInput::default();
+            fast.process_with_dt(&mut raw, 0.016, |_| true);
+        }
+
+        let mut slow = TouchScroll::default();
+        slow.mode = Mode::Scrolling;
+        slow.id = Some(TouchId(84));
+        slow.velocity = Vec2::new(900.0, -1200.0);
+        let mut raw = egui::RawInput::default();
+        slow.process_with_dt(&mut raw, 0.032, |_| true);
+
+        assert!((fast.velocity - slow.velocity).length() < 0.01);
+    }
+
+    #[test]
+    fn fling_step_is_bounded_after_a_slow_frame() {
+        let mut ts = TouchScroll::default();
+        ts.fling = true;
+        ts.velocity = Vec2::new(4_000.0, 0.0);
+        let mut raw = egui::RawInput::default();
+        assert!(ts.process_with_dt(&mut raw, 0.1, |_| true));
+        let delta = raw.events.iter().find_map(|event| match event {
+            Event::MouseWheel { delta, .. } => Some(*delta),
+            _ => None,
+        }).expect("a fling frame emits a wheel delta");
+        assert!(delta.length() <= MAX_FLING_STEP + 1e-4);
     }
 
     #[test]
