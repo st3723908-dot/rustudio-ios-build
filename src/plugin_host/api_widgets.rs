@@ -171,10 +171,11 @@ fn read_qwidget_opts(v: &Value) -> QWidgetOpts {
 }
 
 /// Whether a plugin's dock widget should honor a prior session's Enabled value.
-/// The Rustudio-bundled suite should honor its own InitialEnabled setting so
-/// opening a place cannot unexpectedly reopen all suite tool windows.
+/// Built-in and Rustudio bundled tools start from InitialEnabled each time.
+/// Restoring stale "open" flags caused unrelated plugin windows to appear
+/// merely because a place was opened.
 fn should_restore_widget_state(plugin_name: &str) -> bool {
-    !plugin_name.starts_with("rustudio_")
+    !plugin_name.starts_with("rustudio_") && !plugin_name.starts_with("builtin_")
 }
 
 /// A widget as Studio makes it: Name
@@ -441,16 +442,17 @@ mod widget_restore_tests {
     use super::should_restore_widget_state;
 
     #[test]
-    fn bundled_rustudio_widgets_do_not_restore_open_state() {
+    fn built_in_widgets_do_not_restore_stale_open_state() {
         assert!(!should_restore_widget_state("rustudio_CollisionGroups"));
         assert!(!should_restore_widget_state("rustudio_AlignmentTool"));
-        assert!(!should_restore_widget_state("rustudio_AudioDiscovery"));
+        assert!(!should_restore_widget_state("builtin_CollisionGroups.rbxm"));
+        assert!(!should_restore_widget_state("builtin_AlignmentTool.rbxm"));
+        assert!(!should_restore_widget_state("builtin_AudioDiscovery.rbxm"));
     }
 
     #[test]
-    fn external_and_roblox_plugins_keep_widget_restore_behavior() {
+    fn third_party_plugins_keep_widget_restore_behavior() {
         assert!(should_restore_widget_state("user_MyPlugin.rbxmx"));
-        assert!(should_restore_widget_state("builtin_AlignmentTool.rbxm"));
         assert!(should_restore_widget_state("cloud_12345"));
     }
 }
