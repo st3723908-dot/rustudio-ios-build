@@ -199,11 +199,9 @@ fn make_widget(
     if dup {
         return Err(rt_err(format!("This plugin cannot create more than one PluginGui with id: \"{id}\"")));
     }
-    // Studio restores a widget docked last session (F54): its Enabled
-    // unless InitialEnabledShouldOverrideRestore. Rustudio's bundled tools
-    // deliberately start closed in a newly opened place: restoring their old
-    // Enabled=true state made every previously opened suite panel pop open
-    // again, even though each tool declares InitialEnabled=false.
+    // Rustudio deliberately starts every plugin widget from its declared
+    // InitialEnabled value. A persisted Enabled=true must not reopen plugin
+    // panels when a new place loads; the user opens each panel manually.
     let pname = vm::vm(lua).and_then(|v| v.by_root(root).map(|p| p.name.clone())).unwrap_or_default();
     let edit = world(lua)?.mode == RunMode::Edit;
     let key = format!("edit_{pname}_{id}");
