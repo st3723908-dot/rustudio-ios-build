@@ -230,6 +230,10 @@ pub struct SuitePrefs {
     /// Plugin ids (native or bundled) explicitly turned off by the user.
     #[serde(default)]
     pub disabled: HashSet<String>,
+    /// Rustudio-bundled Luau plugins the user explicitly enabled.
+    /// Empty by default so place loads never execute the entire bundled suite.
+    #[serde(default)]
+    pub enabled_bundled: HashSet<String>,
 }
 
 impl SuitePrefs {
@@ -308,6 +312,31 @@ impl NativePluginHost {
     /// True if the user explicitly disabled suite plugin `plugin_id`.
     pub fn is_suite_disabled(&self, plugin_id: &str) -> bool {
         self.prefs.disabled.contains(plugin_id)
+    }
+
+    /// True only when the user explicitly enabled a bundled Luau plugin.
+    pub fn is_bundled_enabled(&self, plugin_id: &str) -> bool {
+        self.prefs.enabled_bundled.contains(plugin_id) && !self.prefs.disabled.contains(plugin_id)
+    }
+
+    /// Persists the explicit enable state for a Rustudio-bundled Luau plugin.
+    /// Bundled tools are opt-in, independently of native Studio capabilities.
+    pub fn set_bundled_enabled_pref(&mut self, plugin_id: &str, enabled: bool) {
+        let changed = if enabled {
+            let added = self.prefs.enabled_bundled.insert(plugin_id.to_string());
+            let removed = self.prefs.disabled.remove(plugin_id);
+            added || removed
+        } else {
+            let removed = self.prefs.enabled_bundled.remove(plugin_id);
+            let added = self.prefs.disabled.insert(plugin_id.to_string());
+            removed || added
+        };
+        if changed {
+            if let Some(path) = &self.prefs_path {
+                self.prefs.save_to(path);
+            }
+            self.rev = self.rev.wrapping_add(1);
+        }
     }
 
     /// Marks suite plugin `plugin_id` enabled (`true`) or disabled (`false`)
@@ -595,4 +624,24 @@ pub fn register_default_suite(host: &mut NativePluginHost) {
     host.register_factory(crate::anim_editor::host::plugin_entry());
     host.register_factory(crate::command_bar::plugin_entry());
     super::builtin_suite::register(host);
+}
+
+
+#[cfg(test)]
+mod bundled_pref_tests {
+    use super::NativePluginHost;
+
+    #[test]
+    fn bundled_luau_plugins_are_opt_in() {
+        let mut host = NativePluginHost::default();
+        assert!(!host.is_bundled_enabled("rustudio_CollisionGroups"));
+        assert!(!host.is_bundled_enabled("rustudio_AlignmentTool"));
+
+        host.set_bundled_enabled_pref("rustudio_CollisionGroups", true);
+        assert!(host.is_bundled_enabled("rustudio_CollisionGroups"));
+        assert!(!host.is_bundled_enabled("rustudio_AlignmentTool"));
+
+        host.set_bundled_enabled_pref("rustudio_CollisionGroups", false);
+        assert!(!host.is_bundled_enabled("rustudio_CollisionGroups"));
+    }
 }
