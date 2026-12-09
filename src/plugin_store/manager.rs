@@ -1140,6 +1140,7 @@ mod tests {
         std::fs::write(dir.join("a.lua"), "print(1)").unwrap();
         std::fs::write(dir.join("off.lua"), "print(0)").unwrap();
         let mut store = Store::open(root.clone(), dir.clone(), 0);
+        store.set_auto_run_plugins(true).unwrap();
         store.set_enabled("off.lua", false).unwrap();
         store.install_bytes(InstalledMeta { plugin_asset_id: 9, asset_version_id: 90, enabled: true, ..Default::default() }, &tiny_rbxm()).unwrap();
         let mut m = PluginManager::new(store, Box::new(NoRuntime::default()));
@@ -1167,6 +1168,38 @@ mod tests {
         }
         // a, off (turned on), Saved; b is off and 9 was removed.
         assert_eq!(m.runtime.loaded(), ["user_a.lua", "user_off.lua", "user_Saved.rbxmx"]);
+    }
+
+    #[test]
+    fn plugins_do_not_auto_run_without_opt_in_but_can_be_started_manually() {
+        let root = tmp("mgr-no-auto-run");
+        let dir = root.join("Plugins");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("one.lua"), "print(1)").unwrap();
+        let store = Store::open(root.clone(), dir.clone(), 0);
+        let mut m = PluginManager::new(store, Box::new(NoRuntime::default()));
+
+        for frame in 1..8 {
+            m.tick(None, frame);
+        }
+        assert!(m.runtime.loaded().is_empty(), "enabled plugins must not auto-run by default");
+
+        m.run_now(None, "user_one.lua");
+        assert_eq!(m.runtime.loaded(), ["user_one.lua"]);
+
+        m.on_place_opened();
+        for frame in 8..12 {
+            m.tick(None, frame);
+        }
+        assert_eq!(m.runtime.loaded(), ["user_one.lua"], "explicitly started plugins follow document changes");
+
+        m.set_auto_run_plugins(true);
+        std::fs::write(dir.join("two.lua"), "print(2)").unwrap();
+        m.queue_startup();
+        for frame in 12..16 {
+            m.tick(None, frame);
+        }
+        assert!(m.runtime.loaded().contains(&"user_two.lua".to_string()));
     }
 
     #[test]
