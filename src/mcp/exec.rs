@@ -92,6 +92,7 @@ impl Editor {
             "set_properties" => self.mcp_writable().and_then(|_| self.mcp_set_properties(a)).map(Into::into),
             "set_source" => self.mcp_writable().and_then(|_| self.mcp_set_source(a)).map(Into::into),
             "create_instance" => self.mcp_writable().and_then(|_| self.mcp_create(a)).map(Into::into),
+            "create_model" => self.mcp_writable().and_then(|_| self.mcp_create_model(a)).map(Into::into),
             "clone_instance" => self.mcp_writable().and_then(|_| self.mcp_clone(a)).map(Into::into),
             "delete_instances" => self.mcp_writable().and_then(|_| self.mcp_delete(a)).map(Into::into),
             "move_instance" => self.mcp_writable().and_then(|_| self.mcp_move(a)).map(Into::into),
@@ -784,6 +785,57 @@ impl Editor {
             return Err("The instance couldn't be made there".into());
         }
         Ok(ToolResult::json(&json!({ "path": tree::path(&self.game.doc, r), "id": tree::id(r) })))
+    }
+
+    fn mcp_create_model(&mut self, a: &J) -> R<ToolResult> {
+        let name = req(a, "name")?.trim();
+        if name.is_empty() {
+            return Err("name cannot be empty".into());
+        }
+        let triplet = |key: &str, defaults: [f64; 3]| -> R<[f32; 3]> {
+            let Some(value) = a.get(key) else {
+                return Ok([defaults[0] as f32, defaults[1] as f32, defaults[2] as f32]);
+            };
+            let values = value.as_array().ok_or_else(|| format!("{key} must be an array of 3 numbers"))?;
+            if values.len() != 3 {
+                return Err(format!("{key} must contain exactly 3 values"));
+            }
+            let mut out = [0.0f32; 3];
+            for (i, v) in values.iter().enumerate() {
+                let n = v.as_f64().ok_or_else(|| format!("{key}[{i}] must be a number"))?;
+                if !n.is_finite() {
+                    return Err(format!("{key}[{i}] must be finite"));
+                }
+                out[i] = n as f32;
+            }
+            Ok(out)
+        };
+        let raw_size = triplet("size", [6.0, 4.0, 6.0])?;
+        let size = [
+            raw_size[0].abs().clamp(0.1, 2048.0),
+            raw_size[1].abs().clamp(0.1, 2048.0),
+            raw_size[2].abs().clamp(0.1, 2048.0),
+        ];
+        let raw_color = triplet("color", [105.0, 165.0, 230.0])?;
+        let color = [
+            raw_color[0].round().clamp(0.0, 255.0) as u8,
+            raw_color[1].round().clamp(0.0, 255.0) as u8,
+            raw_color[2].round().clamp(0.0, 255.0) as u8,
+        ];
+        let shape = match s(a, "shape").unwrap_or("block").to_ascii_lowercase().as_str() {
+            "block" => crate::asset_manager::ModelShape::Block,
+            "ball" => crate::asset_manager::ModelShape::Ball,
+            "cylinder" => crate::asset_manager::ModelShape::Cylinder,
+            other => return Err(format!("unsupported model shape {other:?}; use block, ball, or cylinder")),
+        };
+        let texture_id = s(a, "texture_id").unwrap_or("");
+        let model = self.asset_manager_create_model(name, size, color, shape, texture_id)?;
+        self.select(vec![model]);
+        Ok(ToolResult::json(&json!({
+            "path": tree::path(&self.game.doc, model),
+            "id": tree::id(model),
+            "inserted_into": "Workspace"
+        })))
     }
 
     fn mcp_clone(&mut self, a: &J) -> R<ToolResult> {
