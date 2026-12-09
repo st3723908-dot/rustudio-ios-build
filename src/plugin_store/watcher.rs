@@ -250,6 +250,7 @@ mod tests {
         let dir = root.join("Plugins");
         std::fs::create_dir_all(&dir).unwrap();
         let mut store = Store::open(root.clone(), dir.clone(), 0);
+        store.set_auto_run_plugins(true).unwrap();
         let mut rt = NoRuntime::default();
         let mut w = Watcher::new(&dir);
         let a = dir.join("A.lua");
