@@ -841,6 +841,12 @@ impl Editor {
         let token = self.mcp.settings.require_token.then_some(self.mcp.settings.token.as_str());
         let sn = snippets(&url, token);
 
+        card_frame(ui, |ui| {
+            ui.label(RichText::new("Rustudio hosts this MCP server for compatible external clients. The new create_model tool can create and texture a Model directly in Workspace; upload_asset, insert_model, and capture_profile are also available.").small().color(theme::text()));
+            ui.label(RichText::new("This Connect page configures clients to connect to Rustudio; it is not an outbound manager for arbitrary third-party MCP servers.").small().color(theme::text_dim()));
+        });
+        ui.add_space(8.0);
+
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         {
             snippet_card(ui, "MCP Endpoint URL", &url, 1);
