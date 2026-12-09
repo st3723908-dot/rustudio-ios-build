@@ -160,7 +160,9 @@ jobs:
       - name: Build iOS .ipa
         env:
           IOS_BUILD_NUMBER: ${{ github.run_number }}
-        run: tools/ios/bundle.sh
+        run: |
+          chmod +x tools/ios/bundle.sh
+          tools/ios/bundle.sh
       - name: Verify iOS bundle
         run: |
           IPA=$(ls target/ios/rustudio-*-ios.ipa | head -n 1)
