@@ -204,11 +204,14 @@ impl Editor {
                 Action::OpenUrl(url) => {
                     crate::toolbox::ui::open_url(&url);
                 }
-                Action::CreateModel { name, size, color, shape, texture_id } => {
+                Action::CreateModel { name, size, color, shape, texture_id, publish } => {
                     match self.asset_manager_create_model(&name, size, color, shape, &texture_id) {
                         Ok(model) => {
                             self.info(format!("Created model {name} and inserted it into Workspace."));
                             self.select(vec![model]);
+                            if publish {
+                                self.open_roblox_destination(VersionType::Saved);
+                            }
                         }
                         Err(error) => self.error(format!("Model creation failed: {error}")),
                     }
