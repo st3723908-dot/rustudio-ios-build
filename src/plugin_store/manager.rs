@@ -1269,7 +1269,7 @@ mod tests {
     }
 
     #[test]
-    fn switch_user_reloads_active_local_plugins() {
+    fn switching_user_does_not_autorun_plugins_without_new_users_opt_in() {
         let root = tmp("mgr-switch-user");
         let dir = root.join("Plugins");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1282,21 +1282,21 @@ mod tests {
         }
         assert_eq!(m.runtime.loaded(), ["user_eclipse.lua"]);
 
-        // Switching user unloads the active local plugin immediately and queues
-        // it to reload under the new user id.
+        // The destination user's preferences are independent. The active
+        // plugin is unloaded and stays inert until that user opts into auto-run.
         m.switch_user(42);
         assert_eq!(m.store.user_id, 42);
-        assert!(
-            m.runtime.loaded().is_empty(),
-            "active local plugin must be unloaded when user_id changes"
-        );
+        assert!(m.runtime.loaded().is_empty());
         for f in 6..12 {
             m.tick(None, f);
         }
-        assert_eq!(
-            m.runtime.loaded(),
-            ["user_eclipse.lua"],
-            "active local plugin must reload after user_id switch"
-        );
+        assert!(m.runtime.loaded().is_empty());
+
+        m.set_auto_run_plugins(true);
+        m.queue_startup();
+        for f in 12..16 {
+            m.tick(None, f);
+        }
+        assert_eq!(m.runtime.loaded(), ["user_eclipse.lua"]);
     }
 }
