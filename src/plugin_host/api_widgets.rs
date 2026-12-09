@@ -170,6 +170,13 @@ fn read_qwidget_opts(v: &Value) -> QWidgetOpts {
     o
 }
 
+/// Whether a plugin's dock widget should honor a prior session's Enabled value.
+/// The Rustudio-bundled suite should honor its own InitialEnabled setting so
+/// opening a place cannot unexpectedly reopen all suite tool windows.
+fn should_restore_widget_state(plugin_name: &str) -> bool {
+    !plugin_name.starts_with("rustudio_")
+}
+
 /// A widget as Studio makes it: Name
 /// "PluginGui", Title "", Enabled = InitialEnabled, ZIndexBehavior Global,
 /// ResetOnSpawn true, under PluginGuiService; one per id per plugin.
@@ -193,11 +200,19 @@ fn make_widget(
         return Err(rt_err(format!("This plugin cannot create more than one PluginGui with id: \"{id}\"")));
     }
     // Studio restores a widget docked last session (F54): its Enabled
-    // unless InitialEnabledShouldOverrideRestore.
+    // unless InitialEnabledShouldOverrideRestore. Rustudio's bundled tools
+    // deliberately start closed in a newly opened place: restoring their old
+    // Enabled=true state made every previously opened suite panel pop open
+    // again, even though each tool declares InitialEnabled=false.
     let pname = vm::vm(lua).and_then(|v| v.by_root(root).map(|p| p.name.clone())).unwrap_or_default();
     let edit = world(lua)?.mode == RunMode::Edit;
     let key = format!("edit_{pname}_{id}");
-    let saved = if edit && info.is_some() { crate::plugin_host::widgets_ui::restored(&key) } else { None };
+    let restore_saved_state = !pname.starts_with("rustudio_");
+    let saved = if edit && info.is_some() && restore_saved_state {
+        crate::plugin_host::widgets_ui::restored(&key)
+    } else {
+        None
+    };
     let initial = info.as_ref().map(|i| i.initial_enabled).or_else(|| qopts.as_ref().map(|q| q.initial_enabled)).unwrap_or(false);
     let enabled = match (saved, info.as_ref()) {
         (Some(_), Some(i)) if i.override_enabled_restore => initial,
@@ -419,4 +434,23 @@ pub fn prop_get(_lua: &Lua, _r: Ref, _class: &str, _key: &str) -> mlua::Result<O
 
 pub fn newindex(_lua: &Lua, _r: Ref, _class: &str, _key: &str, _value: &Value) -> mlua::Result<bool> {
     Ok(false)
+}
+
+#[cfg(test)]
+mod widget_restore_tests {
+    use super::should_restore_widget_state;
+
+    #[test]
+    fn bundled_rustudio_widgets_do_not_restore_open_state() {
+        assert!(!should_restore_widget_state("rustudio_CollisionGroups"));
+        assert!(!should_restore_widget_state("rustudio_AlignmentTool"));
+        assert!(!should_restore_widget_state("rustudio_AudioDiscovery"));
+    }
+
+    #[test]
+    fn external_and_roblox_plugins_keep_widget_restore_behavior() {
+        assert!(should_restore_widget_state("user_MyPlugin.rbxmx"));
+        assert!(should_restore_widget_state("builtin_AlignmentTool.rbxm"));
+        assert!(should_restore_widget_state("cloud_12345"));
+    }
 }
