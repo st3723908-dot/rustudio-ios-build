@@ -1188,7 +1188,7 @@ mod tests {
         for frame in 8..12 {
             m.tick(None, frame);
         }
-        assert_eq!(m.runtime.loaded(), ["user_one.lua"], "explicitly started plugins follow document changes");
+        assert!(m.runtime.loaded().is_empty(), "plugins must require Run again in the newly opened place");
 
         m.set_auto_run_plugins(true);
         std::fs::write(dir.join("two.lua"), "print(2)").unwrap();
@@ -1274,7 +1274,8 @@ mod tests {
         let dir = root.join("Plugins");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("eclipse.lua"), "print('eclipse')").unwrap();
-        let store = Store::open(root.clone(), dir.clone(), 0);
+        let mut store = Store::open(root.clone(), dir.clone(), 0);
+        store.set_auto_run_plugins(true).unwrap();
         let mut m = PluginManager::new(store, Box::new(NoRuntime::default()));
         for f in 1..6 {
             m.tick(None, f);
