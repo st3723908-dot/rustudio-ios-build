@@ -207,7 +207,7 @@ fn make_widget(
     let pname = vm::vm(lua).and_then(|v| v.by_root(root).map(|p| p.name.clone())).unwrap_or_default();
     let edit = world(lua)?.mode == RunMode::Edit;
     let key = format!("edit_{pname}_{id}");
-    let restore_saved_state = !pname.starts_with("rustudio_");
+    let restore_saved_state = should_restore_widget_state(&pname);
     let saved = if edit && info.is_some() && restore_saved_state {
         crate::plugin_host::widgets_ui::restored(&key)
     } else {
