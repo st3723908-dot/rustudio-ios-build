@@ -149,9 +149,11 @@ impl PluginManager {
         self.runtime.enabled() && std::env::var_os("RUSTUDIO_NO_INSTALLED_PLUGINS").is_none_or(|v| v.is_empty() || v == "0")
     }
 
-    /// Queues every enabled plugin on disk for loading (start, place open).
+    /// Queues enabled plugins only when the user has opted into auto-run.
+    /// Otherwise plugins remain installed/enabled but inert until Run is pressed.
     pub fn queue_startup(&mut self) {
-        if !self.loading_on() {
+        self.startup.clear();
+        if !self.loading_on() || !self.store.auto_run_plugins() {
             return;
         }
         self.startup = self.store.enabled().into_iter().collect();
@@ -162,9 +164,16 @@ impl PluginManager {
     pub fn on_place_opened(&mut self) {
         if self.runtime.follows_documents() {
             if !self.loading_on() {
+                self.startup.clear();
                 return;
             }
-            let enabled = self.store.enabled();
+            // The host automatically carries already-running plugin specs into
+            // a replacement DataModel. Do not enqueue never-started plugins
+            // unless the user opted into auto-run.
+            let loaded_before: HashSet<String> = self.runtime.loaded().into_iter().collect();
+            let enabled: Vec<PluginSource> = self.store.enabled().into_iter()
+                .filter(|p| self.store.auto_run_plugins() || loaded_before.contains(&p.id))
+                .collect();
             let want: HashSet<String> = enabled.iter().map(|p| p.id.clone()).collect();
             self.startup.retain(|p| want.contains(&p.id));
             for id in self.runtime.loaded() {
@@ -184,10 +193,17 @@ impl PluginManager {
             }
             return;
         }
-        for id in self.runtime.loaded() {
-            self.runtime.unload(&id);
+        let previously_running: HashSet<String> = self.runtime.loaded().into_iter().collect();
+        for id in previously_running.iter() {
+            self.runtime.unload(id);
         }
-        self.queue_startup();
+        if self.store.auto_run_plugins() {
+            self.queue_startup();
+        } else {
+            self.startup = self.store.enabled().into_iter()
+                .filter(|p| previously_running.contains(&p.id))
+                .collect();
+        }
     }
 
     /// Switches to another account's installed plugins (sign in / out).
@@ -214,7 +230,9 @@ impl PluginManager {
         self.synced = None;
         if self.loading_on() {
             for p in self.store.enabled() {
-                self.startup.push_back(p);
+                if self.store.auto_run_plugins() || loaded.contains(&p.id) {
+                    self.startup.push_back(p);
+                }
             }
         }
     }
@@ -234,7 +252,7 @@ impl PluginManager {
             }
         }
         #[cfg(target_arch = "wasm32")]
-        if super::web_fs::poll_hydrate() && self.loading_on() {
+        if super::web_fs::poll_hydrate() && self.loading_on() && self.store.auto_run_plugins() {
             let loaded: HashSet<String> = self.runtime.loaded().into_iter().collect();
             let queued: HashSet<String> = self.startup.iter().map(|p| p.id.clone()).collect();
             for p in self.store.enabled() {
@@ -519,6 +537,48 @@ impl PluginManager {
         let ids: Vec<u64> = self.store.list().iter().filter(|p| p.has_update()).filter_map(|p| p.asset_id).collect();
         for a in ids {
             self.update(client.clone(), a);
+        }
+    }
+
+    /// Sets the global auto-run policy. Turning it off cancels plugins that
+    /// have not started yet; it does not unload plugins the user already ran.
+    pub fn set_auto_run_plugins(&mut self, enabled: bool) {
+        match self.store.set_auto_run_plugins(enabled) {
+            Ok(()) => {
+                if enabled {
+                    self.queue_startup();
+                } else {
+                    self.startup.clear();
+                }
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
+    /// Explicitly starts one enabled plugin without changing its persisted
+    /// enabled state or the global auto-run preference.
+    pub fn run_now(&mut self, client: Option<SharedClient>, id: &str) {
+        let Some(p) = self.store.get(id) else {
+            self.error(format!("No plugin {id:?}"));
+            return;
+        };
+        if !p.enabled {
+            self.error(format!("Plugin {} is disabled; enable it before running.", p.name));
+            return;
+        }
+        if !self.loading_on() {
+            self.error("Plugin loading is turned off for this run.");
+            return;
+        }
+        if self.runtime.loaded().contains(&p.id) {
+            return;
+        }
+        if p.present {
+            if let Err(e) = self.runtime.load(&p) {
+                self.error(format!("Plugin {} failed to load: {e}", p.id));
+            }
+        } else if let Some(asset_id) = p.asset_id {
+            self.download_current(client, asset_id, Why::Fetch);
         }
     }
 
