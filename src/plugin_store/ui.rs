@@ -234,6 +234,17 @@ pub fn show_with_suite(
                     });
                 }
             });
+            if m.ui.tab == ManageTab::Plugins {
+                ui.horizontal(|ui| {
+                    let mut auto_run = m.store.auto_run_plugins();
+                    if ui.checkbox(&mut auto_run, "Auto-run enabled plugins when a place opens")
+                        .on_hover_text("Off by default. Plugins only execute after you press Run or enable them manually.")
+                        .changed()
+                    {
+                        m.set_auto_run_plugins(auto_run);
+                    }
+                });
+            }
             ui.add_space(6.0);
             let plugin_matches: Vec<&PluginSource> = if m.ui.tab == ManageTab::Plugins {
                 let q = m.ui.plugin_filter.trim().to_ascii_lowercase();
@@ -627,7 +638,7 @@ fn card(ui: &mut egui::Ui, m: &mut PluginManager, client: Option<SharedClient>, 
             }
         }
         ui.add_space(14.0);
-        let right_w = 230.0;
+        let right_w = 286.0;
         let text_w = (ui.available_width() - right_w).max(140.0);
         ui.vertical(|ui| {
             ui.set_width(text_w);
@@ -719,6 +730,14 @@ fn card(ui: &mut egui::Ui, m: &mut PluginManager, client: Option<SharedClient>, 
             let resp = switch(ui, p.enabled, !p.moderated);
             if resp.clicked() {
                 m.set_enabled(client.clone(), &p.id, !p.enabled);
+            }
+            let running = m.runtime.loaded().contains(&p.id);
+            if p.enabled && !running {
+                ui.add_space(6.0);
+                let busy = m.busy.contains(&p.id);
+                if ui.add_enabled(!busy, egui::Button::new(if busy { "Loading…" } else { "Run" }).min_size(Vec2::new(54.0, 28.0))).clicked() {
+                    m.run_now(client.clone(), &p.id);
+                }
             }
             if p.has_update() {
                 ui.add_space(10.0);
