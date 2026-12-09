@@ -3,7 +3,7 @@ name: Latest Rustudio iOS IPA (macOS 15 Intel with Xcode 26.2)
 on:
   push:
     branches:
-      - enhance/performance-studio-parity-build39
+      - fix/scroll-performance-stability-build40
 
 permissions:
   contents: read
@@ -14,7 +14,7 @@ concurrency:
 
 env:
   CARGO_INCREMENTAL: 0
-  IOS_BUILD_NUMBER: 39
+  IOS_BUILD_NUMBER: 40
 
 jobs:
   ios-latest-ipa:
@@ -53,7 +53,7 @@ jobs:
           VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$TMP_PLIST")
           BUILD=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$TMP_PLIST")
           test "$VERSION" = "0.10.2"
-          test "$BUILD" = "39"
+          test "$BUILD" = "40"
           if /usr/libexec/PlistBuddy -c 'Print :BGTaskSchedulerPermittedIdentifiers' "$TMP_PLIST" >/dev/null 2>&1; then
             echo "Unexpected BackgroundTasks registration: Live Activity should be disabled"
             exit 1
@@ -63,6 +63,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rustudio-0.10.2-performance-studio-enhancement-build39-macos15
+          name: rustudio-0.10.2-scroll-performance-fix-build40-macos15
           path: target/ios/rustudio-*-ios.ipa
           retention-days: 14
