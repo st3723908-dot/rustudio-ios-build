@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - upgrade/rustudio-0.10.3-zip-merge
+      - fix/scroll-performance-stability-build40
 
 permissions:
   contents: read
