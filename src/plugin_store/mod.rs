@@ -882,6 +882,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn auto_run_preference_is_opt_in_and_persists() {
+        let root = tmp("auto-run");
+        let dir = root.join("Plugins");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = Store::open(root.clone(), dir.clone(), 0);
+        assert!(!store.auto_run_plugins(), "missing setting defaults to safe off");
+        store.set_auto_run_plugins(true).unwrap();
+        assert!(Store::open(root.clone(), dir.clone(), 0).auto_run_plugins());
+        let mut reopened = Store::open(root.clone(), dir.clone(), 0);
+        reopened.set_auto_run_plugins(false).unwrap();
+        assert!(!Store::open(root, dir, 0).auto_run_plugins());
+    }
+
+    #[test]
     fn cloud_merge_keeps_local_choices() {
         use rustudio_account::plugins::CloudPlugin;
         let root = tmp("merge");
