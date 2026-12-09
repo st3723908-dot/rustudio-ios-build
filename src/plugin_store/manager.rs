@@ -163,17 +163,20 @@ impl PluginManager {
     /// unloads them with the old DataModel and loads them for the new one).
     pub fn on_place_opened(&mut self) {
         if self.runtime.follows_documents() {
-            if !self.loading_on() {
+            if !self.loading_on() || !self.store.auto_run_plugins() {
+                // With auto-run disabled, a new place starts with no third-party
+                // plugin scripts running. Users can press Run for the plugins
+                // they want in this document.
                 self.startup.clear();
+                for id in self.runtime.loaded() {
+                    self.runtime.unload(&id);
+                }
+                if self.watcher.is_some() {
+                    self.watcher = Some(Watcher::new(&self.store.plugins_dir));
+                }
                 return;
             }
-            // The host automatically carries already-running plugin specs into
-            // a replacement DataModel. Do not enqueue never-started plugins
-            // unless the user opted into auto-run.
-            let loaded_before: HashSet<String> = self.runtime.loaded().into_iter().collect();
-            let enabled: Vec<PluginSource> = self.store.enabled().into_iter()
-                .filter(|p| self.store.auto_run_plugins() || loaded_before.contains(&p.id))
-                .collect();
+            let enabled = self.store.enabled();
             let want: HashSet<String> = enabled.iter().map(|p| p.id.clone()).collect();
             self.startup.retain(|p| want.contains(&p.id));
             for id in self.runtime.loaded() {
@@ -200,9 +203,7 @@ impl PluginManager {
         if self.store.auto_run_plugins() {
             self.queue_startup();
         } else {
-            self.startup = self.store.enabled().into_iter()
-                .filter(|p| previously_running.contains(&p.id))
-                .collect();
+            self.startup.clear();
         }
     }
 
@@ -228,12 +229,8 @@ impl PluginManager {
         self.store = Store::open(self.store.root.clone(), self.store.plugins_dir.clone(), user_id);
         permissions::init(self.store.installed_dir().join("PluginPermissions.json"));
         self.synced = None;
-        if self.loading_on() {
-            for p in self.store.enabled() {
-                if self.store.auto_run_plugins() || loaded.contains(&p.id) {
-                    self.startup.push_back(p);
-                }
-            }
+        if self.loading_on() && self.store.auto_run_plugins() {
+            self.startup = self.store.enabled().into_iter().collect();
         }
     }
 
@@ -1224,7 +1221,8 @@ mod tests {
         let dir = root.join("Plugins");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("initial.lua"), "print(1)").unwrap();
-        let store = Store::open(root.clone(), dir.clone(), 0);
+        let mut store = Store::open(root.clone(), dir.clone(), 0);
+        store.set_auto_run_plugins(true).unwrap();
         let mut m = PluginManager::new(store, Box::new(FollowingRuntime(NoRuntime::default())));
         for f in 1..6 {
             m.tick(None, f);
@@ -1240,6 +1238,34 @@ mod tests {
             m.tick(None, f);
         }
         assert_eq!(m.runtime.loaded(), ["user_dropped.lua"]);
+    }
+
+    #[test]
+    fn following_runtime_does_not_restart_plugins_for_new_place_when_auto_run_is_off() {
+        struct FollowingRuntime(NoRuntime);
+        impl PluginRuntime for FollowingRuntime {
+            fn load(&mut self, src: &PluginSource) -> Result<(), String> { self.0.load(src) }
+            fn unload(&mut self, id: &str) { self.0.unload(id) }
+            fn loaded(&self) -> Vec<String> { self.0.loaded() }
+            fn follows_documents(&self) -> bool { true }
+        }
+
+        let root = tmp("mgr-follow-no-auto");
+        let dir = root.join("Plugins");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("manual.lua"), "print(1)").unwrap();
+        let store = Store::open(root.clone(), dir.clone(), 0);
+        let mut m = PluginManager::new(store, Box::new(FollowingRuntime(NoRuntime::default())));
+        for frame in 1..4 { m.tick(None, frame); }
+        assert!(m.runtime.loaded().is_empty(), "startup stays inert by default");
+
+        m.run_now(None, "user_manual.lua");
+        assert_eq!(m.runtime.loaded(), ["user_manual.lua"]);
+        std::fs::write(dir.join("another.lua"), "print(2)").unwrap();
+        m.on_place_opened();
+        assert!(m.runtime.loaded().is_empty(), "opening a new place stops previously run plugins");
+        for frame in 4..8 { m.tick(None, frame); }
+        assert!(m.runtime.loaded().is_empty(), "new plugins stay inert until Run is pressed");
     }
 
     #[test]
