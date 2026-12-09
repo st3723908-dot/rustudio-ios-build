@@ -1901,11 +1901,11 @@ impl Editor {
     }
 
     fn start_files(&mut self, ui: &mut egui::Ui, max: usize, touch: bool, todo: &mut Vec<Do>) {
-        // Keep references rather than cloning every PathBuf on every frame.
-        // The outer Home ScrollArea owns the scroll position; rows still reserve
-        // their height, but filesystem metadata and painting are only done for
-        // rows that intersect the visible clip.
-        let files: Vec<&PathBuf> = self
+        // Own the visible paths so opening a folder can mutably update this
+        // page without retaining an immutable borrow of self.ui.recent.
+        // The list is capped by max; cloning these small PathBuf values avoids
+        // the E0502 borrow conflict while preserving lazy row painting.
+        let files: Vec<PathBuf> = self
             .ui
             .recent
             .iter()
@@ -1913,6 +1913,7 @@ impl Editor {
             // Home lists what still exists; Recent Files shows everything.
             .filter(|p| max == usize::MAX || p.exists())
             .take(max)
+            .cloned()
             .collect();
         if files.is_empty() {
             ui.label(RichText::new("Files and folders you open show up here.").color(theme::text_dim()));
