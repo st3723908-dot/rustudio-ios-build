@@ -204,6 +204,15 @@ impl Editor {
                 Action::OpenUrl(url) => {
                     crate::toolbox::ui::open_url(&url);
                 }
+                Action::CreateModel { name, size, color, shape, texture_id } => {
+                    match self.asset_manager_create_model(&name, size, color, shape, &texture_id) {
+                        Ok(model) => {
+                            self.info(format!("Created model {name} and inserted it into Workspace."));
+                            self.select(vec![model]);
+                        }
+                        Err(error) => self.error(format!("Model creation failed: {error}")),
+                    }
+                }
                 Action::ImportLocalModel { index, path, bytes } => {
                     let result = self.asset_manager_import_local_model(&path, bytes.as_deref());
                     if let Some(modal) = self.asset_manager.import_modal.as_mut() {
@@ -237,6 +246,71 @@ impl Editor {
                 }
             }
         }
+    }
+
+    /// Creates a simple editable Model with a Part, optional color/shape,
+    /// and an optional front-face Decal, then parents it to Workspace.
+    fn asset_manager_create_model(
+        &mut self,
+        name: &str,
+        size: [f32; 3],
+        color: [u8; 3],
+        shape: super::ModelShape,
+        texture_id: &str,
+    ) -> Result<rbx_dom_weak::types::Ref, String> {
+        use rbx_dom_weak::types::{Color3, Enum, Matrix3, Vector3};
+        let workspace = self.game.doc.workspace().ok_or_else(|| "Workspace is missing from the place".to_string())?;
+        let part_size = glam::Vec3::new(size[0], size[1], size[2]);
+        let position = self.spawn_point(part_size);
+        let model = self.game.doc.insert(
+            workspace,
+            rbx_dom_weak::InstanceBuilder::new("Model").with_name(name),
+        );
+        let shape_value = match shape {
+            super::ModelShape::Ball => 0,
+            super::ModelShape::Block => 1,
+            super::ModelShape::Cylinder => 2,
+        };
+        let part = self.game.doc.insert(
+            model,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name("Part")
+                .with_property("Anchored", true)
+                .with_property("Shape", Enum::from_u32(shape_value))
+                .with_property("Size", Vector3::new(part_size.x, part_size.y, part_size.z))
+                .with_property(
+                    "CFrame",
+                    rbx_dom_weak::types::CFrame::new(
+                        rustudio_core::math::rv3(position),
+                        Matrix3::identity(),
+                    ),
+                )
+                .with_property(
+                    "Color",
+                    Color3::new(
+                        color[0] as f32 / 255.0,
+                        color[1] as f32 / 255.0,
+                        color[2] as f32 / 255.0,
+                    ),
+                ),
+        );
+        let texture_id = texture_id.trim();
+        if !texture_id.is_empty() {
+            let content = if texture_id.starts_with("rbxassetid://") || texture_id.starts_with("rbxasset://") {
+                texture_id.to_string()
+            } else if texture_id.chars().all(|ch| ch.is_ascii_digit()) {
+                format!("rbxassetid://{texture_id}")
+            } else {
+                return Err("Texture must be a Roblox asset ID or rbxasset URL".into());
+            };
+            self.game.doc.insert(
+                part,
+                rbx_dom_weak::InstanceBuilder::new("Decal")
+                    .with_name("Texture")
+                    .with_property("Texture", content),
+            );
+        }
+        Ok(model)
     }
 
     /// Reads and inserts a local model, 3D mesh, image, or audio file (or
