@@ -1956,6 +1956,8 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 let p = rustudio_physics::physics::phys_props(world(lua)?.d(), r);
                 Value::UserData(lua.create_userdata(LPhysicalProperties(p))?)
             }
+            "Elasticity" => Value::Number(rustudio_physics::physics::phys_props(world(lua)?.d(), r).elasticity as f64),
+            "Friction" => Value::Number(rustudio_physics::physics::phys_props(world(lua)?.d(), r).friction as f64),
             "SpecificGravity" => Value::Number(rustudio_physics::physics::phys_props(world(lua)?.d(), r).density as f64),
             // The server simulates everything in Studio: no replicated age.
             "ReceiveAge" => Value::Number(0.0),
@@ -2457,6 +2459,124 @@ fn surface_joint_spec(sb: u32, sa: u32) -> Option<(&'static str, bool)> {
         return Some(("Snap", false));
     }
     None
+}
+
+/// Auto-creates explicit legacy surface joints (`Rotate` for `Hinge=6`, `RotateV`
+/// for `Motor=7`, `RotateP` for `SteppingMotor=8`, `Weld` for `Weld=2`, `Glue`
+/// for `Glue=1`) between touching unjoined `BasePart`s under `Workspace` when a
+/// play session starts (matching Studio's legacy surface joint instantiation).
+/// Intentionally skips default `Studs`/`Inlet`/`Universal` -> `Snap` welding so
+/// stacked loose parts don't unexpectedly fuse to the Baseplate.
+pub fn make_explicit_surface_joints_in_doc(d: &mut Document) {
+    let Some(ws) = d.workspace() else { return };
+    let is_explicit = |s: u32| matches!(s, 1 | 2 | 6 | 7 | 8);
+    let mut all_parts: Vec<(Ref, (Xform, Vec3), Vec3, Vec3, [u32; 6], bool)> = Vec::new();
+    let mut existing: HashSet<(Ref, Ref)> = HashSet::new();
+    for inst in d.dom.descendants_of(ws) {
+        let r = inst.referent();
+        if doc::is_a(&inst.class, "BasePart") && inst.class != "Terrain" {
+            let Some(obb) = part_obb(d, r) else { continue };
+            let mut surfs = [0u32; 6];
+            let mut has_explicit = false;
+            for f in 0..6 {
+                let s = rustudio_render::scene::enum_u32(d.prop(r, surface_prop(f))).unwrap_or(0);
+                surfs[f] = s;
+                if is_explicit(s) {
+                    has_explicit = true;
+                }
+            }
+            // Fast conservative world AABB for pair culling.
+            let h = obb.1 * 0.5;
+            let r_abs = obb.0.rot.abs();
+            let ext = r_abs * h + Vec3::splat(0.1);
+            all_parts.push((r, obb, obb.0.pos - ext, obb.0.pos + ext, surfs, has_explicit));
+        } else if doc::is_a(&inst.class, "JointInstance") || inst.class == "WeldConstraint" {
+            let p0 = match d.prop(r, "Part0") { Some(Variant::Ref(x)) if x.is_some() => Some(x), _ => None };
+            let p1 = match d.prop(r, "Part1") { Some(Variant::Ref(x)) if x.is_some() => Some(x), _ => None };
+            if let (Some(a), Some(b)) = (p0, p1) {
+                existing.insert((a, b));
+                existing.insert((b, a));
+            }
+        } else if doc::is_a(&inst.class, "Constraint") {
+            let att_part = |name: &str| {
+                let Variant::Ref(a) = d.prop(r, name)? else { return None };
+                let p = d.dom.get_by_ref(a)?.parent();
+                doc::is_a(&d.dom.get_by_ref(p)?.class, "BasePart").then_some(p)
+            };
+            if let (Some(a), Some(b)) = (att_part("Attachment0"), att_part("Attachment1")) {
+                existing.insert((a, b));
+                existing.insert((b, a));
+            }
+        }
+    }
+    let explicit_indices: Vec<usize> = all_parts
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, p)| p.5.then_some(idx))
+        .collect();
+    if explicit_indices.is_empty() {
+        return;
+    }
+    let mut specs: Vec<(&'static str, Ref, Ref, Xform, Xform, f32, f32)> = Vec::new();
+    let n = all_parts.len();
+    for &i in &explicit_indices {
+        let (b, ob, b_min, b_max, sb_arr, _) = &all_parts[i];
+        for j in 0..n {
+            if j == i {
+                continue;
+            }
+            let (a, oa, a_min, a_max, sa_arr, a_exp) = &all_parts[j];
+            if *a_exp && j < i {
+                continue;
+            }
+            if b_max.x < a_min.x || a_max.x < b_min.x
+                || b_max.y < a_min.y || a_max.y < b_min.y
+                || b_max.z < a_min.z || a_max.z < b_min.z
+            {
+                continue;
+            }
+            if existing.contains(&(*b, *a)) {
+                continue;
+            }
+            let Some((fb, fa)) = touching_faces(ob, oa) else { continue };
+            let sb = sb_arr[fb];
+            let sa = sa_arr[fa];
+            if !is_explicit(sb) && !is_explicit(sa) {
+                continue;
+            }
+            let Some((cls, p0_is_a)) = surface_joint_spec(sb, sa) else { continue };
+            if cls == "Snap" {
+                continue;
+            }
+            existing.insert((*b, *a));
+            existing.insert((*a, *b));
+            let (p0, p1, c0, c1, hu, hv) = if p0_is_a {
+                let (c0, c1, hu, hv) = contact_joint_frames(oa, fa, ob, fb);
+                (*a, *b, c0, c1, hu, hv)
+            } else {
+                let (c0, c1, hu, hv) = contact_joint_frames(ob, fb, oa, fa);
+                (*b, *a, c0, c1, hu, hv)
+            };
+            specs.push((cls, p0, p1, c0, c1, hu, hv));
+        }
+    }
+    for (cls, p0, p1, c0, c1, hu, hv) in specs {
+        let mut ib = rbx_dom_weak::InstanceBuilder::new(cls)
+            .with_name(cls)
+            .with_property("Part0", Variant::Ref(p0))
+            .with_property("Part1", Variant::Ref(p1))
+            .with_property("C0", Variant::CFrame(c0.to_cframe()))
+            .with_property("C1", Variant::CFrame(c1.to_cframe()));
+        if cls == "Glue" {
+            let v3 = |x: f32, y: f32| Variant::Vector3(rbx_dom_weak::types::Vector3::new(x, y, 0.0));
+            ib = ib
+                .with_property("F0", v3(-hu, -hv))
+                .with_property("F1", v3(-hu, hv))
+                .with_property("F2", v3(hu, hv))
+                .with_property("F3", v3(hu, -hv));
+        }
+        d.dom.insert(p0, ib);
+    }
 }
 
 /// `BasePart:MakeJoints()` / `Model:MakeJoints()`: creates surface joints for

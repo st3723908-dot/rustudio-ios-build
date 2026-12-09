@@ -726,7 +726,7 @@ impl DebugReportDialog {
                 }
             }
 
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_os = "ios"))]
             {
                 ui.add_space(6.0);
                 let sid = rustudio_core::android_telemetry::session_id();
@@ -753,7 +753,7 @@ impl DebugReportDialog {
 
             ui.horizontal_wrapped(|ui| {
                 let send_btn = egui::Button::new(
-                    RichText::new(if sending { "Sending…" } else { "Send Report" }).strong().color(Color32::WHITE),
+                    RichText::new(if sending { "Sending…" } else { "Send Report" }).strong().color(theme::text_on(theme::accent())),
                 )
                 .fill(theme::accent());
                 if ui.add_enabled(!sending, send_btn).clicked() {
@@ -812,7 +812,7 @@ impl DebugReportDialog {
                     self.save_rx = Some(rx);
                 }
 
-                #[cfg(target_os = "android")]
+                #[cfg(any(target_os = "android", target_os = "ios"))]
                 if ui.button("Share Report").clicked() {
                     let crash_opt = self.include_crash.then_some(self.latest_crash.as_ref()).flatten();
                     let sid = if self.tag.is_empty() {
@@ -825,7 +825,7 @@ impl DebugReportDialog {
                     copied_feedback = Some(format!("Opened share sheet ({} bytes)", payload.len()));
                 }
 
-                #[cfg(not(target_os = "android"))]
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 if ui.button("Open Logs Folder").clicked() {
                     if let Err(e) = rustudio_core::diagnostics::open_folder() {
                         copied_feedback = Some(format!("Could not open logs folder: {e}"));

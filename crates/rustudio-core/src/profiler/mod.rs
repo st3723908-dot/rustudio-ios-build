@@ -25,6 +25,7 @@ pub mod capture;
 pub mod cli;
 pub mod control;
 pub mod export;
+pub mod pixel_inspect;
 pub mod report;
 mod record;
 

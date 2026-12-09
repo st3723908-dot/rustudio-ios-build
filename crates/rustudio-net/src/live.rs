@@ -28,10 +28,8 @@ use rustudio_core::time::{Duration, Instant};
 use rustudio_core::time::{SystemTime, UNIX_EPOCH};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    mpsc, Arc,
+    mpsc, Arc, Mutex,
 };
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::Mutex;
 
 pub(crate) const REP_CONTROL: [u8; 7] = [0x83, 0x23, 0, 0, 0, 0, 0];
 // Studio grants an initial instance quota when the streaming join completes.
@@ -60,7 +58,7 @@ pub(crate) fn initial_stream_request(schema: &Schema, player: u64) -> std::resul
     Ok(frame)
 }
 
-pub(crate) const BATCH_SIZE: usize = 512;
+pub(crate) const BATCH_SIZE: usize = 2048;
 pub(crate) const MAX_FRAME_SIZE: usize = 64 << 20;
 pub(crate) const QUIET_PERIOD: Duration = Duration::from_millis(1500);
 /// Edits written to the replication stream per 20 ms tick, at most: a
@@ -71,12 +69,39 @@ pub(crate) const BYTES_PER_TICK: usize = 1 << 20;
 /// Written edits kept for the log line a server-ended session prints.
 pub(crate) const RECENT_EDITS: usize = 32;
 
+/// The initial place snapshot built off the UI thread during join.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct InitialLiveData {
+    pub model: crate::model::LiveModel,
+    pub terrain: Vec<(u64, Vec<crate::replicator::TerrainChunk>)>,
+    pub selections: Vec<(u64, Vec<u64>)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Debug for InitialLiveData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InitialLiveData")
+            .field("instances", &self.model.instance_count())
+            .field("terrain_packets", &self.terrain.len())
+            .finish()
+    }
+}
+
+/// Placeholder for `wasm32` where `InitialModel` is not emitted.
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug)]
+pub struct InitialLiveData;
+
 #[derive(Debug)]
 pub enum LiveEvent {
     /// Join progress, for the joining dialog: a step starting.
     Stage(JoinStage),
     /// The matchmaker is still preparing the server: (attempt, its message).
     Waiting(u32, String),
+    /// Live join counters from the background model builder.
+    InitialProgress { instances: usize, batches: usize },
+    /// Complete initial place snapshot built on the background worker.
+    InitialModel(Box<InitialLiveData>),
     Batch(Vec<RepOp>),
     Ready,
     Identity(u64),
@@ -142,7 +167,6 @@ pub(crate) enum LiveEdit {
         props: Vec<(String, PropValue)>,
     },
     Delete(u64),
-    DestroyInstances(Vec<u64>),
     ChangeAttribute {
         id: u64,
         name: String,
@@ -165,7 +189,6 @@ impl LiveEdit {
                 props.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
             ),
             LiveEdit::Delete(id) => format!("delete {id:#x}"),
-            LiveEdit::DestroyInstances(ids) => format!("destroy {} instance(s)", ids.len()),
             LiveEdit::ChangeAttribute { id, name, .. } => format!("set attribute {name} on {id:#x}"),
             LiveEdit::Reparent { id, parent } => format!("move {id:#x} under {parent:#x}"),
         }
@@ -185,16 +208,40 @@ impl LiveSession {
         Self::connect_as(universe, place, None)
     }
 
+    /// Connect for the editor UI: builds the initial `LiveModel` and runs
+    /// property sharing on a background worker thread, emitting lightweight
+    /// `InitialProgress` ticks and a single `InitialModel` before `Ready`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn connect_for_editor(universe: u64, place: u64) -> Result<Self> {
+        Self::connect_inner(universe, place, None, true)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn connect_for_editor(universe: u64, place: u64) -> Result<Self> {
+        Self::connect(universe, place)
+    }
+
     /// [`LiveSession::connect`] as a saved account (account switching's
     /// `roblox-account-<id>` keyring entry) instead of the active session.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn connect_as(universe: u64, place: u64, account: Option<u64>) -> Result<Self> {
+        Self::connect_inner(universe, place, account, false)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn connect_inner(
+        universe: u64,
+        place: u64,
+        account: Option<u64>,
+        build_in_background: bool,
+    ) -> Result<Self> {
         if universe == 0 || place == 0 {
             return Err(NetError::Other("A universe and place are required".into()));
         }
-        // Generous event queue capacity prevents Play Solo pauses from stalling
-        // incoming QUIC replication streams while still bounding memory.
-        let (tx, events) = mpsc::sync_channel(256);
+        // Generous event queue capacity prevents large initial joins (500k+
+        // instances) and Play Solo pauses from stalling incoming QUIC streams
+        // while still bounding memory.
+        let (tx, events) = mpsc::sync_channel(4096);
         // Unbounded: every queued edit must reach the worker in order (a
         // dropped one leaves the server half-edited); the worker paces them.
         let (commands, command_rx) = mpsc::channel();
@@ -212,6 +259,7 @@ impl LiveSession {
                     universe,
                     place,
                     account,
+                    build_in_background,
                     &tx,
                     worker_cancel.clone(),
                     command_rx,
@@ -292,9 +340,6 @@ impl LiveSession {
     pub fn send_delete(&self, id: u64) -> Result<()> {
         self.send_edit(LiveEdit::Delete(id))
     }
-    pub fn send_destroy_instances(&self, ids: Vec<u64>) -> Result<()> {
-        self.send_edit(LiveEdit::DestroyInstances(ids))
-    }
     pub fn send_change_attribute(&self, id: u64, name: String, value_bytes: Vec<u8>) -> Result<()> {
         self.send_edit(LiveEdit::ChangeAttribute {
             id,
@@ -331,6 +376,7 @@ fn prepare_and_run(
     universe: u64,
     place: u64,
     account: Option<u64>,
+    build_in_background: bool,
     tx: &mpsc::SyncSender<LiveEvent>,
     cancel: Arc<AtomicBool>,
     commands: mpsc::Receiver<LiveEdit>,
@@ -422,8 +468,14 @@ fn prepare_and_run(
         .build()
         .map_err(|_| NetError::Other("Could not start Team Create network runtime".into()))?;
     runtime
-        .block_on(run(place, targets, opening, tx.clone(), cancel, commands, next_id, rtt_ms, session.profile.id))
+        .block_on(run(place, targets, opening, build_in_background, tx.clone(), cancel, commands, next_id, rtt_ms, session.profile.id))
         .map_err(|_| NetError::Other("The Team Create network session failed".into()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) enum BuilderMsg {
+    Ops(Vec<RepOp>),
+    Finish(mpsc::SyncSender<()>),
 }
 
 #[derive(Default)]
@@ -438,6 +490,8 @@ pub(crate) struct InitialState {
     pub(crate) streamed_since_quota: usize,
     pub(crate) last_batch: Option<Instant>,
     pub(crate) delivering: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) builder: Option<mpsc::Sender<BuilderMsg>>,
 }
 
 impl InitialState {
@@ -452,6 +506,106 @@ impl InitialState {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn emit_blocking(tx: &mpsc::SyncSender<LiveEvent>, cancel: &AtomicBool, mut event: LiveEvent) -> bool {
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        match tx.try_send(event) {
+            Ok(()) => return true,
+            Err(mpsc::TrySendError::Disconnected(_)) => return false,
+            Err(mpsc::TrySendError::Full(value)) => event = value,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_initial_builder(
+    tx: mpsc::SyncSender<LiveEvent>,
+    cancel: Arc<AtomicBool>,
+) -> mpsc::Sender<BuilderMsg> {
+    let (btx, brx) = mpsc::channel::<BuilderMsg>();
+    let _ = std::thread::Builder::new()
+        .name("rustudio-tc-builder".into())
+        .spawn(move || {
+            let mut model = crate::model::LiveModel::new();
+            let mut terrain: Vec<(u64, Vec<crate::replicator::TerrainChunk>)> = Vec::new();
+            let mut selections: rustc_hash::FxHashMap<u64, Vec<u64>> = Default::default();
+            let mut batches: usize = 0;
+            let mut last_progress = Instant::now();
+            while let Ok(msg) = brx.recv() {
+                match msg {
+                    BuilderMsg::Ops(ops) => {
+                        if cancel.load(Ordering::Acquire) {
+                            return;
+                        }
+                        batches += (ops.len() + BATCH_SIZE - 1) / BATCH_SIZE;
+                        for op in ops {
+                            match op {
+                                RepOp::Terrain { id, chunks } => {
+                                    terrain.push((id, chunks));
+                                }
+                                RepOp::Event { id, name, args }
+                                    if name == "Player.CloudEditSelectionChanged" =>
+                                {
+                                    if let Some(PropValue::Array(values)) = args.first() {
+                                        let sel = values
+                                            .iter()
+                                            .filter_map(|v| match v {
+                                                PropValue::Ref(Some(r)) => Some(*r),
+                                                _ => None,
+                                            })
+                                            .take(512)
+                                            .collect();
+                                        selections.insert(id, sel);
+                                    }
+                                }
+                                other => {
+                                    model.apply_prepared(crate::model::prepare(other));
+                                }
+                            }
+                        }
+                        if last_progress.elapsed() >= Duration::from_millis(40) {
+                            let _ = tx.try_send(LiveEvent::InitialProgress {
+                                instances: model.instance_count(),
+                                batches,
+                            });
+                            last_progress = Instant::now();
+                        }
+                    }
+                    BuilderMsg::Finish(done_tx) => {
+                        if cancel.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let _ = tx.try_send(LiveEvent::InitialProgress {
+                            instances: model.instance_count(),
+                            batches,
+                        });
+                        if model.dom_mut().share_properties() >= 10_000 {
+                            rustudio_core::heap::trim();
+                        }
+                        let init = InitialLiveData {
+                            model,
+                            terrain,
+                            selections: selections.into_iter().collect(),
+                        };
+                        if !emit_blocking(&tx, &cancel, LiveEvent::InitialModel(Box::new(init))) {
+                            return;
+                        }
+                        if !emit_blocking(&tx, &cancel, LiveEvent::Ready) {
+                            return;
+                        }
+                        let _ = done_tx.send(());
+                        return;
+                    }
+                }
+            }
+        });
+    btx
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 async fn emit(tx: &mpsc::SyncSender<LiveEvent>, cancel: &AtomicBool, mut event: LiveEvent) -> bool {
     loop {
         if cancel.load(Ordering::Acquire) {
@@ -462,31 +616,126 @@ async fn emit(tx: &mpsc::SyncSender<LiveEvent>, cancel: &AtomicBool, mut event: 
             Err(mpsc::TrySendError::Disconnected(_)) => return false,
             Err(mpsc::TrySendError::Full(value)) => event = value,
         }
-        // Yield so QUIC keeps servicing ACKs while the UI catches up.
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        // Yield briefly so QUIC keeps servicing ACKs while the UI catches up.
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
 }
 
+/// Buffered reader for length-prefixed RTCIO frames over a QUIC `RecvStream`.
+/// Pulling 64 KiB chunks eliminates per-frame `read_exact` overhead and lets
+/// `receive_lane` coalesce bursty micro-frames (1–2 instances each) into full
+/// `BATCH_SIZE` batches without adding any idle latency.
 #[cfg(not(target_arch = "wasm32"))]
-async fn read_frame(stream: &mut quinn::RecvStream) -> Result<Vec<u8>> {
-    let mut length = [0; 4];
-    stream
-        .read_exact(&mut length)
-        .await
-        .map_err(|e| NetError::Other(format!("The replication stream ended: {e}")))?;
-    let word = u32::from_be_bytes(length);
-    let size = (word & 0x7fff_ffff) as usize;
-    if word & 0x8000_0000 == 0 || size > MAX_FRAME_SIZE {
-        return Err(NetError::Other(
-            "The server sent an unsupported replication frame".into(),
-        ));
+struct FrameReader {
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FrameReader {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(64 * 1024),
+            pos: 0,
+        }
     }
-    let mut frame = vec![0; size];
-    stream
-        .read_exact(&mut frame)
-        .await
-        .map_err(|_| NetError::Other("The replication stream ended during a frame".into()))?;
-    Ok(frame)
+
+    fn buffered(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+
+    fn compact_if_needed(&mut self) {
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        } else if self.pos >= 64 * 1024 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+    }
+
+    /// Returns `true` when at least one complete frame is already buffered in memory.
+    fn has_complete_frame(&self) -> bool {
+        if self.buffered() < 4 {
+            return false;
+        }
+        let word = u32::from_be_bytes([
+            self.buf[self.pos],
+            self.buf[self.pos + 1],
+            self.buf[self.pos + 2],
+            self.buf[self.pos + 3],
+        ]);
+        let size = (word & 0x7fff_ffff) as usize;
+        if word & 0x8000_0000 == 0 || size > MAX_FRAME_SIZE {
+            return true; // Let `next_frame` return the framing error.
+        }
+        self.buffered() >= 4 + size
+    }
+
+    fn pop_buffered_frame(&mut self) -> Option<Result<Vec<u8>>> {
+        if self.buffered() < 4 {
+            return None;
+        }
+        let word = u32::from_be_bytes([
+            self.buf[self.pos],
+            self.buf[self.pos + 1],
+            self.buf[self.pos + 2],
+            self.buf[self.pos + 3],
+        ]);
+        let size = (word & 0x7fff_ffff) as usize;
+        if word & 0x8000_0000 == 0 || size > MAX_FRAME_SIZE {
+            return Some(Err(NetError::Other(
+                "The server sent an unsupported replication frame".into(),
+            )));
+        }
+        if self.buffered() < 4 + size {
+            return None;
+        }
+        let start = self.pos + 4;
+        let end = start + size;
+        let frame = self.buf[start..end].to_vec();
+        self.pos = end;
+        self.compact_if_needed();
+        Some(Ok(frame))
+    }
+
+    async fn next_frame(&mut self, stream: &mut quinn::RecvStream) -> Result<Vec<u8>> {
+        let mut scratch = [0u8; 64 * 1024];
+        loop {
+            if let Some(res) = self.pop_buffered_frame() {
+                return res;
+            }
+            if self.pos > 0 && self.buffered() > 0 && self.pos >= 32 * 1024 {
+                self.buf.drain(..self.pos);
+                self.pos = 0;
+            }
+            match stream.read(&mut scratch).await {
+                Ok(Some(n)) => {
+                    self.buf.extend_from_slice(&scratch[..n]);
+                }
+                Ok(None) => {
+                    return Err(NetError::Other(if self.buffered() > 0 {
+                        "The replication stream ended during a frame".into()
+                    } else {
+                        "The replication stream ended: stream finished".into()
+                    }));
+                }
+                Err(e) => {
+                    return Err(NetError::Other(format!("The replication stream ended: {e}")));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn sync_received_shared(decoder: &mut crate::replicator::Decoder, known: &Mutex<crate::writer::SharedSent>) {
+    if !decoder.has_new_shared() {
+        return;
+    }
+    let mut guard = known.lock().unwrap();
+    for hash in decoder.drain_new_shared() {
+        guard.insert(hash);
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -497,15 +746,20 @@ async fn receive_lane(
     cancel: Arc<AtomicBool>,
     seen_sync: Arc<AtomicBool>,
     initial: Arc<Mutex<InitialState>>,
+    ready_done: Arc<AtomicBool>,
     lane_ended: Arc<AtomicBool>,
     shared_schema: Arc<Mutex<Option<Schema>>>,
+    shared_known: Arc<Mutex<crate::writer::SharedSent>>,
     next_id: Arc<AtomicU64>,
+    ping_back_tx: tokio::sync::mpsc::UnboundedSender<crate::replicator::PingData>,
 ) {
     let Some((channel, tag)) = rtcio::read_header(&mut stream).await else {
         return;
     };
     let primary = channel == CH_REPLICATION && tag == lane_tag(1);
     let mut decoder = Decoder::new();
+    let mut reader = FrameReader::new();
+    let mut pending: Vec<RepOp> = Vec::with_capacity(BATCH_SIZE);
     let mut schema_frame = Vec::new();
     let mut warned_terrain = false;
     let mut capture = if primary {
@@ -548,10 +802,13 @@ async fn receive_lane(
         })
     };
     loop {
-        let frame = match read_frame(&mut stream).await {
+        let frame = match reader.next_frame(&mut stream).await {
             Ok(frame) => frame,
             Err(error) => {
                 if primary {
+                    if !pending.is_empty() {
+                        let _ = emit(&tx, &cancel, LiveEvent::Batch(std::mem::take(&mut pending))).await;
+                    }
                     emit(&tx, &cancel, LiveEvent::Disconnected(error.to_string())).await;
                     lane_ended.store(true, Ordering::Release);
                 }
@@ -622,6 +879,9 @@ async fn receive_lane(
         }
         let errors = decoder.errors.len();
         let ops = decoder.decode_frame(frame[0], &frame[1..]);
+        if decoder.has_new_shared() {
+            sync_received_shared(&mut decoder, &shared_known);
+        }
         if !decoder.skipped.is_empty() {
             let kinds: Vec<String> = decoder.skipped.drain(..).map(|k| format!("{k:#04x}")).collect();
             let saved = save_unknown_frame(&schema_frame, &frame, &kinds.join("-"));
@@ -644,7 +904,15 @@ async fn receive_lane(
         }
         if decoder.errors.len() != errors {
             if frame[0] == packet_id::TERRAIN {
-                initial.lock().unwrap().delivering = false;
+                if !pending.is_empty() && !reader.has_complete_frame() {
+                    let _ = emit(
+                        &tx,
+                        &cancel,
+                        LiveEvent::Batch(std::mem::replace(&mut pending, Vec::with_capacity(BATCH_SIZE))),
+                    )
+                    .await;
+                }
+                initial.lock().unwrap().delivering = !pending.is_empty();
                 if !warned_terrain {
                     let error = decoder.errors.last().unwrap();
                     log::warn!("Team Create skipped an unreadable terrain packet (place={place}): {error}");
@@ -676,7 +944,15 @@ async fn receive_lane(
                 )
                 .await;
                 decoder.errors.truncate(errors);
-                initial.lock().unwrap().delivering = false;
+                if !pending.is_empty() && !reader.has_complete_frame() {
+                    let _ = emit(
+                        &tx,
+                        &cancel,
+                        LiveEvent::Batch(std::mem::replace(&mut pending, Vec::with_capacity(BATCH_SIZE))),
+                    )
+                    .await;
+                }
+                initial.lock().unwrap().delivering = !pending.is_empty();
                 continue;
             }
             if let Some(error) = decoder.errors.last() {
@@ -716,9 +992,15 @@ async fn receive_lane(
         if frame[0] == packet_id::NEW_SCHEMA {
             *shared_schema.lock().unwrap() = decoder.schema.clone();
         }
+        for op in &ops {
+            if let RepOp::Ping(ping) = op {
+                let _ = ping_back_tx.send(*ping);
+            }
+        }
         reserve_seen_ids(&next_id, &ops);
-        let instances = ops.iter().any(|op| matches!(op, RepOp::NewInstance { .. }));
-        {
+        let new_instances = ops.iter().filter(|op| matches!(op, RepOp::NewInstance { .. })).count();
+        let instances = new_instances > 0;
+        let remaining_ops = {
             let mut state = initial.lock().unwrap();
             if state.local_player.is_none() {
                 state.local_player = ops.iter().find_map(|op| match op {
@@ -729,11 +1011,38 @@ async fn receive_lane(
                     _ => None,
                 });
             }
+            state.schema |= decoder.schema.is_some();
+            state.marker |= frame[0] == packet_id::MARKER;
+            if instances || (decoder.initial_data_complete && !state.initial_data_complete) {
+                state.last_batch = Some(Instant::now());
+            }
+            if new_instances > 0 && state.streaming && state.initial_data_complete {
+                state.streamed_since_quota = state.streamed_since_quota.saturating_add(new_instances);
+            }
+            state.instances |= instances;
+            state.initial_data_complete = decoder.initial_data_complete;
+            if let Some(btx) = state.builder.as_ref() {
+                if !ops.is_empty() {
+                    let _ = btx.send(BuilderMsg::Ops(ops));
+                }
+                state.delivering = false;
+                None
+            } else {
+                Some(ops)
+            }
+        };
+        let Some(ops) = remaining_ops else {
+            continue;
+        };
+        while !ready_done.load(Ordering::Acquire) {
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        let mut pending = Vec::with_capacity(BATCH_SIZE);
         for op in ops {
             pending.push(op);
-            if pending.len() == BATCH_SIZE {
+            if pending.len() >= BATCH_SIZE {
                 if !emit(
                     &tx,
                     &cancel,
@@ -748,21 +1057,25 @@ async fn receive_lane(
                 }
             }
         }
-        if !pending.is_empty() && !emit(&tx, &cancel, LiveEvent::Batch(pending)).await {
+        // Coalesce bursty micro-frames (often 1–2 instances per QUIC frame) that
+        // are already sitting in our 64 KiB read buffer, and flush immediately
+        // as soon as the buffer is caught up or a join boundary arrives.
+        let flush_now = !pending.is_empty()
+            && (!reader.has_complete_frame() || frame[0] == packet_id::MARKER);
+        if flush_now
+            && !emit(
+                &tx,
+                &cancel,
+                LiveEvent::Batch(std::mem::replace(
+                    &mut pending,
+                    Vec::with_capacity(BATCH_SIZE),
+                )),
+            )
+            .await
+        {
             return;
         }
-        let mut state = initial.lock().unwrap();
-        state.schema |= decoder.schema.is_some();
-        state.marker |= frame[0] == packet_id::MARKER;
-        if instances || (decoder.initial_data_complete && !state.initial_data_complete) {
-            state.last_batch = Some(Instant::now());
-        }
-        if instances && state.streaming && state.initial_data_complete {
-            state.streamed_since_quota += 1;
-        }
-        state.instances |= instances;
-        state.initial_data_complete = decoder.initial_data_complete;
-        state.delivering = false;
+        initial.lock().unwrap().delivering = !pending.is_empty();
     }
 }
 
@@ -804,6 +1117,7 @@ async fn run(
     place: u64,
     targets: Vec<QuicTarget>,
     opening: Vec<Vec<u8>>,
+    build_in_background: bool,
     tx: mpsc::SyncSender<LiveEvent>,
     cancel: Arc<AtomicBool>,
     commands: mpsc::Receiver<LiveEdit>,
@@ -852,9 +1166,17 @@ async fn run(
         return Ok(());
     }
     let shared_schema = Arc::new(Mutex::new(None::<Schema>));
+    let shared_known = Arc::new(Mutex::new(crate::writer::SharedSent::default()));
     let seen_sync = Arc::new(AtomicBool::new(false));
     let lane_ended = Arc::new(AtomicBool::new(false));
-    let initial = Arc::new(Mutex::new(InitialState { local_user, ..InitialState::default() }));
+    let builder = build_in_background.then(|| spawn_initial_builder(tx.clone(), cancel.clone()));
+    let ready_done = Arc::new(AtomicBool::new(!build_in_background));
+    let initial = Arc::new(Mutex::new(InitialState {
+        local_user,
+        builder,
+        ..InitialState::default()
+    }));
+    let mut finish_rx: Option<mpsc::Receiver<()>> = None;
     let mut held_lanes = vec![rtcio::open_lane(&connection, CH_REPLICATION, lane_tag(0)).await?];
     let mut replication = rtcio::open_lane(&connection, CH_REPLICATION, lane_tag(1)).await?;
     for seq in [2, 4, 7, 8, 9, 10, 12, 13] {
@@ -890,26 +1212,66 @@ async fn run(
     let mut ready = false;
     let mut sent_stream_request = false;
     let mut rejected_document_edit = false;
-    let mut gate = EditGate::default();
+    let mut gate = EditGate::with_shared(shared_known.clone());
     // The last edits written, logged if the server ends the session, so a
     // reset ("Error while receiving data") can be traced to an item.
     let mut recent: std::collections::VecDeque<(Instant, String)> = Default::default();
     let mut dgram_capture = std::env::var("RUSTUDIO_TC_LANES_OUT").ok().and_then(|dir| {
         std::fs::File::create(std::path::Path::new(&dir).join("datagrams.bin")).ok()
     });
+    let (ping_back_tx, mut ping_back_rx) =
+        tokio::sync::mpsc::unbounded_channel::<crate::replicator::PingData>();
+    let mut dgram_ping_seq: u64 = 1;
+    let mut dgram_ping_backs: u64 = 0;
+    let mut reliable_ping_backs: u64 = 0;
+    let mut dgram_closed = false;
     loop {
         tokio::select! {
-            dgram = connection.read_datagram() => {
-                if let (Ok(d), Some(f)) = (&dgram, dgram_capture.as_mut()) {
-                    use std::io::Write;
-                    let _ = f.write_all(&rtcio::frame(d));
+            dgram = connection.read_datagram(), if !dgram_closed => {
+                match dgram {
+                    Ok(d) => {
+                        if let Some(f) = dgram_capture.as_mut() {
+                            use std::io::Write;
+                            let _ = f.write_all(&rtcio::frame(&d));
+                        }
+                        if let Some((_lane, _seq, payload)) = rtcio::split_datagram(&d) {
+                            if let Some(ping) = crate::replicator::decode_ping_packet(payload, true) {
+                                let body = crate::writer::ping_back(&ping);
+                                let wire = rtcio::datagram(rtcio::DATAGRAM_LANE_REP_PING, dgram_ping_seq, &body);
+                                dgram_ping_seq = dgram_ping_seq.wrapping_add(1);
+                                if connection.send_datagram(wire.into()).is_ok() {
+                                    dgram_ping_backs += 1;
+                                    if dgram_ping_backs == 1 {
+                                        log::info!(
+                                            "Team Create: answered server datagram PingItem (place={place}, ts={})",
+                                            ping.ts
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        dgram_capture = None;
+                        dgram_closed = true;
+                    }
                 }
-                if dgram.is_err() { dgram_capture = None; }
+            }
+            Some(ping) = ping_back_rx.recv() => {
+                let body = crate::writer::ping_back(&ping);
+                rtcio::send(&mut replication, &body).await?;
+                reliable_ping_backs += 1;
+                if reliable_ping_backs == 1 {
+                    log::info!(
+                        "Team Create: answered server reliable PingItem (place={place}, ts={})",
+                        ping.ts
+                    );
+                }
             }
             incoming = connection.accept_uni() => {
                 match incoming {
                     Ok(stream) => {
-                        tokio::spawn(receive_lane(place, stream, tx.clone(), cancel.clone(), seen_sync.clone(), initial.clone(), lane_ended.clone(), shared_schema.clone(), next_id.clone()));
+                        tokio::spawn(receive_lane(place, stream, tx.clone(), cancel.clone(), seen_sync.clone(), initial.clone(), ready_done.clone(), lane_ended.clone(), shared_schema.clone(), shared_known.clone(), next_id.clone(), ping_back_tx.clone()));
                     }
                     Err(_) => {
                         emit(&tx, &cancel, LiveEvent::Disconnected("The Team Create connection ended".into())).await;
@@ -944,19 +1306,20 @@ async fn run(
                     }
                     sent_stream_request = true;
                 }
-                // Dynamically replenish 0x1c StreamQuotaItem as streamed batches arrive
-                // so places with >10,000 streamed instances never stall.
-                let need_quota = {
+                // Dynamically replenish 0x1c StreamQuotaItem based on actual streamed
+                // instances so places with >10,000 streamed instances never stall.
+                let quota_delta = {
                     let mut state = initial.lock().unwrap();
-                    if sent_stream_request && state.streaming && state.streamed_since_quota >= 64 {
-                        state.streamed_since_quota = 0;
-                        true
+                    if sent_stream_request && state.streaming && state.streamed_since_quota >= 2_000 {
+                        let delta = state.streamed_since_quota.min(i32::MAX as usize) as i32;
+                        state.streamed_since_quota -= delta as usize;
+                        delta
                     } else {
-                        false
+                        0
                     }
                 };
-                if need_quota {
-                    let _ = rtcio::send(&mut replication, &crate::writer::stream_quota(4_000, i16::MAX)).await;
+                if quota_delta > 0 {
+                    let _ = rtcio::send(&mut replication, &crate::writer::stream_quota(quota_delta, i16::MAX)).await;
                 }
                 // Publish QUIC's measured RTT for the UI status indicator.
                 rtt_ms.store(
@@ -1004,18 +1367,48 @@ async fn run(
                     if control_started { rtcio::send(&mut replication, &REP_CONTROL).await?; }
                     last_ping = Instant::now();
                 }
-                let can_finish = !ready && initial.lock().unwrap().can_finish(Instant::now());
+                if let Some(rx) = finish_rx.as_ref() {
+                    match rx.try_recv() {
+                        Ok(()) => {
+                            finish_rx = None;
+                            ready_done.store(true, Ordering::Release);
+                            ready = true;
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            finish_rx = None;
+                            ready_done.store(true, Ordering::Release);
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {}
+                    }
+                }
+                let can_finish = !ready && finish_rx.is_none() && initial.lock().unwrap().can_finish(Instant::now());
                 if can_finish {
-                    if !emit(&tx, &cancel, LiveEvent::Ready).await { break; }
-                    ready = true;
+                    let btx = initial.lock().unwrap().builder.take();
+                    if let Some(btx) = btx {
+                        let (done_tx, done_rx) = mpsc::sync_channel(1);
+                        if btx.send(BuilderMsg::Finish(done_tx)).is_ok() {
+                            finish_rx = Some(done_rx);
+                        } else {
+                            ready_done.store(true, Ordering::Release);
+                            break;
+                        }
+                    } else {
+                        if !emit(&tx, &cancel, LiveEvent::Ready).await { break; }
+                        ready = true;
+                    }
                 }
             }
         }
     }
-    if !cancel.load(Ordering::Acquire) && !recent.is_empty() {
-        log::warn!("Team Create session ended (place={place}); the last {} edit(s) written, oldest first:", recent.len());
-        for (at, what) in &recent {
-            log::warn!("  {:.1} s before the end: {what}", at.elapsed().as_secs_f32());
+    if !cancel.load(Ordering::Acquire) {
+        log::info!(
+            "Team Create session ended (place={place}, ping_backs: dgram={dgram_ping_backs}, reliable={reliable_ping_backs})"
+        );
+        if !recent.is_empty() {
+            log::warn!("Team Create session ended (place={place}); the last {} edit(s) written, oldest first:", recent.len());
+            for (at, what) in &recent {
+                log::warn!("  {:.1} s before the end: {what}", at.elapsed().as_secs_f32());
+            }
         }
     }
     connection.close(0u32.into(), b"editor closed session");
@@ -1042,11 +1435,20 @@ pub(crate) enum Outcome {
 #[derive(Default)]
 pub(crate) struct EditGate {
     failed: std::collections::HashSet<u64>,
-    /// Shared strings (script Source) already sent on this connection.
-    shared: crate::writer::SharedSent,
+    /// Shared strings (script Source, Tags, etc.) already received from or sent
+    /// to the server on this connection.
+    shared: Arc<Mutex<crate::writer::SharedSent>>,
 }
 
 impl EditGate {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn with_shared(shared: Arc<Mutex<crate::writer::SharedSent>>) -> Self {
+        Self {
+            failed: std::collections::HashSet::new(),
+            shared,
+        }
+    }
+
     pub(crate) fn encode(&mut self, schema: Option<&Schema>, edit: LiveEdit) -> Vec<Outcome> {
         let Some(schema) = schema else {
             let error = "The live schema is not ready".to_string();
@@ -1060,13 +1462,6 @@ impl EditGate {
                 | LiveEdit::ChangeAttribute { id, .. } => {
                     self.failed.insert(id);
                     Outcome::Failed { id, error }
-                }
-                LiveEdit::DestroyInstances(ids) => {
-                    let first = ids.first().copied().unwrap_or(0);
-                    for id in ids {
-                        self.failed.insert(id);
-                    }
-                    Outcome::Failed { id: first, error }
                 }
             }];
         };
@@ -1083,7 +1478,8 @@ impl EditGate {
                 if self.failed.contains(&id) || failed_ref(&self.failed, &value) {
                     return vec![Outcome::Failed { id, error: format!("{class}.{name} refers to an instance that was not created on the server") }];
                 }
-                vec![match crate::writer::property_with(schema, id, &class, &name, &value, &mut self.shared) {
+                let mut shared = self.shared.lock().unwrap();
+                vec![match crate::writer::property_with(schema, id, &class, &name, &value, &mut shared) {
                     Ok(frame) => Outcome::Frame(frame),
                     Err(error) if document => Outcome::Failed { id, error },
                     Err(error) => Outcome::Notice(error),
@@ -1102,7 +1498,8 @@ impl EditGate {
                     }
                     keep
                 });
-                match crate::writer::create_partial_with(schema, id, &class, parent, &props, &mut self.shared) {
+                let mut shared = self.shared.lock().unwrap();
+                match crate::writer::create_partial_with(schema, id, &class, parent, &props, &mut shared) {
                     Ok((frame, skipped)) => {
                         out.extend(skipped.into_iter().map(|(name, reason)| Outcome::Skipped { id, name, reason }));
                         out.insert(0, Outcome::Frame(frame));
@@ -1117,17 +1514,6 @@ impl EditGate {
             // Never created there: nothing to delete.
             LiveEdit::Delete(id) if self.failed.contains(&id) => Vec::new(),
             LiveEdit::Delete(id) => vec![Outcome::Frame(crate::writer::delete(id))],
-            LiveEdit::DestroyInstances(ids) => {
-                let valid: Vec<u64> = ids
-                    .into_iter()
-                    .filter(|id| !self.failed.contains(id))
-                    .collect();
-                if valid.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![Outcome::Frame(crate::writer::destroy_instances(&valid))]
-                }
-            }
             LiveEdit::ChangeAttribute { id, name, value_bytes } => {
                 if self.failed.contains(&id) {
                     return vec![Outcome::Failed {
@@ -1294,6 +1680,151 @@ mod tests {
         state.last_batch = Some(finished_at);
         assert!(!state.can_finish(finished_at));
         assert!(state.can_finish(finished_at + QUIET_PERIOD));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn background_initial_builder_emits_populated_model_before_ready() {
+        let (tx, rx) = mpsc::sync_channel(16);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let btx = spawn_initial_builder(tx, cancel);
+        btx.send(BuilderMsg::Ops(vec![
+            RepOp::NewInstance {
+                id: 1,
+                class: "DataModel".into(),
+                parent: None,
+                props: vec![],
+            },
+            RepOp::NewInstance {
+                id: 2,
+                class: "Workspace".into(),
+                parent: Some(1),
+                props: vec![],
+            },
+            RepOp::NewInstance {
+                id: 3,
+                class: "Part".into(),
+                parent: Some(2),
+                props: vec![("Name".into(), PropValue::String("Block".into()))],
+            },
+            RepOp::Event {
+                id: 10,
+                name: "Player.CloudEditSelectionChanged".into(),
+                args: vec![PropValue::Array(vec![PropValue::Ref(Some(3))])],
+            },
+        ]))
+        .unwrap();
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        btx.send(BuilderMsg::Finish(done_tx)).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let events: Vec<LiveEvent> = rx.try_iter().collect();
+        let model_idx = events
+            .iter()
+            .position(|e| matches!(e, LiveEvent::InitialModel(_)))
+            .expect("InitialModel emitted");
+        let ready_idx = events
+            .iter()
+            .position(|e| matches!(e, LiveEvent::Ready))
+            .expect("Ready emitted");
+        assert!(model_idx < ready_idx, "InitialModel must precede Ready");
+        let LiveEvent::InitialModel(init) = &events[model_idx] else { unreachable!() };
+        assert_eq!(init.model.instance_count(), 3);
+        assert_eq!(init.selections, vec![(10, vec![3])]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn edit_gate_deduplicates_shared_strings_received_from_server() {
+        let s = schema();
+        let src = "print('hello from replicated script')\n".repeat(12);
+        let initial_frame = crate::writer::create(
+            &s,
+            10,
+            "ModuleScript",
+            1,
+            &[
+                ("Name".into(), PropValue::String("Orig".into())),
+                ("Source".into(), PropValue::String(src.clone())),
+            ],
+        )
+        .unwrap();
+        let mut dec = Decoder::new();
+        dec.schema = Some(s.clone());
+        let _ = dec.decode_frame(initial_frame[0], &initial_frame[1..]);
+        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+        assert!(!dec.shared.is_empty());
+
+        let shared_known = Arc::new(Mutex::new(crate::writer::SharedSent::default()));
+        sync_received_shared(&mut dec, &shared_known);
+
+        let mut gate = EditGate::with_shared(shared_known);
+        let out = gate.encode(
+            Some(&s),
+            create(
+                11,
+                "ModuleScript",
+                1,
+                vec![
+                    ("Name", PropValue::String("Copy".into())),
+                    ("Source", PropValue::String(src.clone())),
+                ],
+            ),
+        );
+        let Outcome::Frame(copy_frame) = &out[0] else {
+            panic!("expected Frame, got {out:?}");
+        };
+        assert!(
+            copy_frame.len() + 100 < initial_frame.len(),
+            "copy frame ({}) should omit already-replicated inline shared bytes (initial {})",
+            copy_frame.len(),
+            initial_frame.len()
+        );
+        let ops = dec.decode_frame(copy_frame[0], &copy_frame[1..]);
+        assert!(dec.errors.is_empty(), "decode errors: {:?}", dec.errors);
+        match &ops[0] {
+            RepOp::NewInstance { id: 11, props, .. } => {
+                assert!(
+                    props.iter().any(|(n, v)| n == "Source"
+                        && match v {
+                            PropValue::String(t) => t == &src,
+                            PropValue::CachedSharedString { bytes, .. }
+                            | PropValue::SharedString(bytes) => bytes.as_slice() == src.as_bytes(),
+                            _ => false,
+                        }),
+                    "decoded copy should resolve Source from shared table: {props:?}"
+                );
+            }
+            other => panic!("expected NewInstance, got {other:?}"),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn frame_reader_splits_coalesced_frames_and_rejects_bad_header() {
+        let mut r = FrameReader::new();
+        r.buf.extend_from_slice(&rtcio::frame(&[0x83, 1, 2]));
+        r.buf.extend_from_slice(&rtcio::frame(&[0x83, 3, 4, 5]));
+        assert!(r.has_complete_frame());
+        assert_eq!(r.pop_buffered_frame().unwrap().unwrap(), vec![0x83, 1, 2]);
+        assert!(r.has_complete_frame());
+        assert_eq!(r.pop_buffered_frame().unwrap().unwrap(), vec![0x83, 3, 4, 5]);
+        assert!(!r.has_complete_frame());
+        assert!(r.pop_buffered_frame().is_none());
+
+        // Partial frame waits cleanly until remaining bytes arrive.
+        let full = rtcio::frame(&[0x83, 9, 8, 7]);
+        r.buf.extend_from_slice(&full[..5]);
+        assert!(!r.has_complete_frame());
+        assert!(r.pop_buffered_frame().is_none());
+        r.buf.extend_from_slice(&full[5..]);
+        assert!(r.has_complete_frame());
+        assert_eq!(r.pop_buffered_frame().unwrap().unwrap(), vec![0x83, 9, 8, 7]);
+
+        // Unmarked length header (high bit clear) returns an error.
+        r.buf.extend_from_slice(&[0x00, 0x00, 0x00, 0x02, 0xaa, 0xbb]);
+        assert!(r.has_complete_frame());
+        assert!(r.pop_buffered_frame().unwrap().is_err());
     }
 }
 

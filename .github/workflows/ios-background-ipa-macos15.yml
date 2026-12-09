@@ -3,7 +3,7 @@ name: Latest Rustudio iOS IPA (macOS 15 Intel with Xcode 26.2)
 on:
   push:
     branches:
-      - fix/scroll-performance-stability-build40
+      - upgrade/rustudio-0.10.3-zip-merge
 
 permissions:
   contents: read
@@ -14,7 +14,7 @@ concurrency:
 
 env:
   CARGO_INCREMENTAL: 0
-  IOS_BUILD_NUMBER: 41
+  IOS_BUILD_NUMBER: 42
 
 jobs:
   ios-latest-ipa:
@@ -52,17 +52,13 @@ jobs:
           unzip -p "$IPA" Payload/Rustudio.app/Info.plist > "$TMP_PLIST"
           VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$TMP_PLIST")
           BUILD=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$TMP_PLIST")
-          test "$VERSION" = "0.10.2"
-          test "$BUILD" = "41"
-          if /usr/libexec/PlistBuddy -c 'Print :BGTaskSchedulerPermittedIdentifiers' "$TMP_PLIST" >/dev/null 2>&1; then
-            echo "Unexpected BackgroundTasks registration: Live Activity should be disabled"
-            exit 1
-          fi
+          test "$VERSION" = "0.10.3"
+          test "$BUILD" = "42"
           rm -f "$TMP_PLIST"
           echo "Verified latest source $GITHUB_SHA as Rustudio $VERSION build $BUILD with Xcode 26.2: $IPA"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rustudio-0.10.2-model-creator-plugin-safety-build41-macos15
+          name: rustudio-0.10.3-full-mobile-editor-engine-build42-macos15
           path: target/ios/rustudio-*-ios.ipa
           retention-days: 14

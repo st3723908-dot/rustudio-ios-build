@@ -73,10 +73,20 @@ pub enum MobileAction {
     MultiSelectAdd,
     GridSnap,
     CycleSnapStep,
+    MoveIncrement,
+    RotateIncrement,
+    PartColor,
+    PartMaterial,
+    Collisions,
+    JoinSurfaces,
+    InsertPart,
     LocalSpace,
     Focus,
     ToggleFlyPad,
     // Quick editing actions
+    Copy,
+    Paste,
+    PasteInto,
     Duplicate,
     Delete,
     Anchor,
@@ -102,6 +112,7 @@ pub enum MobileAction {
     DrawerProfiler,
     DrawerController,
     // View / workflow / file
+    AvatarSettings,
     DeviceSimulator,
     ManagePlugins,
     ToggleGrid,
@@ -128,9 +139,19 @@ impl MobileAction {
         Self::MultiSelectAdd,
         Self::GridSnap,
         Self::CycleSnapStep,
+        Self::MoveIncrement,
+        Self::RotateIncrement,
+        Self::PartColor,
+        Self::PartMaterial,
+        Self::Collisions,
+        Self::JoinSurfaces,
+        Self::InsertPart,
         Self::LocalSpace,
         Self::Focus,
         Self::ToggleFlyPad,
+        Self::Copy,
+        Self::Paste,
+        Self::PasteInto,
         Self::Duplicate,
         Self::Delete,
         Self::Anchor,
@@ -154,6 +175,7 @@ impl MobileAction {
         Self::DrawerRigs,
         Self::DrawerProfiler,
         Self::DrawerController,
+        Self::AvatarSettings,
         Self::DeviceSimulator,
         Self::ManagePlugins,
         Self::ToggleGrid,
@@ -178,11 +200,21 @@ impl MobileAction {
             Self::ToolTransform => "Transform",
             Self::BoxSelect => "Box Select",
             Self::MultiSelectAdd => "Multi-Add",
-            Self::GridSnap => "Grid Snap",
+            Self::GridSnap => "Snap to Parts",
             Self::CycleSnapStep => "Snap Size",
+            Self::MoveIncrement => "Move Increment",
+            Self::RotateIncrement => "Rotate Increment",
+            Self::PartColor => "Part Color",
+            Self::PartMaterial => "Part Material",
+            Self::Collisions => "Collisions",
+            Self::JoinSurfaces => "Join Surfaces",
+            Self::InsertPart => "Insert Part",
             Self::LocalSpace => "Local Space",
             Self::Focus => "Focus",
             Self::ToggleFlyPad => "Fly Pad",
+            Self::Copy => "Copy",
+            Self::Paste => "Paste",
+            Self::PasteInto => "Paste Into",
             Self::Duplicate => "Duplicate",
             Self::Delete => "Delete",
             Self::Anchor => "Anchor",
@@ -206,6 +238,7 @@ impl MobileAction {
             Self::DrawerRigs => "Rig Builder",
             Self::DrawerProfiler => "MicroProfiler",
             Self::DrawerController => "Controller Emulator",
+            Self::AvatarSettings => "Avatar Settings",
             Self::DeviceSimulator => "Device Simulator",
             Self::ManagePlugins => "Manage Plugins",
             Self::ToggleGrid => "Floor Grid",
@@ -224,8 +257,16 @@ impl MobileAction {
             Self::MultiSelectAdd => "Multi",
             Self::GridSnap => "Snap",
             Self::CycleSnapStep => "Step",
+            Self::MoveIncrement => "Move Inc",
+            Self::RotateIncrement => "Rot Inc",
+            Self::PartColor => "Color",
+            Self::PartMaterial => "Mat",
+            Self::Collisions => "Collide",
+            Self::JoinSurfaces => "Join",
+            Self::InsertPart => "Part",
             Self::LocalSpace => "Local",
             Self::ToggleFlyPad => "Fly",
+            Self::PasteInto => "Into",
             Self::Duplicate => "Dupe",
             Self::Intersect => "Isect",
             Self::Separate => "Split",
@@ -242,6 +283,7 @@ impl MobileAction {
             Self::DrawerRigs => "Rigs",
             Self::DrawerProfiler => "Perf",
             Self::DrawerController => "Gamepad",
+            Self::AvatarSettings => "Avatar",
             Self::DeviceSimulator => "Device",
             Self::ManagePlugins => "Manage",
             Self::ToggleGrid => "Grid",
@@ -269,9 +311,19 @@ impl MobileAction {
             Self::MultiSelectAdd => "layers-union",
             Self::GridSnap => "magnet",
             Self::CycleSnapStep => "ruler-2",
+            Self::MoveIncrement => "ruler-2",
+            Self::RotateIncrement => "rotate-clockwise-2",
+            Self::PartColor => "palette",
+            Self::PartMaterial => "texture",
+            Self::Collisions => "shield",
+            Self::JoinSurfaces => "link",
+            Self::InsertPart => "cube",
             Self::LocalSpace => "cube",
             Self::Focus => "focus-2",
             Self::ToggleFlyPad => "device-gamepad-2",
+            Self::Copy => "copy",
+            Self::Paste => "clipboard",
+            Self::PasteInto => "clipboard-plus",
             Self::Duplicate => "copy",
             Self::Delete => "trash",
             Self::Anchor => "anchor",
@@ -295,6 +347,7 @@ impl MobileAction {
             Self::DrawerRigs => "user-plus",
             Self::DrawerProfiler => "activity",
             Self::DrawerController => "rs-virtual-controller",
+            Self::AvatarSettings => "user",
             Self::DeviceSimulator => "device-mobile",
             Self::ManagePlugins => "plug",
             Self::ToggleGrid => "grid-dots",
@@ -317,8 +370,18 @@ impl MobileAction {
             | Self::MultiSelectAdd
             | Self::GridSnap
             | Self::CycleSnapStep
+            | Self::MoveIncrement
+            | Self::RotateIncrement
+            | Self::PartColor
+            | Self::PartMaterial
+            | Self::Collisions
+            | Self::JoinSurfaces
+            | Self::InsertPart
             | Self::LocalSpace => "Tools",
-            Self::Duplicate
+            Self::Copy
+            | Self::Paste
+            | Self::PasteInto
+            | Self::Duplicate
             | Self::Delete
             | Self::Anchor
             | Self::Lock
@@ -347,6 +410,7 @@ impl MobileAction {
             Self::Focus | Self::ToggleFlyPad | Self::ToggleGrid => "Camera",
             Self::Menu
             | Self::Account
+            | Self::AvatarSettings
             | Self::DeviceSimulator
             | Self::ManagePlugins
             | Self::CustomizeUi
@@ -546,6 +610,88 @@ impl HudWidget {
     }
 }
 
+fn default_desktop_joy_placement() -> WidgetPlacement {
+    WidgetPlacement::new(AnchorH::Left, AnchorV::Bottom, 6.0, 8.0)
+}
+fn default_desktop_alt_placement() -> WidgetPlacement {
+    WidgetPlacement::new(AnchorH::Right, AnchorV::Bottom, 6.0, 8.0)
+}
+fn default_desktop_joy_radius() -> f32 {
+    50.0
+}
+fn default_desktop_joy_touch_pad() -> f32 {
+    16.0
+}
+fn default_desktop_alt_size() -> f32 {
+    42.0
+}
+fn default_desktop_gizmo_opacity() -> f32 {
+    0.86
+}
+
+/// Customizable placement, size, opacity, and behavior for the Desktop UI
+/// viewport Movement Gizmos (fly joystick + altitude rocker).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesktopFlyPadConfig {
+    #[serde(default = "default_desktop_joy_placement")]
+    pub joystick_placement: WidgetPlacement,
+    #[serde(default = "default_desktop_joy_radius")]
+    pub joystick_radius: f32,
+    #[serde(default = "default_desktop_joy_touch_pad")]
+    pub joystick_touch_pad: f32,
+    #[serde(default = "default_true")]
+    pub joystick_dynamic: bool,
+    #[serde(default = "default_desktop_gizmo_opacity")]
+    pub joystick_opacity: f32,
+    #[serde(default = "default_desktop_alt_placement")]
+    pub altitude_placement: WidgetPlacement,
+    #[serde(default = "default_desktop_alt_size")]
+    pub altitude_button_size: f32,
+    #[serde(default)]
+    pub altitude_horizontal: bool,
+    #[serde(default = "default_desktop_gizmo_opacity")]
+    pub altitude_opacity: f32,
+}
+
+impl Default for DesktopFlyPadConfig {
+    fn default() -> Self {
+        Self {
+            joystick_placement: default_desktop_joy_placement(),
+            joystick_radius: default_desktop_joy_radius(),
+            joystick_touch_pad: default_desktop_joy_touch_pad(),
+            joystick_dynamic: true,
+            joystick_opacity: default_desktop_gizmo_opacity(),
+            altitude_placement: default_desktop_alt_placement(),
+            altitude_button_size: default_desktop_alt_size(),
+            altitude_horizontal: false,
+            altitude_opacity: default_desktop_gizmo_opacity(),
+        }
+    }
+}
+
+impl DesktopFlyPadConfig {
+    pub fn sanitize(&mut self, clamped: &mut usize) {
+        sanitize_placement(&mut self.joystick_placement, clamped);
+        sanitize_placement(&mut self.altitude_placement, clamped);
+        self.joystick_radius = clamp_finite(self.joystick_radius, 24.0, 96.0, 50.0, clamped);
+        self.joystick_touch_pad = clamp_finite(self.joystick_touch_pad, 0.0, 120.0, 16.0, clamped);
+        self.joystick_opacity = clamp_finite(self.joystick_opacity, 0.25, 1.0, 0.86, clamped);
+        self.altitude_button_size = clamp_finite(self.altitude_button_size, 24.0, 84.0, 42.0, clamped);
+        self.altitude_opacity = clamp_finite(self.altitude_opacity, 0.25, 1.0, 0.86, clamped);
+    }
+
+    /// Swaps the joystick and altitude pad horizontal anchors (right-handed <-> left-handed).
+    pub fn swap_sides(&mut self) {
+        let flip = |a: AnchorH| match a {
+            AnchorH::Left => AnchorH::Right,
+            AnchorH::Right => AnchorH::Left,
+            AnchorH::Center => AnchorH::Center,
+        };
+        self.joystick_placement.anchor_h = flip(self.joystick_placement.anchor_h);
+        self.altitude_placement.anchor_h = flip(self.altitude_placement.anchor_h);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MobileLayoutConfig {
     pub version: u32,
@@ -560,6 +706,8 @@ pub struct MobileLayoutConfig {
     pub long_press_menu: bool,
     #[serde(default = "default_true")]
     pub show_tool_labels: bool,
+    #[serde(default)]
+    pub desktop_fly: DesktopFlyPadConfig,
     pub widgets: Vec<HudWidget>,
 }
 
@@ -646,6 +794,7 @@ impl MobileLayoutConfig {
             double_tap_focus: true,
             long_press_menu: true,
             show_tool_labels: true,
+            desktop_fly: DesktopFlyPadConfig::default(),
             widgets: vec![
                 HudWidget {
                     id: "top_left".into(),
@@ -962,6 +1111,7 @@ impl MobileLayoutConfig {
         self.version = SCHEMA_VERSION;
         self.name = sanitize_text(&self.name, "Custom Layout", &mut clamped);
         self.author = sanitize_text(&self.author, "", &mut clamped);
+        self.desktop_fly.sanitize(&mut clamped);
 
         if self.widgets.len() > MAX_WIDGETS {
             clamped += self.widgets.len() - MAX_WIDGETS;

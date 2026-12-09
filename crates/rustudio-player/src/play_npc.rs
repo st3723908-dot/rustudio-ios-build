@@ -108,6 +108,9 @@ pub(crate) struct Npcs {
     /// Play step). None: walk it again.
     cands: Option<rustc_hash::FxHashSet<Ref>>,
     cands_pos: u64,
+    /// Reused per-frame scratch buffers for `server_pose_rigs` and `npc_pose`.
+    skip_scratch: rustc_hash::FxHashSet<Ref>,
+    pose_local_scratch: rustc_hash::FxHashMap<Ref, Xform>,
 }
 
 impl Npcs {
@@ -542,6 +545,12 @@ impl Game {
             let sit = b(rustudio_core::ukey!("Sit"), false);
             let platform = b(rustudio_core::ukey!("PlatformStand"), false);
             let jump_prop = b(rustudio_core::ukey!("Jump"), false);
+            if !b(rustudio_core::ukey!("EvaluateStateMachine"), true) {
+                if let Some(s) = self.play.as_mut() {
+                    s.physics.set_humanoid_ctl(model, None);
+                }
+                continue;
+            }
             let move_dir = match h_inst
                 .and_then(|i| i.properties.get(&rustudio_core::ukey!("MoveDirection")))
                 .cloned()
@@ -716,10 +725,24 @@ impl Game {
                         for m in list {
                             match m {
                                 doc::Mark::Prop(r, name) => {
-                                    let Some(&(model, part)) = npcs.member_of.get(&r) else { continue };
-                                    let relevant = if part { !motion.contains(&name) } else { name == name_key };
-                                    if relevant {
-                                        dirty.push(model);
+                                    if let Some(&(model, part)) = npcs.member_of.get(&r) {
+                                        let relevant = if part { !motion.contains(&name) } else { name == name_key };
+                                        if relevant {
+                                            dirty.push(model);
+                                        }
+                                    }
+                                    if matches!(
+                                        name.as_str(),
+                                        "Part0" | "Part1" | "Part0Internal" | "Part1Internal" | "Enabled" | "Attachment0" | "Attachment1"
+                                    ) {
+                                        let mut cur = r;
+                                        while let Some(i) = self.doc.dom.get_by_ref(cur) {
+                                            if mines.contains(&cur) {
+                                                dirty_players.insert(cur);
+                                                break;
+                                            }
+                                            cur = i.parent();
+                                        }
                                     }
                                 }
                                 doc::Mark::Tree(r) => {
@@ -789,12 +812,19 @@ impl Game {
     /// anchored Humanoid rigs (everything not driven by dynamic NPC / player
     /// Humanoid physics) so server scripts read animated Part.CFrames as in Studio.
     pub(super) fn server_pose_rigs(&mut self) {
-        let cam_pos = self.cam.pos;
+        // (The server's rigs get no LOD: Roblox's server throttles no
+        // Animator. The view is still wasm32's, `ClientJoints::set_lod`.)
+        let view = self.lod_view();
         let Some(s) = self.play.as_mut() else { return };
-        s.server_joints.set_camera_pos(cam_pos);
-        let mut skip: rustc_hash::FxHashSet<Ref> = s.npcs.by_model.keys().copied().collect();
+        s.server_joints.set_view(view);
+        s.server_joints.set_lod(rustudio_physics::client_joints::Lod::Off);
+        let mut skip = std::mem::take(&mut s.npcs.skip_scratch);
+        skip.clear();
+        skip.extend(s.npcs.by_model.keys().copied());
         skip.extend(s.all_player_character_models());
         s.server_joints.solve_server_rigs(&mut self.doc, &skip);
+        skip.clear();
+        s.npcs.skip_scratch = skip;
     }
 
     /// After the Animator: the colliders follow each character's animated
@@ -803,6 +833,7 @@ impl Game {
         let Some(s) = self.play.as_mut() else { return };
         let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
         let key = rustudio_core::ukey!("Transform");
+        let mut local = std::mem::take(&mut s.npcs.pose_local_scratch);
         for (model, n) in s.npcs.by_model.iter_mut() {
             let body = s.physics.humanoid_body_handle(*model);
             let mut count = 0usize;
@@ -831,13 +862,15 @@ impl Game {
                     n.transforms.insert(j.motor, Xform::from_cframe(cf));
                 }
             }
-            let local: rustc_hash::FxHashMap<Ref, Xform> = n.rig.solve(ident, &n.transforms).into_iter().collect();
+            n.rig.solve_into_map(ident, &n.transforms, &mut local);
             let rest = n.rest.get_or_insert_with(|| n.rig.solve(ident, &rustc_hash::FxHashMap::default()).into_iter().collect());
             // (The rest mass once per body.)
             s.physics.set_humanoid_pose_with(*model, &local, (n.posed_on != body || body.is_none()).then_some(&*rest));
             n.posed_on = body;
             n.transforms_dirty = true;
         }
+        local.clear();
+        s.npcs.pose_local_scratch = local;
     }
 
     /// After the world steps: each character's pose in both DataModels and

@@ -105,6 +105,15 @@ pub(crate) fn fallback_topbar_inset(width: f32, chat: bool) -> crate::ltypes::LR
     }
 }
 
+/// Control point published from Luau `Path2D:SetControlPoints` for GUI rendering.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Path2DPointData {
+    /// `[x_scale, x_offset, y_scale, y_offset]`
+    pub pos: [f32; 4],
+    pub left: [f32; 4],
+    pub right: [f32; 4],
+}
+
 #[derive(Default)]
 pub struct GuiShare {
     /// The TextBox typing goes to (both sides keep this up to date).
@@ -131,7 +140,9 @@ pub struct GuiShare {
     pub mouse_edges: Vec<(u8, bool, bool)>,
     /// Mouse buttons held over the view (1, 2, 3).
     pub buttons: [bool; 3],
-    /// Mouse drags of Draggable objects / UIDragDetectors for the scripts:
+    /// True while a touch finger is actively dragging a `Draggable` / `UIDragDetector` GUI object.
+    pub touch_dragging: bool,
+    /// Mouse/touch drags of Draggable objects / UIDragDetectors for the scripts:
     /// (object, 0 begin / 1 move / 2 end, GUI x, y).
     pub drags: Vec<(Ref, u8, f32, f32)>,
     /// The 3D view's texture and where it was drawn this frame (UIBlur).
@@ -146,9 +157,17 @@ pub struct GuiShare {
     pub pages: HashMap<Ref, (Ref, Ref, f32, i8)>,
     /// Bumped whenever `pages` changes so cached ScreenGuis re-walk.
     pub pages_rev: u64,
-    /// Mouse-wheel page turns queued by the viewport UI for `UIPageLayout`s
-    /// with `ScrollWheelInputEnabled`: `(layout_ref, delta -1/+1)`.
-    pub page_scrolls: Vec<(Ref, i8)>,
+    /// Mouse-wheel or touch-swipe page turns queued by the viewport UI for
+    /// `UIPageLayout`s: `(layout_ref, delta -1/+1, is_touch)`.
+    pub page_scrolls: Vec<(Ref, i8, bool)>,
+    /// Path2D control points published by scripts, keyed by Path2D instance Ref.
+    pub path2d: HashMap<Ref, Vec<Path2DPointData>>,
+    /// Bumped whenever `path2d` changes so cached ScreenGuis re-walk.
+    pub path2d_rev: u64,
+    /// Custom child order computed by Luau `UIGridStyleLayout:SetCustomSortFunction`.
+    pub custom_sorts: HashMap<Ref, Vec<Ref>>,
+    /// Bumped whenever `custom_sorts` changes so cached ScreenGuis re-walk.
+    pub custom_sorts_rev: u64,
     /// A handle adornment is hovered or held (the scripts' hit test).
     pub adorn_hot: bool,
     /// ... and it is a Handles / ArcHandles: the press is processed
@@ -249,6 +268,7 @@ pub(crate) enum TouchScrollMode {
     Content,
     ThumbY(f32),
     ThumbX(f32),
+    PageSwipe { pl: Ref, vertical: bool },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -281,6 +301,8 @@ pub enum GuiArg {
         x: f32,
         y: f32,
     },
+    /// Array of Vector2 positions for `GuiObject.TouchTap(touchPositions)`.
+    TouchPositions(Vec<[f32; 2]>),
 }
 
 /// Cached layout of a drawn `TextBox` so pointer clicks, double-clicks, and drags
@@ -303,12 +325,23 @@ struct Hit {
     r: Ref,
     quad: [Pos2; 4],
     clip: Option<[Pos2; 4]>,
+    /// Clamped per-corner radii `[TL, TR, BR, BL]` in local canvas pixels (for rounded hit-testing).
+    corner: [f32; 4],
+    /// Unrotated local canvas rect (paired with `inv_aff` when `corner` has non-zero radii).
+    local_rect: Rect,
+    /// Inverse transform from screen space back to local canvas space (for rounded hit-testing).
+    inv_aff: Option<walk::Aff>,
     button: bool,
     textbox: bool,
     /// Sinks clicks (Active, buttons, text boxes).
     sink: bool,
     scrolling: bool,
-    page_layout: Option<Ref>,
+    /// ScrollingFrame: vertical scrollbar sits on the left (`VerticalScrollBarPosition == Left`).
+    scroll_left: bool,
+    /// ScrollingFrame: scaled scrollbar thickness in screen pixels.
+    scroll_thickness: f32,
+    /// `(layout_ref, wheel_enabled, touch_enabled, vertical_fill)`.
+    page_layout: Option<(Ref, bool, bool, bool)>,
     drag: bool,
     painted: bool,
 }
@@ -479,6 +512,9 @@ pub struct Gui {
     pub(crate) touch_pressed: HashMap<u32, (Ref, bool)>,
     /// Per-finger active touch-scroll state on a `ScrollingFrame` (`Gui::input_touches`).
     pub(crate) touch_scroll: HashMap<u32, TouchScroll>,
+    /// Per-finger active touch-drag state `(object_ref, start_pos, moved_past_slop)`
+    /// for `Draggable` / `UIDragDetector` objects (`Gui::input_touches`).
+    pub(crate) touch_dragging: HashMap<u32, (Ref, Pos2, bool)>,
     /// The inset input positions are measured below (InputObject.Position,
     /// MouseEnter's x, y): None, the game's top bar (GUI_TOP_INSET); a
     /// plugin widget's or the edit viewport's CoreGui: 0.
@@ -496,6 +532,8 @@ pub struct Gui {
     /// SurfaceGui / BillboardGui triangles (AlwaysOnTop false) for the
     /// renderer's depth-tested pass, by egui texture (round 23).
     pub world_batches: Vec<rustudio_render::world_gui::GuiBatch>,
+    /// Recycled `GuiBatch` vertex/index allocations reused across frames.
+    pub(crate) world_batch_pool: Vec<rustudio_render::world_gui::GuiBatch>,
     /// ViewportFrames (drawn by the renderer, vf_render.rs): each one's
     /// render size from its last walk, the texture the renderer drew it
     /// into (`set_vf_textures`), the one that walk composited, and the
@@ -505,6 +543,14 @@ pub struct Gui {
     vf_walked: HashMap<Ref, Option<egui::TextureId>>,
     vf_live: HashSet<Ref>,
     images: HashMap<String, Img>,
+    /// Nearest-neighbor GPU handles for `ResampleMode::Pixelated` images.
+    images_nearest: HashMap<String, TextureHandle>,
+    /// Decoded CPU pixels kept for `ResampleMode::Pixelated` and `CanvasGroup` offscreen compositing.
+    images_cpu: HashMap<String, Arc<egui::ColorImage>>,
+    /// TextureId → image id reverse lookup for `CanvasGroup` CPU rasterization.
+    tex_to_id: HashMap<egui::TextureId, String>,
+    /// Cached offscreen composited textures for `CanvasGroup` instances.
+    canvas_groups: HashMap<Ref, TextureHandle>,
     /// Images being decoded off the main thread (`texture`), the channel
     /// their pixels come back on, and decoded ones waiting for their upload.
     images_decoding: HashSet<String>,
@@ -565,7 +611,9 @@ pub struct Gui {
     /// Whether the mouse wheel was over a sinking / scrolling GuiObject on the last `input` call.
     last_wheel_sunk: bool,
     /// The object being dragged with the left button.
-    dragging: Option<Ref>,
+    dragging: Option<(Ref, Pos2, bool)>,
+    /// Desktop mouse scrollbar thumb drag: `(sf_ref, is_horizontal, start_canvas_axis, start_pointer)`.
+    pub(crate) mouse_scroll_drag: Option<(Ref, bool, f32, Pos2)>,
     /// ParticleEmitter2D particles (gui_fx.rs).
     p2d: HashMap<Ref, fx::Emitter>,
     p2d_clock: Option<rustudio_core::time::Instant>,
@@ -611,6 +659,10 @@ pub struct Gui {
     /// That character, to drop once if it arrives right after the focus.
     swallow: Option<(String, rustudio_core::time::Instant)>,
     pub events: Vec<GuiEvent>,
+    /// Per-instance mirror of `share().focus_events` so unit tests do not race
+    /// with parallel runtime tests draining the process-global queue.
+    #[cfg(test)]
+    test_focus_events: Vec<(Ref, bool, bool, Option<(u8, f32, f32)>)>,
     /// The last button clicked (the self-test reads it).
     pub last_click: Option<Ref>,
     /// Shapes drawn last frame (the self-test counts them).
@@ -625,6 +677,20 @@ pub struct Gui {
     humanoid_roots_set: HashSet<Ref>,
     /// Handle adornments under Workspace (gui_adorn.rs).
     adorn_roots: HashSet<Ref>,
+    /// Projected 2D screen bounding boxes of visible adornments drawn this
+    /// frame (used for immediate touch hit-testing of plugin 3D gizmos on
+    /// frame 1 before mobile camera look-touch claims the finger).
+    pub(crate) adorn_screen_rects: Vec<Rect>,
+    /// When true (`Roots::CoreGui`), 2D ScreenGui shapes are held aside in
+    /// `deferred_screen` so the viewport can paint Studio's 3D gizmos and
+    /// ViewCube underneath CoreGui ScreenGuis, then call `flush_deferred_screen`.
+    pub defer_screen_shapes: bool,
+    pub(crate) deferred_screen: Vec<egui::Shape>,
+    pub(crate) deferred_clip: Option<Rect>,
+    pub(crate) deferred_atlas_h: usize,
+    /// Single-finger touch-scroll state for `ScrollingFrame`s inside Edit-mode
+    /// `CoreGui` and `DockWidgetPluginGui` (`input_pointer`).
+    pub(crate) pointer_touch_scroll: Option<(u64, TouchScroll)>,
     /// Overlay egui layers (such as the idle mobile Fly joystick zone) that
     /// yield pointer/touch events to painted/interactive `CoreGui` controls
     /// directly underneath them.
@@ -656,6 +722,8 @@ pub struct Gui {
     billboard_archive_owner: rustc_hash::FxHashMap<Ref, Ref>,
     /// Recent exact canvas layouts for each billboard.
     billboard_canvases: rustc_hash::FxHashMap<Ref, input::BillboardArchive>,
+    /// Monotonic counter for LRU eviction of `billboard_canvases`.
+    billboard_archive_tick: u64,
     /// What a cached ScreenGui's walk read → that ScreenGui: instances whose
     /// properties it read (`cache_owner`) and whose children it listed
     /// (`cache_kids`); per ScreenGui, both lists, to drop them again. A
@@ -713,6 +781,9 @@ pub struct Gui {
     /// `UIPageLayout` refs from that revision.
     pages_rev: u64,
     last_pages: Vec<Ref>,
+    /// Last `GuiShare::path2d_rev` and `custom_sorts_rev` seen by `cache_check`.
+    path2d_rev: u64,
+    custom_sorts_rev: u64,
 }
 
 /// Everything a draw needs from the editor.
@@ -899,31 +970,50 @@ fn sample_seqs(color: &Option<Variant>, transparency: &Option<Variant>, t: f32) 
     (c, a)
 }
 
+/// Pixel-space UIGradient basis for `rect`: `(center, unit_dir, full_length_px)`.
+/// Projects along the true geometric angle `rot` in pixel space, scaled so the
+/// gradient span `[0, 1]` crosses the rectangle's bounding edge along `rot`.
+fn grad_basis(rect: Rect, rot: f32, offset: [f32; 2]) -> (Pos2, egui::Vec2, f32) {
+    let w = rect.width().max(1e-3);
+    let h = rect.height().max(1e-3);
+    let (s, c) = rot.sin_cos();
+    let dir = egui::vec2(c, s);
+    let diag_sin = h / w.hypot(h);
+    let half_len = if s.abs() <= diag_sin {
+        0.5 * w / c.abs().max(1e-6)
+    } else {
+        0.5 * h / s.abs().max(1e-6)
+    };
+    let center = rect.center() + egui::vec2(offset[0] * w, offset[1] * h);
+    (center, dir, (2.0 * half_len).max(1e-3))
+}
+
 /// A UIGradient over a rect, owned (sampled into a table), for text glyphs
 /// and stroke paths whose colour callbacks outlive the walk's borrow.
 #[derive(Clone)]
 struct GradLut {
     lut: Arc<Vec<([f32; 3], f32)>>,
-    rect: Rect,
+    center: Pos2,
     dir: egui::Vec2,
-    offset: [f32; 2],
+    inv_len: f32,
 }
 
 impl GradLut {
     const STEPS: usize = 256;
     fn new(d: &Document, g: Ref, rect: Rect) -> GradLut {
         let rot = num(d, g, "Rotation", 0.0).to_radians();
+        let offset = vec2(d, g, "Offset", [0.0, 0.0]);
+        let (center, dir, full_len) = grad_basis(rect, rot, offset);
         GradLut {
             lut: Arc::new((0..Self::STEPS).map(|i| sample_gradient(d, g, i as f32 / (Self::STEPS - 1) as f32)).collect()),
-            rect,
-            dir: egui::vec2(rot.cos(), rot.sin()),
-            offset: vec2(d, g, "Offset", [0.0, 0.0]),
+            center,
+            dir,
+            inv_len: 1.0 / full_len,
         }
     }
     fn at(&self, p: Pos2) -> ([f32; 3], f32) {
-        let u = (p.x - self.rect.center().x) / self.rect.width().max(1e-3) - self.offset[0];
-        let v = (p.y - self.rect.center().y) / self.rect.height().max(1e-3) - self.offset[1];
-        let t = (u * self.dir.x + v * self.dir.y + 0.5).clamp(0.0, 1.0);
+        let dp = p - self.center;
+        let t = ((dp.x * self.dir.x + dp.y * self.dir.y) * self.inv_len + 0.5).clamp(0.0, 1.0);
         self.lut[(t * (Self::STEPS - 1) as f32).round() as usize]
     }
     /// A premultiplied colour times the gradient at p.
@@ -969,9 +1059,9 @@ fn recolor_galley(
 struct Grad {
     color: Option<Variant>,
     transparency: Option<Variant>,
-    rect: Rect,
+    center: Pos2,
     dir: egui::Vec2,
-    offset: [f32; 2],
+    inv_len: f32,
     /// Where the colour or transparency can bend: every keypoint time, and
     /// 0 and 1 (past them the sequence is held). Between two of these both
     /// are linear in t, so a mesh cut along them is exact (`Grad::mesh`);
@@ -982,6 +1072,8 @@ struct Grad {
 impl Grad {
     fn new(d: &Document, g: Ref, rect: Rect) -> Grad {
         let rot = num(d, g, "Rotation", 0.0).to_radians();
+        let offset = vec2(d, g, "Offset", [0.0, 0.0]);
+        let (center, dir, full_len) = grad_basis(rect, rot, offset);
         let (color, transparency) = (d.prop(g, "Color"), d.prop(g, "Transparency"));
         let mut cuts = vec![0.0, 1.0];
         if let Some(Variant::ColorSequence(s)) = &color {
@@ -998,11 +1090,7 @@ impl Grad {
         // quadratic in t, not linear: cut that span into n so the error,
         // dc * da / (4 n^2), stays under one 8-bit step, but no finer than
         // a pixel apart.
-        let dir = egui::vec2(rot.cos(), rot.sin());
-        let px_per_t = 1.0
-            / ((dir.x / rect.width().max(1e-3)).powi(2) + (dir.y / rect.height().max(1e-3)).powi(2))
-                .sqrt()
-                .max(1e-6);
+        let px_per_t = full_len;
         let mut fine = Vec::with_capacity(cuts.len());
         for w in cuts.windows(2) {
             fine.push(w[0]);
@@ -1016,18 +1104,16 @@ impl Grad {
         Grad {
             color,
             transparency,
-            rect,
+            center,
             dir,
-            offset: vec2(d, g, "Offset", [0.0, 0.0]),
+            inv_len: 1.0 / full_len,
             cuts: fine,
         }
     }
     /// The gradient position at p (unclamped; 0..1 across the gradient).
     fn t(&self, p: Pos2) -> f32 {
-        // Position in the unit square around the centre, minus Offset, along the direction.
-        let u = (p.x - self.rect.center().x) / self.rect.width().max(1e-3) - self.offset[0];
-        let v = (p.y - self.rect.center().y) / self.rect.height().max(1e-3) - self.offset[1];
-        u * self.dir.x + v * self.dir.y + 0.5
+        let dp = p - self.center;
+        (dp.x * self.dir.x + dp.y * self.dir.y) * self.inv_len + 0.5
     }
     fn at(&self, p: Pos2) -> ([f32; 3], f32) {
         sample_seqs(&self.color, &self.transparency, self.t(p))
@@ -1175,15 +1261,52 @@ fn corner_segments(r: f32) -> usize {
     }
 }
 
-/// A rounded rectangle's deduplicated clockwise boundary with exact outward normals.
-/// For sharp corners (`r < 0.5`), normals are miter offsets `(±1, ±1)` so `±half * normal`
-/// shifts each axis-aligned edge orthogonally by `±half`.
-fn rounded_path(rect: Rect, radius: f32) -> Vec<(Pos2, egui::Vec2)> {
-    let r = radius
-        .min(rect.width() * 0.5)
-        .min(rect.height() * 0.5)
-        .max(0.0);
-    if r < 0.5 {
+/// Clamp per-corner radii `[TL, TR, BR, BL]` proportionally so adjacent corner
+/// arcs never overlap on `rect`.
+pub(crate) fn clamp_corner_radii(rect: Rect, radii: [f32; 4]) -> [f32; 4] {
+    let w = rect.width().max(0.0);
+    let h = rect.height().max(0.0);
+    if w <= 0.0 || h <= 0.0 {
+        return [0.0; 4];
+    }
+    let out = radii.map(|v| v.max(0.0));
+    let mut s = 1.0f32;
+    for (sum, dim) in [
+        (out[0] + out[1], w),
+        (out[1] + out[2], h),
+        (out[2] + out[3], w),
+        (out[3] + out[0], h),
+    ] {
+        if sum > dim && sum > 0.0 {
+            s = s.min(dim / sum);
+        }
+    }
+    out.map(|v| v * s)
+}
+
+/// Signed distance (negative inside, positive outside) to a rounded rectangle
+/// with clamped per-corner radii `[TL, TR, BR, BL]`.
+pub(crate) fn rounded_rect_sdf(rect: Rect, radii: [f32; 4], p: Pos2) -> f32 {
+    let r = clamp_corner_radii(rect, radii);
+    let c = rect.center();
+    let half = rect.size() * 0.5;
+    let rel = p - c;
+    let rad = if rel.x < 0.0 {
+        if rel.y < 0.0 { r[0] } else { r[3] }
+    } else if rel.y < 0.0 {
+        r[1]
+    } else {
+        r[2]
+    };
+    let q = egui::vec2(rel.x.abs() - half.x + rad, rel.y.abs() - half.y + rad);
+    q.x.max(0.0).hypot(q.y.max(0.0)) + q.x.max(q.y).min(0.0) - rad
+}
+
+/// A rounded rectangle's deduplicated clockwise boundary with exact outward normals,
+/// supporting individual per-corner radii `[TL, TR, BR, BL]`.
+fn rounded_path_radii(rect: Rect, radii: [f32; 4]) -> Vec<(Pos2, egui::Vec2)> {
+    let r = clamp_corner_radii(rect, radii);
+    if r.iter().all(|&v| v < 0.5) {
         return vec![
             (rect.left_top(), egui::vec2(-1.0, -1.0)),
             (rect.right_top(), egui::vec2(1.0, -1.0)),
@@ -1191,43 +1314,72 @@ fn rounded_path(rect: Rect, radius: f32) -> Vec<(Pos2, egui::Vec2)> {
             (rect.left_bottom(), egui::vec2(-1.0, 1.0)),
         ];
     }
-    let n = corner_segments(r);
-    let arc = quarter_arc(n);
-    // Avoid duplicated seam points when opposite corners meet (circles and pills).
-    let flat_x = rect.width() > 2.0 * r + 1e-3;
-    let flat_y = rect.height() > 2.0 * r + 1e-3;
-    let mut pts = Vec::with_capacity(4 * (n + 1));
     let (l, t, ri, b) = (rect.left(), rect.top(), rect.right(), rect.bottom());
+    let (w, h) = (rect.width(), rect.height());
+    let mut pts = Vec::with_capacity(68);
 
     // Q0: top-left, 180° -> 270° (normal: (-c, -s))
-    let c0 = Pos2::new(l + r, t + r);
-    let end0 = if flat_x { n + 1 } else { n };
-    for &(co, si) in &arc[..end0] {
-        let normal = egui::vec2(-co, -si);
-        pts.push((c0 + normal * r, normal));
+    if r[0] < 0.5 {
+        pts.push((Pos2::new(l, t), egui::vec2(-1.0, -1.0)));
+    } else {
+        let n = corner_segments(r[0]);
+        let arc = quarter_arc(n);
+        let c0 = Pos2::new(l + r[0], t + r[0]);
+        let flat_top = w > r[0] + r[1] + 1e-3;
+        let end0 = if flat_top || r[1] < 0.5 { n + 1 } else { n };
+        for &(co, si) in &arc[..end0] {
+            let normal = egui::vec2(-co, -si);
+            pts.push((c0 + normal * r[0], normal));
+        }
     }
     // Q1: top-right, 270° -> 360° (normal: (s, -c))
-    let c1 = Pos2::new(ri - r, t + r);
-    let end1 = if flat_y { n + 1 } else { n };
-    for &(co, si) in &arc[..end1] {
-        let normal = egui::vec2(si, -co);
-        pts.push((c1 + normal * r, normal));
+    if r[1] < 0.5 {
+        pts.push((Pos2::new(ri, t), egui::vec2(1.0, -1.0)));
+    } else {
+        let n = corner_segments(r[1]);
+        let arc = quarter_arc(n);
+        let c1 = Pos2::new(ri - r[1], t + r[1]);
+        let flat_right = h > r[1] + r[2] + 1e-3;
+        let end1 = if flat_right || r[2] < 0.5 { n + 1 } else { n };
+        for &(co, si) in &arc[..end1] {
+            let normal = egui::vec2(si, -co);
+            pts.push((c1 + normal * r[1], normal));
+        }
     }
     // Q2: bottom-right, 0° -> 90° (normal: (c, s))
-    let c2 = Pos2::new(ri - r, b - r);
-    let end2 = if flat_x { n + 1 } else { n };
-    for &(co, si) in &arc[..end2] {
-        let normal = egui::vec2(co, si);
-        pts.push((c2 + normal * r, normal));
+    if r[2] < 0.5 {
+        pts.push((Pos2::new(ri, b), egui::vec2(1.0, 1.0)));
+    } else {
+        let n = corner_segments(r[2]);
+        let arc = quarter_arc(n);
+        let c2 = Pos2::new(ri - r[2], b - r[2]);
+        let flat_bottom = w > r[2] + r[3] + 1e-3;
+        let end2 = if flat_bottom || r[3] < 0.5 { n + 1 } else { n };
+        for &(co, si) in &arc[..end2] {
+            let normal = egui::vec2(co, si);
+            pts.push((c2 + normal * r[2], normal));
+        }
     }
     // Q3: bottom-left, 90° -> 180° (normal: (-s, c))
-    let c3 = Pos2::new(l + r, b - r);
-    let end3 = if flat_y { n + 1 } else { n };
-    for &(co, si) in &arc[..end3] {
-        let normal = egui::vec2(-si, co);
-        pts.push((c3 + normal * r, normal));
+    if r[3] < 0.5 {
+        pts.push((Pos2::new(l, b), egui::vec2(-1.0, 1.0)));
+    } else {
+        let n = corner_segments(r[3]);
+        let arc = quarter_arc(n);
+        let c3 = Pos2::new(l + r[3], b - r[3]);
+        let flat_left = h > r[3] + r[0] + 1e-3;
+        let end3 = if flat_left || r[0] < 0.5 { n + 1 } else { n };
+        for &(co, si) in &arc[..end3] {
+            let normal = egui::vec2(-si, co);
+            pts.push((c3 + normal * r[3], normal));
+        }
     }
     pts
+}
+
+/// A rounded rectangle's deduplicated clockwise boundary with uniform radius.
+fn rounded_path(rect: Rect, radius: f32) -> Vec<(Pos2, egui::Vec2)> {
+    rounded_path_radii(rect, [radius; 4])
 }
 
 /// A filled convex polygon as a mesh, coloured per point (no feathering; used for
@@ -1258,11 +1410,11 @@ fn fill_mesh(pts: &[Pos2], col: &dyn Fn(Pos2) -> Color32) -> Mesh {
     m
 }
 
-/// Filled rounded rectangle with 1-pixel anti-aliased feathering along its boundary.
-/// When `uv` is `Some`, maps vertex UVs inside that sub-rect (clamped to `[0, 1]`).
-fn fill_rounded_aa_mesh(
+/// Filled rounded rectangle with 1-pixel anti-aliased feathering along its boundary
+/// and individual per-corner radii `[TL, TR, BR, BL]`.
+fn fill_rounded_aa_mesh_radii(
     rect: Rect,
-    radius: f32,
+    radii: [f32; 4],
     feather: f32,
     uv: Option<Rect>,
     tex: egui::TextureId,
@@ -1273,7 +1425,7 @@ fn fill_rounded_aa_mesh(
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return m;
     }
-    let path = rounded_path(rect, radius);
+    let path = rounded_path_radii(rect, radii);
     let n = path.len();
     if n < 3 {
         return m;
@@ -1349,11 +1501,24 @@ fn fill_rounded_aa_mesh(
     m
 }
 
-/// Anti-aliased closed ring around `rect`, outside it by `thickness`, with
-/// concentric rounded corners (the keyboard / gamepad selection cursor).
-fn stroke_rounded_aa_mesh(
+/// Filled rounded rectangle with uniform radius and 1-pixel anti-aliased feathering.
+fn fill_rounded_aa_mesh(
     rect: Rect,
-    corner: Option<f32>,
+    radius: f32,
+    feather: f32,
+    uv: Option<Rect>,
+    tex: egui::TextureId,
+    col: &dyn Fn(Pos2) -> Color32,
+    center_vertex: bool,
+) -> Mesh {
+    fill_rounded_aa_mesh_radii(rect, [radius; 4], feather, uv, tex, col, center_vertex)
+}
+
+/// Anti-aliased closed ring around `rect`, outside it by `thickness`, with
+/// concentric rounded corners (per-corner radii `[TL, TR, BR, BL]`).
+fn stroke_rounded_aa_mesh_radii(
+    rect: Rect,
+    corner: Option<[f32; 4]>,
     thickness: f32,
     feather: f32,
     col: &dyn Fn(Pos2) -> Color32,
@@ -1362,12 +1527,12 @@ fn stroke_rounded_aa_mesh(
     if thickness <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
         return m;
     }
-    let clamped_r = corner
-        .map(|c| c.min(rect.width() * 0.5).min(rect.height() * 0.5).max(0.0))
-        .unwrap_or(0.0);
+    let clamped = corner
+        .map(|c| clamp_corner_radii(rect, c))
+        .unwrap_or([0.0; 4]);
     let mid_rect = rect.expand(thickness * 0.5);
-    let mid_r = if clamped_r >= 0.5 { clamped_r + thickness * 0.5 } else { 0.0 };
-    let path = rounded_path(mid_rect, mid_r);
+    let mid_r = clamped.map(|r| if r >= 0.5 { r + thickness * 0.5 } else { 0.0 });
+    let path = rounded_path_radii(mid_rect, mid_r);
     let n = path.len();
     if n < 3 {
         return m;
@@ -1441,6 +1606,17 @@ fn stroke_rounded_aa_mesh(
     m
 }
 
+/// Anti-aliased closed ring around `rect` with uniform corner radius.
+fn stroke_rounded_aa_mesh(
+    rect: Rect,
+    corner: Option<f32>,
+    thickness: f32,
+    feather: f32,
+    col: &dyn Fn(Pos2) -> Color32,
+) -> Mesh {
+    stroke_rounded_aa_mesh_radii(rect, corner.map(|c| [c; 4]), thickness, feather, col)
+}
+
 /// UIStroke.LineJoinMode: how a border stroke's corners are drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StrokeJoin {
@@ -1468,71 +1644,111 @@ fn collapse_inverted(r: Rect) -> Rect {
     Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1))
 }
 
-/// One edge of a border stroke's band: the rect `core` grown by a diamond
-/// reaching `chamfer` out (bevelled corners), then by a disc of `radius`
-/// (rounded corners). Every contour here is convex.
+/// One edge of a border stroke's band, supporting individual per-corner radii
+/// and bevel chamfers `[TL, TR, BR, BL]`. Every contour here is convex.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Contour {
-    core: Rect,
-    chamfer: f32,
-    radius: f32,
+    rect: Rect,
+    chamfers: [f32; 4],
+    radii: [f32; 4],
 }
 
 impl Contour {
-    fn sharp(r: Rect) -> Contour {
-        Contour { core: collapse_inverted(r), chamfer: 0.0, radius: 0.0 }
-    }
-    /// The rect `r` with corners of `radius` (at most half its shorter side).
-    fn rounded(r: Rect, radius: f32) -> Contour {
-        let r = collapse_inverted(r);
-        let radius = radius.min(r.width() * 0.5).min(r.height() * 0.5).max(0.0);
-        Contour { core: r.shrink(radius), chamfer: 0.0, radius }
-    }
-    /// This contour grown `e` further out with `join`'s corners.
-    fn grown(self, e: f32, join: StrokeJoin) -> Contour {
-        match join {
-            StrokeJoin::Round => Contour { radius: self.radius + e, ..self },
-            StrokeJoin::Bevel => Contour { chamfer: self.chamfer + e, ..self },
-            StrokeJoin::Miter => Contour { core: self.core.expand(e), ..self },
+    fn from_parts(r: Rect, radii: [f32; 4], chamfers: [f32; 4]) -> Contour {
+        let rect = collapse_inverted(r);
+        let sums = [0, 1, 2, 3].map(|q| radii[q].max(0.0) + chamfers[q].max(0.0));
+        let clamped_sums = clamp_corner_radii(rect, sums);
+        let mut out_r = [0.0; 4];
+        let mut out_c = [0.0; 4];
+        for q in 0..4 {
+            if sums[q] > 0.0 {
+                let s = (clamped_sums[q] / sums[q]).min(1.0);
+                out_r[q] = radii[q].max(0.0) * s;
+                out_c[q] = chamfers[q].max(0.0) * s;
+            }
         }
+        Contour { rect, chamfers: out_c, radii: out_r }
     }
     fn bounds(&self) -> Rect {
-        self.core.expand(self.chamfer + self.radius)
+        self.rect
     }
-    fn is_sharp(&self) -> bool {
-        self.chamfer <= 0.0 && self.radius <= 0.0
+    fn is_sharp_corner(&self, q: usize) -> bool {
+        self.chamfers[q] <= 0.0 && self.radii[q] <= 0.0
     }
-    /// The contour's point whose outward normal is `u`, in the quadrant
-    /// whose corner lies toward `sign`. A bevel's two ends share the 45°
-    /// normal: `horizontal` picks the end on the side edge (normal ±x).
-    fn at(&self, sign: egui::Vec2, u: egui::Vec2, horizontal: bool) -> Pos2 {
+    fn max_corner(&self) -> f32 {
+        (0..4).fold(0.0f32, |m, q| m.max(self.radii[q]).max(self.chamfers[q]))
+    }
+    /// The contour's point whose outward normal is `u`, in quadrant `q`
+    /// (`0=TL, 1=TR, 2=BR, 3=BL`, corner toward `sign`).
+    fn at(&self, q: usize, sign: egui::Vec2, u: egui::Vec2, horizontal: bool) -> Pos2 {
+        let rad = self.radii[q];
+        let ch = self.chamfers[q];
+        let inset = rad + ch;
         let c = Pos2::new(
-            if sign.x < 0.0 { self.core.min.x } else { self.core.max.x },
-            if sign.y < 0.0 { self.core.min.y } else { self.core.max.y },
+            if sign.x < 0.0 { self.rect.min.x + inset } else { self.rect.max.x - inset },
+            if sign.y < 0.0 { self.rect.min.y + inset } else { self.rect.max.y - inset },
         );
         let v = if horizontal {
-            c + egui::vec2(sign.x * self.chamfer, 0.0)
+            c + egui::vec2(sign.x * ch, 0.0)
         } else {
-            c + egui::vec2(0.0, sign.y * self.chamfer)
+            c + egui::vec2(0.0, sign.y * ch)
         };
-        v + u * self.radius
+        v + u * rad
     }
 }
 
-/// The band a Border UIStroke covers around `rect` (corner: the UICorner
-/// radius, 0 for none), as its inner and outer contours. `shift` moves the
-/// band's centre line out from the box edge: Outer +th/2, Center 0, Inner
-/// -th/2, plus BorderOffset. [verified: Studio 0.747
-/// MultiBorderStrokeModifier::renderBorderStroke and computeBorderData]
-/// - Sharp box: the inner edge stays sharp; the outer edge is the box
-///   grown by how far the band reaches past it (at most th), with the
-///   join's corner: Round an arc of that radius, Bevel a cut, Miter square.
-/// - UICorner, Round join (or a band inside the box): both edges are
-///   rounded concentrically, radius corner + their distance out (≥ 0).
-/// - UICorner with Bevel / Miter, band outside the box (Outer, or Center
-///   with BorderOffset ≥ 0): the rounded inner edge grown th with the join.
-///   (Studio passes th and the join to its border shader; the shape the
-///   shader makes of them is an estimate.)
+/// The band a Border UIStroke covers around `rect` with per-corner radii
+/// `[TL, TR, BR, BL]`, as its inner and outer contours.
+fn stroke_band_radii(
+    rect: Rect,
+    corner: [f32; 4],
+    th: f32,
+    shift: f32,
+    join: StrokeJoin,
+    outside: bool,
+) -> (Contour, Contour) {
+    let (i, o) = (shift - th * 0.5, shift + th * 0.5);
+    let r = clamp_corner_radii(rect, corner);
+    let inner_rect = rect.expand(i);
+    let outer_rect = rect.expand(o);
+    let mut inner_r = [0.0; 4];
+    let mut outer_r = [0.0; 4];
+    let mut outer_ch = [0.0; 4];
+    let sharp_e = o.clamp(0.0, th);
+    for q in 0..4 {
+        if r[q] >= 0.5 {
+            inner_r[q] = (r[q] + i).max(0.0);
+            if outside && join != StrokeJoin::Round {
+                match join {
+                    StrokeJoin::Bevel => {
+                        outer_r[q] = inner_r[q];
+                        outer_ch[q] = th;
+                    }
+                    StrokeJoin::Miter => {
+                        outer_r[q] = inner_r[q];
+                    }
+                    StrokeJoin::Round => {
+                        outer_r[q] = (r[q] + o).max(0.0);
+                    }
+                }
+            } else {
+                outer_r[q] = (r[q] + o).max(0.0);
+            }
+        } else {
+            inner_r[q] = 0.0;
+            match join {
+                StrokeJoin::Round => outer_r[q] = sharp_e,
+                StrokeJoin::Bevel => outer_ch[q] = sharp_e,
+                StrokeJoin::Miter => {}
+            }
+        }
+    }
+    (
+        Contour::from_parts(inner_rect, inner_r, [0.0; 4]),
+        Contour::from_parts(outer_rect, outer_r, outer_ch),
+    )
+}
+
 fn stroke_band(
     rect: Rect,
     corner: f32,
@@ -1541,20 +1757,7 @@ fn stroke_band(
     join: StrokeJoin,
     outside: bool,
 ) -> (Contour, Contour) {
-    let (i, o) = (shift - th * 0.5, shift + th * 0.5);
-    let r = corner.min(rect.width() * 0.5).min(rect.height() * 0.5).max(0.0);
-    if r >= 0.5 {
-        let inner = Contour::rounded(rect.expand(i), r + i);
-        let outer = if outside && join != StrokeJoin::Round {
-            inner.grown(th, join)
-        } else {
-            Contour::rounded(rect.expand(o), r + o)
-        };
-        (inner, outer)
-    } else {
-        let e = o.clamp(0.0, th);
-        (Contour::sharp(rect.expand(i)), Contour::sharp(rect.expand(o - e)).grown(e, join))
-    }
+    stroke_band_radii(rect, [corner; 4], th, shift, join, outside)
 }
 
 /// A UIStroke bordering a box, as drawn [verified: Studio 0.747
@@ -1620,23 +1823,23 @@ fn stroke_band_mesh(inner: Contour, outer: Contour, feather: f32, crisp: bool, c
     }
     let ib = inner.bounds();
     let hole = ib.width() > 0.0 && ib.height() > 0.0;
-    let n = corner_segments(inner.radius.max(outer.radius).max(outer.chamfer));
+    let n = corner_segments(inner.max_corner().max(outer.max_corner()));
     let arc = quarter_arc(n);
-    // Clockwise from the top-left corner: (corner side, normal at arc
+    // Clockwise from the top-left corner: (quadrant, corner side, normal at arc
     // sample (cos, sin), whether the quadrant starts on a side edge).
-    let quads: [(egui::Vec2, fn(f32, f32) -> egui::Vec2, bool); 4] = [
-        (egui::vec2(-1.0, -1.0), |c, s| egui::vec2(-c, -s), true),
-        (egui::vec2(1.0, -1.0), |c, s| egui::vec2(s, -c), false),
-        (egui::vec2(1.0, 1.0), |c, s| egui::vec2(c, s), true),
-        (egui::vec2(-1.0, 1.0), |c, s| egui::vec2(-s, c), false),
+    let quads: [(usize, egui::Vec2, fn(f32, f32) -> egui::Vec2, bool); 4] = [
+        (0, egui::vec2(-1.0, -1.0), |c, s| egui::vec2(-c, -s), true),
+        (1, egui::vec2(1.0, -1.0), |c, s| egui::vec2(s, -c), false),
+        (2, egui::vec2(1.0, 1.0), |c, s| egui::vec2(c, s), true),
+        (3, egui::vec2(-1.0, 1.0), |c, s| egui::vec2(-s, c), false),
     ];
-    let mut samples: Vec<(Pos2, Pos2, egui::Vec2)> = Vec::with_capacity(4 * (n + 2));
-    for (sign, normal, starts_on_side) in quads {
+    let mut samples: Vec<(Pos2, Pos2, egui::Vec2, usize)> = Vec::with_capacity(4 * (n + 2));
+    for (q, sign, normal, starts_on_side) in quads {
         for (k, &(co, si)) in arc.iter().enumerate() {
             let u = normal(co, si);
             let mut push = |first: bool| {
                 let side = first == starts_on_side;
-                samples.push((inner.at(sign, u, side), outer.at(sign, u, side), u));
+                samples.push((inner.at(q, sign, u, side), outer.at(q, sign, u, side), u, q));
             };
             if 2 * k == n {
                 push(true);
@@ -1646,17 +1849,17 @@ fn stroke_band_mesh(inner: Contour, outer: Contour, feather: f32, crisp: bool, c
             }
         }
     }
-    let half = |c: &Contour, u: egui::Vec2| {
+    let half = |c: &Contour, q: usize, u: egui::Vec2| {
         let axis = u.x == 0.0 || u.y == 0.0;
-        if crisp && (axis || c.is_sharp()) { 0.0 } else { feather * 0.5 }
+        if crisp && (axis || c.is_sharp_corner(q)) { 0.0 } else { feather * 0.5 }
     };
-    let th = samples.iter().map(|(a, b, _)| (*b - *a).length()).fold(f32::INFINITY, f32::min);
+    let th = samples.iter().map(|(a, b, _, _)| (*b - *a).length()).fold(f32::INFINITY, f32::min);
     let clear = Color32::TRANSPARENT;
     let rings: usize;
     if feather > 0.0 && th < feather {
         let fade = col.gamma_multiply((th / feather).clamp(0.0, 1.0));
         rings = 3;
-        for &(a, b, u) in &samples {
+        for &(a, b, u, _) in &samples {
             let mid = a + (b - a) * 0.5;
             for (p, c) in [(mid - u * feather * 0.5, clear), (mid, fade), (mid + u * feather * 0.5, clear)] {
                 m.vertices.push(Vertex { pos: p, uv: egui::epaint::WHITE_UV, color: c });
@@ -1664,9 +1867,9 @@ fn stroke_band_mesh(inner: Contour, outer: Contour, feather: f32, crisp: bool, c
         }
     } else {
         rings = 4;
-        for &(a, b, u) in &samples {
-            let hi = if hole { half(&inner, u) } else { 0.0 };
-            let ho = half(&outer, u);
+        for &(a, b, u, q) in &samples {
+            let hi = if hole { half(&inner, q, u) } else { 0.0 };
+            let ho = half(&outer, q, u);
             for (p, c) in [(a - u * hi, clear), (a + u * hi, col), (b - u * ho, col), (b + u * ho, clear)] {
                 m.vertices.push(Vertex { pos: p, uv: egui::epaint::WHITE_UV, color: c });
             }
@@ -1682,6 +1885,18 @@ fn stroke_band_mesh(inner: Contour, outer: Contour, feather: f32, crisp: bool, c
     m
 }
 
+/// A textured quad with smooth anti-aliased per-corner rounded corners.
+fn rounded_quad_mesh_radii(
+    rect: Rect,
+    uv: Rect,
+    tex: egui::TextureId,
+    col: &dyn Fn(Pos2) -> Color32,
+    radii: [f32; 4],
+    feather: f32,
+) -> Mesh {
+    fill_rounded_aa_mesh_radii(rect, radii, feather, Some(uv), tex, col, true)
+}
+
 /// A textured quad with smooth anti-aliased rounded corners (an image under a UICorner).
 fn rounded_quad_mesh(
     rect: Rect,
@@ -1691,7 +1906,120 @@ fn rounded_quad_mesh(
     radius: f32,
     feather: f32,
 ) -> Mesh {
-    fill_rounded_aa_mesh(rect, radius, feather, Some(uv), tex, col, true)
+    rounded_quad_mesh_radii(rect, uv, tex, col, [radius; 4], feather)
+}
+
+/// Clips a mesh's triangles to a rounded rectangle with per-corner radii
+/// `[TL, TR, BR, BL]` (used for Slice/Tile images and Inset shadows with UICorner).
+fn clip_mesh_rounded(m: Mesh, rect: Rect, radii: [f32; 4]) -> Mesh {
+    let r = clamp_corner_radii(rect, radii);
+    if r.iter().all(|&v| v < 0.5) {
+        return clip_mesh(m, rect);
+    }
+    let m = clip_mesh(m, rect);
+    if m.indices.is_empty() {
+        return m;
+    }
+    // Precompute clockwise chord half-planes `(a, b)` for each rounded corner.
+    let (l, t, ri, b) = (rect.left(), rect.top(), rect.right(), rect.bottom());
+    let mut corner_planes: [Vec<(Pos2, Pos2)>; 4] = Default::default();
+    let corner_boxes = [
+        Rect::from_min_max(Pos2::new(l, t), Pos2::new(l + r[0], t + r[0])),
+        Rect::from_min_max(Pos2::new(ri - r[1], t), Pos2::new(ri, t + r[1])),
+        Rect::from_min_max(Pos2::new(ri - r[2], b - r[2]), Pos2::new(ri, b)),
+        Rect::from_min_max(Pos2::new(l, b - r[3]), Pos2::new(l + r[3], b)),
+    ];
+    for q in 0..4 {
+        if r[q] < 0.5 {
+            continue;
+        }
+        let n = corner_segments(r[q]).min(12);
+        let arc = quarter_arc(n);
+        let pts: Vec<Pos2> = match q {
+            0 => {
+                let c = Pos2::new(l + r[0], t + r[0]);
+                arc.iter().map(|&(co, si)| c + egui::vec2(-co, -si) * r[0]).collect()
+            }
+            1 => {
+                let c = Pos2::new(ri - r[1], t + r[1]);
+                arc.iter().map(|&(co, si)| c + egui::vec2(si, -co) * r[1]).collect()
+            }
+            2 => {
+                let c = Pos2::new(ri - r[2], b - r[2]);
+                arc.iter().map(|&(co, si)| c + egui::vec2(co, si) * r[2]).collect()
+            }
+            _ => {
+                let c = Pos2::new(l + r[3], b - r[3]);
+                arc.iter().map(|&(co, si)| c + egui::vec2(-si, co) * r[3]).collect()
+            }
+        };
+        corner_planes[q] = pts.windows(2).map(|w| (w[0], w[1])).collect();
+    }
+
+    let mut out = Mesh::with_texture(m.texture_id);
+    let mut poly: Vec<Vertex> = Vec::with_capacity(20);
+    let mut next: Vec<Vertex> = Vec::with_capacity(20);
+    for tri in m.indices.chunks_exact(3) {
+        let (Some(va), Some(vb), Some(vc)) = (
+            m.vertices.get(tri[0] as usize),
+            m.vertices.get(tri[1] as usize),
+            m.vertices.get(tri[2] as usize),
+        ) else { continue };
+        let mut tb = Rect::from_two_pos(va.pos, vb.pos);
+        tb.extend_with(vc.pos);
+        let mut touches_any = false;
+        for q in 0..4 {
+            if !corner_planes[q].is_empty() && tb.intersects(corner_boxes[q]) {
+                touches_any = true;
+                break;
+            }
+        }
+        if !touches_any {
+            let base = out.vertices.len() as u32;
+            out.vertices.extend_from_slice(&[*va, *vb, *vc]);
+            out.indices.extend_from_slice(&[base, base + 1, base + 2]);
+            continue;
+        }
+        poly.clear();
+        poly.extend_from_slice(&[*va, *vb, *vc]);
+        for q in 0..4 {
+            if corner_planes[q].is_empty() || !tb.intersects(corner_boxes[q]) {
+                continue;
+            }
+            for &(pa, pb) in &corner_planes[q] {
+                if poly.is_empty() {
+                    break;
+                }
+                let e = pb - pa;
+                let signed = |p: Pos2| e.x * (p.y - pa.y) - e.y * (p.x - pa.x);
+                next.clear();
+                let len = poly.len();
+                for k in 0..len {
+                    let a = &poly[k];
+                    let b = &poly[(k + 1) % len];
+                    let da = signed(a.pos);
+                    let db = signed(b.pos);
+                    if da >= -1e-5 {
+                        next.push(*a);
+                    }
+                    if (da >= 0.0) != (db >= 0.0) && (da - db).abs() > 1e-7 {
+                        let t = (da / (da - db)).clamp(0.0, 1.0);
+                        next.push(lerp_vertex(a, b, t));
+                    }
+                }
+                std::mem::swap(&mut poly, &mut next);
+            }
+        }
+        if poly.len() >= 3 {
+            let base = out.vertices.len() as u32;
+            let n = poly.len() as u32;
+            out.vertices.extend_from_slice(&poly);
+            for k in 1..n - 1 {
+                out.indices.extend_from_slice(&[base, base + k, base + k + 1]);
+            }
+        }
+    }
+    out
 }
 
 fn quad_mesh(
@@ -2009,6 +2337,93 @@ fn point_in_quad(q: &[Pos2; 4], p: Pos2) -> bool {
     sign != 0.0
 }
 
+fn point_in_hit(h: &Hit, p: Pos2) -> bool {
+    if !point_in_quad(&h.quad, p) || !h.clip.is_none_or(|c| point_in_quad(&c, p)) {
+        return false;
+    }
+    if h.corner.iter().any(|&r| r > 0.5) {
+        if let Some(inv) = h.inv_aff {
+            let lp = inv.apply(p);
+            if rounded_rect_sdf(h.local_rect, h.corner, lp) > 0.0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Slices a canvas-space mesh along `slices - 1` equally spaced vertical lines
+/// across `[0, canvas_w]` so a curved SurfaceGui bends flat-colored quads cleanly
+/// along its cylindrical arc without T-junctions.
+fn slice_mesh_horizontal(m: &Mesh, canvas_w: f32, slices: usize) -> Mesh {
+    if m.indices.is_empty() || slices <= 1 || canvas_w <= 1.0 {
+        return m.clone();
+    }
+    let step = canvas_w / slices as f32;
+    let mut out = Mesh::with_texture(m.texture_id);
+    let mut tris: Vec<[Vertex; 3]> = Vec::new();
+    let mut next: Vec<[Vertex; 3]> = Vec::new();
+    for tri in m.indices.chunks_exact(3) {
+        let (Some(&a), Some(&b), Some(&c)) = (
+            m.vertices.get(tri[0] as usize),
+            m.vertices.get(tri[1] as usize),
+            m.vertices.get(tri[2] as usize),
+        ) else {
+            continue;
+        };
+        let min_x = a.pos.x.min(b.pos.x).min(c.pos.x);
+        let max_x = a.pos.x.max(b.pos.x).max(c.pos.x);
+        let k0 = ((min_x / step).floor() as i32 + 1).max(1);
+        let k1 = ((max_x / step).ceil() as i32 - 1).min(slices as i32 - 1);
+        if k0 > k1 {
+            let base = out.vertices.len() as u32;
+            out.vertices.extend_from_slice(&[a, b, c]);
+            out.indices.extend_from_slice(&[base, base + 1, base + 2]);
+            continue;
+        }
+        tris.clear();
+        tris.push([a, b, c]);
+        for k in k0..=k1 {
+            let x_cut = k as f32 * step;
+            next.clear();
+            for &[v0, v1, v2] in &tris {
+                let d0 = v0.pos.x - x_cut;
+                let d1 = v1.pos.x - x_cut;
+                let d2 = v2.pos.x - x_cut;
+                let s0 = d0 >= 0.0;
+                let s1 = d1 >= 0.0;
+                let s2 = d2 >= 0.0;
+                if (s0 && s1 && s2) || (!s0 && !s1 && !s2) {
+                    next.push([v0, v1, v2]);
+                    continue;
+                }
+                // Rotate vertices so `lone` is the unique side and `p1, p2` are the other side.
+                let (lone, p1, p2, dl, d_p1, d_p2) = if s0 != s1 && s0 != s2 {
+                    (v0, v1, v2, d0, d1, d2)
+                } else if s1 != s0 && s1 != s2 {
+                    (v1, v2, v0, d1, d2, d0)
+                } else {
+                    (v2, v0, v1, d2, d0, d1)
+                };
+                let t1 = (dl / (dl - d_p1)).clamp(0.0, 1.0);
+                let t2 = (dl / (dl - d_p2)).clamp(0.0, 1.0);
+                let i1 = lerp_vertex(&lone, &p1, t1);
+                let i2 = lerp_vertex(&lone, &p2, t2);
+                next.push([lone, i1, i2]);
+                next.push([i1, p1, p2]);
+                next.push([i1, p2, i2]);
+            }
+            std::mem::swap(&mut tris, &mut next);
+        }
+        for t in &tris {
+            let base = out.vertices.len() as u32;
+            out.vertices.extend_from_slice(t);
+            out.indices.extend_from_slice(&[base, base + 1, base + 2]);
+        }
+    }
+    out
+}
+
 // ------------------------------------------------------------------ fonts
 
 /// Enum.Font → (family file, weight, italic), as Font.fromEnum maps them
@@ -2185,11 +2600,63 @@ fn face_file(
 /// RobloxEmoji (Robux/Verified/Premium PUA), TwemojiMozilla (colour emoji,
 /// before Arimo/CJK so emoji render in colour), Arimo (Hebrew/Cyrillic/Greek),
 /// Studio's Noto UI script faces (Arabic, Bengali, Devanagari, Georgian,
-/// Khmer, Myanmar, Sinhala, Thai), Studio's PlatformContent NotoSansCJKjp
-/// (Chinese/Japanese/Korean), then system symbol fonts as a last resort.
+/// Khmer, Myanmar, Sinhala, Thai), Studio's PlatformContent NotoSansCJK
+/// (Chinese/Japanese/Korean) or OS CJK fallback, then system symbol fonts.
 pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
-    static FONTS: std::sync::OnceLock<Vec<&'static [u8]>> = std::sync::OnceLock::new();
-    FONTS.get_or_init(|| {
+    static CACHE: std::sync::Mutex<Option<(u64, bool, &'static [&'static [u8]])>> = std::sync::Mutex::new(None);
+    let vfs_gen = rustudio_core::studio_vfs::generation();
+    let studio_ready = rustudio_core::default_scripts::studio_dir().is_some();
+    if let Ok(guard) = CACHE.lock() {
+        if let Some((g, sr, fonts)) = *guard {
+            if g == vfs_gen && sr == studio_ready {
+                return fonts;
+            }
+        }
+    }
+
+    let mut out: Vec<&'static [u8]> = Vec::new();
+    let mut has_cjk = false;
+
+    // 1. Virtual filesystem (Web / bundled Studio content): read content/fonts and
+    //    PlatformContent/pc/fonts directly from studio_vfs.
+    if rustudio_core::studio_vfs::is_loaded() {
+        let base_names = [
+            "content/fonts/BuilderSans-Regular.otf",
+            "content/fonts/SourceSansPro-Regular.ttf",
+            "content/fonts/RobloxEmoji.ttf",
+            "content/fonts/TwemojiMozilla.ttf",
+            "content/fonts/Arimo-Regular.ttf",
+        ];
+        for rel in base_names {
+            if let Some(bytes) = rustudio_core::studio_vfs::read_studio(rel) {
+                out.push(Box::leak(bytes.as_slice().to_vec().into_boxed_slice()));
+            }
+        }
+        let mut scripts: Vec<String> = rustudio_core::studio_vfs::list_dir("content/fonts")
+            .into_iter()
+            .filter_map(|(name, is_dir)| {
+                (!is_dir && (name.starts_with("NotoSans") || name.starts_with("NotoNaskh")))
+                    .then_some(name)
+            })
+            .collect();
+        scripts.sort();
+        for name in scripts {
+            if let Some(bytes) = rustudio_core::studio_vfs::read_studio(&format!("content/fonts/{name}")) {
+                out.push(Box::leak(bytes.as_slice().to_vec().into_boxed_slice()));
+            }
+        }
+        let mut cjk_vfs: Vec<String> = rustudio_core::studio_vfs::list_dir("PlatformContent/pc/fonts")
+            .into_iter()
+            .filter_map(|(name, is_dir)| (!is_dir && name.starts_with("NotoSansCJK")).then_some(name))
+            .collect();
+        cjk_vfs.sort();
+        for name in cjk_vfs {
+            if let Some(bytes) = rustudio_core::studio_vfs::read_studio(&format!("PlatformContent/pc/fonts/{name}")) {
+                out.push(Box::leak(bytes.as_slice().to_vec().into_boxed_slice()));
+                has_cjk = true;
+            }
+        }
+    } else {
         let content = rustudio_core::assets::content_dir().join("fonts");
         let mut files: Vec<std::path::PathBuf> = [
             "BuilderSans-Regular.otf",
@@ -2215,14 +2682,51 @@ pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
             .unwrap_or_default();
         scripts.sort();
         files.extend(scripts);
-        if let Some(studio) = rustudio_core::default_scripts::studio_dir()
-            .or_else(|| rustudio_core::assets::content_dir().parent().map(|p| p.to_path_buf()))
-        {
-            let cjk = studio.join("PlatformContent/pc/fonts/NotoSansCJKjp-Regular.otf");
-            if cjk.is_file() {
-                files.push(cjk);
+
+        let studio_root = rustudio_core::default_scripts::studio_dir().or_else(|| {
+            let c = rustudio_core::assets::content_dir();
+            std::fs::canonicalize(&c)
+                .unwrap_or(c)
+                .parent()
+                .map(|p| p.to_path_buf())
+        });
+        if let Some(studio) = studio_root {
+            let pc_fonts = studio.join("PlatformContent/pc/fonts");
+            let mut cjk_files: Vec<std::path::PathBuf> = std::fs::read_dir(&pc_fonts)
+                .map(|d| {
+                    d.flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.is_file()
+                                && p.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| n.starts_with("NotoSansCJK"))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            cjk_files.sort();
+            if cjk_files.is_empty() {
+                let cjk = pc_fonts.join("NotoSansCJKjp-Regular.otf");
+                if cjk.is_file() {
+                    cjk_files.push(cjk);
+                }
+            }
+            if !cjk_files.is_empty() {
+                has_cjk = true;
+                files.extend(cjk_files);
             }
         }
+
+        // If Studio's PlatformContent CJK font isn't present, fall back to a
+        // verified system CJK font so Chinese/Japanese/Korean text never renders as tofu.
+        if !has_cjk {
+            if let Some(cjk_sys) = rustudio_core::platform::cjk_fallback_font_file() {
+                files.push(cjk_sys);
+                has_cjk = true;
+            }
+        }
+
         #[cfg(any(target_os = "ios", target_os = "android"))]
         let mut sys_budget: u64 = 8 * 1024 * 1024;
         for p in rustudio_core::platform::fallback_font_files().iter().map(std::path::PathBuf::from) {
@@ -2246,12 +2750,21 @@ pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
             }
             files.push(p);
         }
-        files
-            .iter()
-            .filter_map(|p| std::fs::read(p).ok())
-            .map(|b| &*Box::leak(b.into_boxed_slice()))
-            .collect()
-    })
+        let _ = has_cjk;
+        for p in &files {
+            if let Ok(b) = std::fs::read(p) {
+                if !b.is_empty() {
+                    out.push(Box::leak(b.into_boxed_slice()));
+                }
+            }
+        }
+    }
+
+    let leaked: &'static [&'static [u8]] = Box::leak(out.into_boxed_slice());
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((vfs_gen, studio_ready, leaked));
+    }
+    leaked
 }
 
 /// Shared `FontData` for a fallback font with Roblox Studio's per-face
@@ -2424,6 +2937,33 @@ impl Gui {
     /// ExtraContent/scripts/CoreScripts/Modules/BackpackScript.lua): ICON_SIZE
     /// 60 slots ICON_BUFFER 5 apart, centred in a 70 px bar on the bottom
     /// edge; slot BACKGROUND_COLOR 31,31,31 at slotFadeLocked 0.5; the
+    /// Layout rectangles for `count` native hotbar slots inside `view`.
+    /// Pure geometry shared by `draw_hotbar` and pre-touch hit-testing.
+    pub fn hotbar_rects(view: Rect, count: usize) -> Vec<Rect> {
+        if count == 0 {
+            return Vec::new();
+        }
+        const ICON: f32 = 60.0;
+        const BUFFER: f32 = 5.0;
+        let n = count as f32;
+        let bar_w = BUFFER + n * (ICON + BUFFER);
+        let bar = Rect::from_min_size(
+            Pos2::new(view.center().x - bar_w / 2.0, view.max.y - (ICON + 2.0 * BUFFER)),
+            egui::vec2(bar_w, ICON + 2.0 * BUFFER),
+        );
+        let mut rects = Vec::with_capacity(count);
+        for i in 0..count {
+            // slot:Readjust: centered - ICON/2 + (ICON+BUFFER) * (index - (total/2 + 0.5))
+            let factor = (i + 1) as f32 - (n / 2.0 + 0.5);
+            let x = bar.min.x + bar_w / 2.0 - ICON / 2.0 + (ICON + BUFFER) * factor;
+            rects.push(Rect::from_min_size(
+                Pos2::new(x, bar.min.y + BUFFER),
+                egui::vec2(ICON, ICON),
+            ));
+        }
+        rects
+    }
+
     /// TextureId image at 80 % (10 % in); the tool's name (SourceSans 14,
     /// wrapped) only when TextureId is empty; the slot number (SourceSans 14
     /// in a 15 % box at the top left); the equipped slot's four edge frames,
@@ -2439,20 +2979,8 @@ impl Gui {
         slots: &[(String, String, bool)],
     ) -> Vec<Rect> {
         const ICON: f32 = 60.0;
-        const BUFFER: f32 = 5.0;
-        let n = slots.len() as f32;
-        let bar_w = BUFFER + n * (ICON + BUFFER);
-        let bar = Rect::from_min_size(
-            Pos2::new(view.center().x - bar_w / 2.0, view.max.y - (ICON + 2.0 * BUFFER)),
-            egui::vec2(bar_w, ICON + 2.0 * BUFFER),
-        );
-        let mut rects = Vec::with_capacity(slots.len());
-        for (i, (name, texture, equipped)) in slots.iter().enumerate() {
-            // slot:Readjust: centered - ICON/2 + (ICON+BUFFER) * (index - (total/2 + 0.5))
-            let factor = (i + 1) as f32 - (n / 2.0 + 0.5);
-            let x = bar.min.x + bar_w / 2.0 - ICON / 2.0 + (ICON + BUFFER) * factor;
-            let r = Rect::from_min_size(Pos2::new(x, bar.min.y + BUFFER), egui::vec2(ICON, ICON));
-            rects.push(r);
+        let rects = Self::hotbar_rects(view, slots.len());
+        for (i, ((name, texture, equipped), &r)) in slots.iter().zip(&rects).enumerate() {
             painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(31, 31, 31, 128));
             let icon = (!texture.is_empty())
                 .then(|| self.texture(ctx, store, doc_dir, texture))
@@ -2465,7 +2993,9 @@ impl Gui {
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                     Color32::WHITE,
                 );
-            } else if texture.is_empty() {
+            } else {
+                // Fall back to the tool name whenever TextureId is empty, still loading,
+                // or failed to decode so hotbar slots never render completely blank.
                 let font = self.core_font(ctx, store, "SourceSans", 14.0);
                 let inner = r.shrink(1.0);
                 let galley = ctx.fonts_mut(|f| f.layout(name.clone(), font, Color32::WHITE, inner.width()));
@@ -2615,6 +3145,8 @@ impl Gui {
                 } else {
                     evicted_gui = true;
                     self.images.remove(&key);
+                    self.images_nearest.remove(&key);
+                    self.images_cpu.remove(&key);
                     self.mips.remove(&key);
                 }
                 self.gui_vram_bytes = self.gui_vram_bytes.saturating_sub(bytes);
@@ -2653,6 +3185,8 @@ impl Gui {
                 } else {
                     evicted_gui = true;
                     self.images.remove(&key);
+                    self.images_nearest.remove(&key);
+                    self.images_cpu.remove(&key);
                     self.mips.remove(&key);
                 }
                 self.gui_vram_bytes = self.gui_vram_bytes.saturating_sub(bytes);
@@ -2765,7 +3299,10 @@ impl Gui {
             return None;
         }
         let _load = rustudio_core::bench::scope("gui_image_load");
-        let mut bytes = match store.content(id, doc_dir) {
+        // Route through `store.texture_content` so TextureResolver handles
+        // XML/binary Decal & Image redirects (Texture / TextureContent / ColorMap)
+        // and properly wakes up aliased GUI entries once the target finishes downloading.
+        let bytes = match store.texture_content(id, doc_dir) {
             Fetch::Ready(b) => b,
             Fetch::Pending => {
                 self.wait_image(id);
@@ -2776,29 +3313,6 @@ impl Gui {
                 return None;
             }
         };
-        // A Decal asset (XML) points at its image.
-        if bytes.starts_with(b"<roblox") {
-            let inner = Document::decode(&bytes).ok().and_then(|dom| {
-                dom.descendants().find_map(|i| {
-                    match i.properties.get(&rbx_dom_weak::ustr("Texture")) {
-                        Some(Variant::ContentId(c)) => Some(c.as_str().to_string()),
-                        Some(Variant::Content(c)) => c.as_uri().map(|s| s.to_string()),
-                        _ => None,
-                    }
-                })
-            });
-            match inner.as_deref().map(|i| (i, store.content(i, doc_dir))) {
-                Some((_, Fetch::Ready(b))) => bytes = b,
-                Some((inner, Fetch::Pending)) => {
-                    self.wait_image(inner);
-                    return None;
-                }
-                _ => {
-                    self.images.insert(id.to_string(), Img::Failed);
-                    return None;
-                }
-            }
-        }
         self.sync_oom_pressure();
         let (max_dim, max_mips) = self.gui_image_limits();
         // Fixed-step runs decode here, so captures don't depend on the
@@ -2967,10 +3481,16 @@ impl Gui {
         } else {
             base.size
         };
+        let cpu_copy = (base.pixels.len() <= 1024 * 1024).then(|| Arc::new(base.clone()));
         let handle = ctx.load_texture(format!("gui:{id}"), base, egui::TextureOptions::LINEAR);
         let added_bytes = base_bytes.saturating_add(mip_bytes);
         self.gui_vram_bytes = self.gui_vram_bytes.saturating_add(added_bytes);
-        let out = (handle.id(), size);
+        let tid = handle.id();
+        let out = (tid, size);
+        if let Some(cpu) = cpu_copy {
+            self.images_cpu.insert(id.to_string(), cpu);
+            self.tex_to_id.insert(tid, id.to_string());
+        }
         self.images.insert(
             id.to_string(),
             Img::Ready {
@@ -2984,6 +3504,33 @@ impl Gui {
         );
         share().loaded.insert(id.to_string());
         Some(out)
+    }
+
+    /// An image as an egui texture with nearest-neighbor filtering (`ResampleMode::Pixelated`).
+    pub fn texture_nearest(
+        &mut self,
+        ctx: &egui::Context,
+        store: &mut AssetStore,
+        doc_dir: Option<&std::path::Path>,
+        id: &str,
+    ) -> Option<(egui::TextureId, [usize; 2])> {
+        let (base_tid, size) = self.texture(ctx, store, doc_dir, id)?;
+        if rustudio_core::editable_source::image_key(id).is_some() {
+            return Some((base_tid, size));
+        }
+        if let Some(handle) = self.images_nearest.get(id) {
+            return Some((handle.id(), size));
+        }
+        let cpu = self.images_cpu.get(id)?;
+        let handle = ctx.load_texture(
+            format!("gui-nearest:{id}"),
+            (**cpu).clone(),
+            egui::TextureOptions::NEAREST,
+        );
+        let tid = handle.id();
+        self.tex_to_id.insert(tid, id.to_string());
+        self.images_nearest.insert(id.to_string(), handle);
+        Some((tid, size))
     }
 
     /// Straight (unpremultiplied) RGBA texture for 3D effects (ParticleEmitter,
@@ -3317,6 +3864,7 @@ fn half_image(src: &egui::ColorImage) -> egui::ColorImage {
 // ------------------------------------------------------------------ rich text
 
 /// One run of rich text.
+#[derive(Clone, Debug, Default)]
 struct Run {
     text: String,
     bold: bool,
@@ -3326,12 +3874,27 @@ struct Run {
     color: Option<[f32; 3]>,
     size: Option<f32>,
     transparency: Option<f32>,
+    font_face: Option<String>,
+    weight: Option<u32>,
+    smallcaps: bool,
+    mark_color: Option<[f32; 3]>,
+    mark_transparency: Option<f32>,
+    stroke_color: Option<[f32; 3]>,
+    stroke_thickness: Option<f32>,
+    stroke_joins: Option<u32>,
     stroke_transparency: Option<f32>,
 }
 
 fn parse_color(s: &str) -> Option<[f32; 3]> {
     let s = s.trim();
     if let Some(h) = s.strip_prefix('#') {
+        if h.len() == 3 {
+            let v = u32::from_str_radix(h, 16).ok()?;
+            let r = ((v >> 8) & 15) * 17;
+            let g = ((v >> 4) & 15) * 17;
+            let b = (v & 15) * 17;
+            return Some([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]);
+        }
         let v = u32::from_str_radix(h, 16).ok()?;
         return Some([
             ((v >> 16) & 255) as f32 / 255.0,
@@ -3348,19 +3911,48 @@ fn parse_color(s: &str) -> Option<[f32; 3]> {
 }
 
 fn attr(tag: &str, name: &str) -> Option<String> {
-    let i = tag.find(&format!("{name}="))?;
-    let rest = &tag[i + name.len() + 1..];
-    let q = rest.chars().next()?;
-    if q == '"' || q == '\'' {
-        let end = rest[1..].find(q)?;
-        Some(rest[1..1 + end].to_string())
-    } else {
-        Some(
-            rest.split_whitespace()
-                .next()?
-                .trim_end_matches('>')
-                .to_string(),
-        )
+    let lower = tag.to_ascii_lowercase();
+    let needle = format!("{}=", name.to_ascii_lowercase());
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find(&needle) {
+        let i = from + rel;
+        let ok_boundary = i == 0 || lower.as_bytes()[i - 1].is_ascii_whitespace();
+        if ok_boundary {
+            let rest = &tag[i + needle.len()..];
+            let q = rest.chars().next()?;
+            return if q == '"' || q == '\'' {
+                let end = rest[1..].find(q)?;
+                Some(rest[1..1 + end].to_string())
+            } else {
+                Some(
+                    rest.split_whitespace()
+                        .next()?
+                        .trim_end_matches(['>', '/'])
+                        .to_string(),
+                )
+            };
+        }
+        from = i + 1;
+    }
+    None
+}
+
+fn parse_font_weight(w: &str) -> Option<u32> {
+    let w = w.trim();
+    if let Ok(n) = w.parse::<u32>() {
+        return Some(n.clamp(100, 900));
+    }
+    match w.to_ascii_lowercase().as_str() {
+        "thin" => Some(100),
+        "extralight" => Some(200),
+        "light" => Some(300),
+        "regular" => Some(400),
+        "medium" => Some(500),
+        "semibold" => Some(600),
+        "bold" => Some(700),
+        "extrabold" => Some(800),
+        "heavy" => Some(900),
+        _ => None,
     }
 }
 
@@ -3372,8 +3964,9 @@ fn unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
-/// Roblox RichText: <b> <i> <u> <s> <font color size transparency weight>
-/// <br/> <uppercase>/<uc> <smallcaps>/<sc> (as uppercase) and the XML escapes.
+/// Roblox RichText: `<b> <i> <u> <s> <font color size transparency weight face family>`
+/// `<stroke color thickness joins transparency> <mark color transparency>`
+/// `<br/> <uppercase>/<uc> <smallcaps>/<sc> <comment> <!-- ... -->` and XML escapes.
 fn rich_runs(src: &str) -> Vec<Run> {
     #[derive(Clone, Default)]
     struct St {
@@ -3382,22 +3975,30 @@ fn rich_runs(src: &str) -> Vec<Run> {
         u: bool,
         s: bool,
         upper: bool,
+        smallcaps: bool,
+        comment: bool,
         color: Option<[f32; 3]>,
         size: Option<f32>,
         tr: Option<f32>,
+        font_face: Option<String>,
+        weight: Option<u32>,
+        mark_color: Option<[f32; 3]>,
+        mark_tr: Option<f32>,
+        stroke_color: Option<[f32; 3]>,
+        stroke_thickness: Option<f32>,
+        stroke_joins: Option<u32>,
         stroke_tr: Option<f32>,
     }
     let mut stack: Vec<(String, St)> = Vec::new();
     let mut st = St::default();
     let mut out = Vec::new();
     let mut rest = src;
-    let push = |out: &mut Vec<Run>, text: &str, st: &St| {
+    let push_run = |out: &mut Vec<Run>, text: String, st: &St, smallcaps: bool| {
         if text.is_empty() {
             return;
         }
-        let t = unescape(text);
         out.push(Run {
-            text: if st.upper { t.to_uppercase() } else { t },
+            text,
             bold: st.b,
             italic: st.i,
             underline: st.u,
@@ -3405,11 +4006,57 @@ fn rich_runs(src: &str) -> Vec<Run> {
             color: st.color,
             size: st.size,
             transparency: st.tr,
+            font_face: st.font_face.clone(),
+            weight: st.weight,
+            smallcaps,
+            mark_color: st.mark_color,
+            mark_transparency: st.mark_tr,
+            stroke_color: st.stroke_color,
+            stroke_thickness: st.stroke_thickness,
+            stroke_joins: st.stroke_joins,
             stroke_transparency: st.stroke_tr,
         });
     };
+    let push = |out: &mut Vec<Run>, text: &str, st: &St| {
+        if text.is_empty() || st.comment {
+            return;
+        }
+        let t = unescape(text);
+        if st.upper {
+            push_run(out, t.to_uppercase(), st, false);
+        } else if st.smallcaps {
+            // Split lowercase letters (rendered as scaled-down uppercase) from other characters.
+            let mut cur = String::new();
+            let mut cur_small = false;
+            for ch in t.chars() {
+                let is_low = ch.is_lowercase();
+                if !cur.is_empty() && is_low != cur_small {
+                    push_run(out, std::mem::take(&mut cur), st, cur_small);
+                }
+                cur_small = is_low;
+                if is_low {
+                    for u in ch.to_uppercase() {
+                        cur.push(u);
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+            push_run(out, cur, st, cur_small);
+        } else {
+            push_run(out, t, st, false);
+        }
+    };
     while let Some(lt) = rest.find('<') {
         push(&mut out, &rest[..lt], &st);
+        if rest[lt..].starts_with("<!--") {
+            if let Some(end) = rest[lt + 4..].find("-->") {
+                rest = &rest[lt + 4 + end + 3..];
+                continue;
+            } else {
+                return out;
+            }
+        }
         let Some(gt) = rest[lt..].find('>') else {
             push(&mut out, &rest[lt..], &st);
             return out;
@@ -3440,7 +4087,8 @@ fn rich_runs(src: &str) -> Vec<Run> {
             "i" => st.i = true,
             "u" => st.u = true,
             "s" => st.s = true,
-            "uppercase" | "uc" | "smallcaps" | "sc" => st.upper = true,
+            "uppercase" | "uc" => st.upper = true,
+            "smallcaps" | "sc" => st.smallcaps = true,
             "font" => {
                 if let Some(c) = attr(tag, "color").and_then(|c| parse_color(&c)) {
                     st.color = Some(c);
@@ -3451,18 +4099,45 @@ fn rich_runs(src: &str) -> Vec<Run> {
                 if let Some(t) = attr(tag, "transparency").and_then(|s| s.parse().ok()) {
                     st.tr = Some(t);
                 }
-                if attr(tag, "weight").is_some_and(|w| {
-                    w.eq_ignore_ascii_case("bold") || w.parse::<u32>().is_ok_and(|n| n >= 600)
-                }) {
-                    st.b = true;
+                if let Some(f) = attr(tag, "family").or_else(|| attr(tag, "face")) {
+                    st.font_face = Some(f);
+                }
+                if let Some(w) = attr(tag, "weight").and_then(|w| parse_font_weight(&w)) {
+                    st.weight = Some(w);
+                    if w >= 600 {
+                        st.b = true;
+                    }
                 }
             }
             "stroke" => {
+                if let Some(c) = attr(tag, "color").and_then(|c| parse_color(&c)) {
+                    st.stroke_color = Some(c);
+                }
+                if let Some(th) = attr(tag, "thickness").and_then(|s| s.parse().ok()) {
+                    st.stroke_thickness = Some(th);
+                }
+                if let Some(j) = attr(tag, "joins") {
+                    st.stroke_joins = Some(match j.trim().to_ascii_lowercase().as_str() {
+                        "bevel" => 1,
+                        "miter" => 2,
+                        _ => 0,
+                    });
+                }
                 if let Some(t) = attr(tag, "transparency").and_then(|s| s.parse().ok()) {
                     st.stroke_tr = Some(t);
                 }
             }
-            "mark" | "comment" => {}
+            "mark" => {
+                let c = attr(tag, "color")
+                    .and_then(|c| parse_color(&c))
+                    .unwrap_or([1.0, 1.0, 0.0]);
+                st.mark_color = Some(c);
+                st.mark_tr = Some(
+                    attr(tag, "transparency")
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0.0),
+                );
+            }
             _ => {
                 // Not a tag Roblox knows: shown as text.
                 push(&mut out, &format!("<{tag}>"), &st);
@@ -3474,6 +4149,65 @@ fn rich_runs(src: &str) -> Vec<Run> {
         }
     }
     push(&mut out, rest, &st);
+    out
+}
+
+/// Returns true if `c` extends the preceding grapheme cluster (combining mark,
+/// variation selector, or skin-tone modifier).
+fn is_grapheme_extender(c: char) -> bool {
+    let u = c as u32;
+    matches!(
+        u,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0x1F3FB..=0x1F3FF
+            | 0xE0100..=0xE01EF
+    )
+}
+
+/// Truncate parsed RichText runs to at most `max_vis` visible grapheme clusters
+/// (applied after tag parsing so markup tags do not consume grapheme budget).
+fn truncate_runs_graphemes(runs: Vec<Run>, max_vis: i32) -> Vec<Run> {
+    if max_vis < 0 {
+        return runs;
+    }
+    if max_vis == 0 {
+        return Vec::new();
+    }
+    let limit = max_vis as usize;
+    let mut count = 0usize;
+    let mut out = Vec::with_capacity(runs.len());
+    let mut prev_zwj = false;
+    for mut run in runs {
+        let mut cut: Option<usize> = None;
+        for (idx, ch) in run.text.char_indices() {
+            if ch == '\u{200D}' {
+                prev_zwj = true;
+                continue;
+            }
+            let extends = prev_zwj || is_grapheme_extender(ch);
+            prev_zwj = false;
+            if !extends {
+                if count == limit {
+                    cut = Some(idx);
+                    break;
+                }
+                count += 1;
+            }
+        }
+        if let Some(byte_end) = cut {
+            run.text.truncate(byte_end);
+            if !run.text.is_empty() {
+                out.push(run);
+            }
+            break;
+        }
+        out.push(run);
+    }
     out
 }
 

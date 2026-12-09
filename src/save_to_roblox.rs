@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use egui::{Align, Align2, Color32, Context, Id, Layout, RichText, Stroke, Vec2};
+use egui::{Align, Align2, Context, Id, Layout, RichText, Stroke, Vec2};
 use rbx_dom_weak::types::Ref;
 
 use rustudio_account::cloud::{AssetUploadRequest, UploadedAsset};
@@ -87,6 +87,85 @@ pub fn infer_kind(doc: &Document, sel: &[Ref]) -> SaveAssetKind {
     }
 }
 
+fn selection_has_package_link(doc: &Document, roots: &[Ref]) -> bool {
+    let mut stack: Vec<Ref> = roots.to_vec();
+    while let Some(r) = stack.pop() {
+        let Some(inst) = doc.dom.get_by_ref(r) else {
+            continue;
+        };
+        if inst.class == "PackageLink" {
+            return true;
+        }
+        stack.extend_from_slice(inst.children());
+    }
+    false
+}
+
+/// Encodes `sel` to binary `.rbxm` for Roblox upload. For `SaveAssetKind::Model`,
+/// strips any `PackageLink` instances from a temporary cloned export subtree
+/// (leaving the live document untouched) so Roblox does not reject Creator Store
+/// model uploads with "The user is not authorized to distribute packages".
+///
+/// Returns `(rbxm_bytes, stripped_package_link_count)`.
+pub fn encode_selection_for_upload(
+    doc: &Document,
+    sel: &[Ref],
+    kind: SaveAssetKind,
+) -> Result<(Vec<u8>, usize), String> {
+    let top = doc.top_level(sel);
+    if top.is_empty() {
+        return Err("Selection is empty.".into());
+    }
+    if kind != SaveAssetKind::Model || !selection_has_package_link(doc, &top) {
+        return doc.encode(&top, false).map(|bytes| (bytes, 0));
+    }
+
+    let mut export_dom = rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
+    let mut export_roots = doc.dom.clone_multiple_into_external(&top, &mut export_dom);
+    if rustudio_core::terrain_store::has_stand_in(&doc.dom) {
+        rustudio_core::terrain_store::materialize(&mut export_dom);
+    }
+
+    let pkg_refs: Vec<Ref> = export_roots
+        .iter()
+        .flat_map(|&root| export_dom.descendants_of(root))
+        .filter(|inst| inst.class == "PackageLink")
+        .map(|inst| inst.referent())
+        .collect();
+    let mut stripped = 0usize;
+    for r in pkg_refs {
+        if export_dom.get_by_ref(r).is_some() {
+            export_roots.retain(|&root| root != r);
+            export_dom.destroy(r);
+            stripped += 1;
+        }
+    }
+    if export_roots.is_empty() {
+        return Err(
+            "Selection only contains PackageLink instances, which cannot be uploaded as a Model."
+                .into(),
+        );
+    }
+
+    let mut out = Vec::new();
+    doc::binary_to_writer(&mut out, &export_dom, &export_roots).map_err(|e| e.to_string())?;
+    Ok((out, stripped))
+}
+
+fn format_upload_error(raw: String) -> String {
+    if raw
+        .to_ascii_lowercase()
+        .contains("not authorized to distribute packages")
+    {
+        format!(
+            "Roblox rejected this upload because it contains restricted package data ({raw}). \
+             Remove any PackageLink instances or upload to a group/account authorized to distribute packages."
+        )
+    } else {
+        raw
+    }
+}
+
 /// A creator entry in the Save to Roblox dialog (`Me` or a Roblox Group).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreatorOption {
@@ -153,6 +232,7 @@ pub struct SaveToRobloxDialog {
     pub title: String,
     pub description: String,
     rbxm_bytes: Vec<u8>,
+    stripped_package_links: usize,
     creator_index: usize,
     creators: Vec<CreatorOption>,
     loading_creators: bool,
@@ -219,6 +299,7 @@ impl SaveToRobloxDialog {
             title,
             description: String::new(),
             rbxm_bytes,
+            stripped_package_links: 0,
             creator_index: 0,
             creators,
             loading_creators: signed_in,
@@ -238,6 +319,11 @@ impl SaveToRobloxDialog {
 
     pub fn is_uploading(&self) -> bool {
         matches!(self.status, Status::Uploading)
+    }
+
+    pub fn with_stripped_package_links(mut self, count: usize) -> Self {
+        self.stripped_package_links = count;
+        self
     }
 
     /// Polls background worker replies and renders the Asset Configuration window.
@@ -297,17 +383,29 @@ impl SaveToRobloxDialog {
         let accent = rustudio_engine::theme::accent();
         let text_col = rustudio_engine::theme::text();
         let dimmed = rustudio_engine::theme::text_dim();
-        let list_bg = rustudio_engine::theme::panel_dark();
+        let dark = rustudio_engine::theme::is_dark();
+        let list_bg = if dark {
+            rustudio_engine::theme::panel_dark()
+        } else {
+            rustudio_engine::theme::faint_bg()
+        };
         let border = rustudio_engine::theme::divider();
+        let success_col = rustudio_engine::theme::success();
+        let error_col = rustudio_engine::theme::error();
 
         let mut open = true;
         let mut close_clicked = false;
         let win_title = format!("Asset Configuration — Save {} to Roblox", self.kind.label());
         let screen = ctx.content_rect();
-        let win_w = (screen.width() - 24.0).clamp(280.0, 450.0);
-        let inner_w = (win_w - 20.0).max(260.0);
-        let field_w = (inner_w - 115.0).max(140.0);
-        let max_body_h = (screen.height() - 64.0).max(180.0);
+        let win_w = (screen.width() - 24.0).clamp(300.0, 480.0);
+        let inner_w = (win_w - 36.0).max(260.0);
+        let field_w = (inner_w - 110.0).max(140.0);
+        let max_body_h = (screen.height() - 120.0).max(180.0);
+
+        let window_frame = egui::Frame::window(&ctx.global_style())
+            .fill(rustudio_engine::theme::panel())
+            .stroke(Stroke::new(1.0, border))
+            .inner_margin(egui::Margin::ZERO);
 
         egui::Window::new(win_title)
             .id(window_id)
@@ -315,13 +413,11 @@ impl SaveToRobloxDialog {
             .resizable(false)
             .open(&mut open)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .constrain_to(screen)
             .fixed_size(Vec2::new(win_w, 0.0))
+            .frame(window_frame)
             .show(ctx, |ui| {
-                ui.set_min_width(inner_w);
-                egui::ScrollArea::vertical()
-                    .max_height(max_body_h)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
+                ui.set_min_width(win_w);
 
                 // Completion view
                 if let Status::Succeeded {
@@ -331,364 +427,467 @@ impl SaveToRobloxDialog {
                 } = self.status
                 {
                     let uri = format!("rbxassetid://{asset_id}");
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("✔")
-                                .color(Color32::from_rgb(80, 210, 120))
-                                .size(18.0)
-                                .strong(),
-                        );
-                        let heading = match revision_id {
-                            Some(v) if self.overwrite_mode => format!(
-                                "Successfully updated {} (version {v})",
-                                self.kind.label().to_ascii_lowercase()
-                            ),
-                            _ => format!(
-                                "Successfully submitted {}!",
-                                self.kind.label().to_ascii_lowercase()
-                            ),
-                        };
-                        ui.label(RichText::new(heading).color(text_col).size(14.0).strong());
-                    });
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("ID:").color(dimmed));
-                        let mut id_str = asset_id.to_string();
-                        ui.add(
-                            egui::TextEdit::singleline(&mut id_str)
-                                .desired_width(140.0)
-                                .interactive(true),
-                        );
-                        if ui.button("Copy ID").clicked() {
-                            ctx.copy_text(asset_id.to_string());
-                            *copied = true;
-                        }
-                        if ui.button("Copy rbxassetid://").clicked() {
-                            ctx.copy_text(uri.clone());
-                            *copied = true;
-                        }
-                    });
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(&uri).monospace().small().color(dimmed));
-                    if *copied {
-                        ui.label(
-                            RichText::new("Copied to clipboard")
-                                .small()
-                                .color(Color32::from_rgb(80, 210, 120)),
-                        );
-                    }
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("Close").color(Color32::WHITE))
-                                    .fill(accent)
-                                    .min_size(Vec2::new(88.0, 26.0)),
-                            )
-                            .clicked()
-                        {
-                            close_clicked = true;
-                        }
-                    });
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin::symmetric(18, 16))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let (ir, _) = ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::hover());
+                                ui.painter().circle_filled(
+                                    ir.center(),
+                                    11.0,
+                                    success_col.gamma_multiply(if dark { 0.2 } else { 0.14 }),
+                                );
+                                let c = ir.center();
+                                let check_stroke = Stroke::new(2.0, success_col);
+                                ui.painter().line_segment(
+                                    [egui::pos2(c.x - 4.5, c.y + 0.5), egui::pos2(c.x - 1.2, c.y + 3.8)],
+                                    check_stroke,
+                                );
+                                ui.painter().line_segment(
+                                    [egui::pos2(c.x - 1.2, c.y + 3.8), egui::pos2(c.x + 4.8, c.y - 3.2)],
+                                    check_stroke,
+                                );
+                                let heading = match revision_id {
+                                    Some(v) if self.overwrite_mode => format!(
+                                        "Successfully updated {} (version {v})",
+                                        self.kind.label().to_ascii_lowercase()
+                                    ),
+                                    _ => format!(
+                                        "Successfully submitted {}!",
+                                        self.kind.label().to_ascii_lowercase()
+                                    ),
+                                };
+                                ui.label(RichText::new(heading).color(text_col).size(14.5).strong());
+                            });
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Asset ID").color(dimmed));
+                                let mut id_str = asset_id.to_string();
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut id_str)
+                                        .desired_width(140.0)
+                                        .interactive(true),
+                                );
+                                if ui.button("Copy ID").clicked() {
+                                    ctx.copy_text(asset_id.to_string());
+                                    *copied = true;
+                                }
+                                if ui.button("Copy URI").clicked() {
+                                    ctx.copy_text(uri.clone());
+                                    *copied = true;
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(&uri).monospace().small().color(dimmed));
+                            if *copied {
+                                ui.add_space(4.0);
+                                ui.label(RichText::new("Copied to clipboard").small().color(success_col));
+                            }
+                        });
+                    egui::Frame::NONE
+                        .fill(list_bg)
+                        .stroke(Stroke::new(1.0, border))
+                        .inner_margin(egui::Margin::symmetric(18, 10))
+                        .show(ui, |ui| {
+                            ui.set_min_width(inner_w);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Close")
+                                                .size(13.0)
+                                                .color(rustudio_engine::theme::text_on(accent)),
+                                        )
+                                        .fill(accent)
+                                        .corner_radius(egui::CornerRadius::same(6))
+                                        .min_size(Vec2::new(88.0, 30.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    close_clicked = true;
+                                }
+                            });
+                        });
                     return;
                 }
 
                 if uploading {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(18.0);
-                        ui.spinner();
-                        ui.add_space(10.0);
-                        let verb = if self.overwrite_mode {
-                            format!(
-                                "Updating {} on Roblox...",
-                                self.kind.label().to_ascii_lowercase()
-                            )
-                        } else {
-                            format!(
-                                "Saving {} to Roblox...",
-                                self.kind.label().to_ascii_lowercase()
-                            )
-                        };
-                        ui.label(RichText::new(verb).color(text_col));
-                        ui.add_space(18.0);
-                    });
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin::symmetric(18, 28))
+                        .show(ui, |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.add(egui::Spinner::new().size(22.0));
+                                ui.add_space(10.0);
+                                let verb = if self.overwrite_mode {
+                                    format!(
+                                        "Updating {} on Roblox…",
+                                        self.kind.label().to_ascii_lowercase()
+                                    )
+                                } else {
+                                    format!(
+                                        "Saving {} to Roblox…",
+                                        self.kind.label().to_ascii_lowercase()
+                                    )
+                                };
+                                ui.label(RichText::new(verb).size(13.5).color(text_col));
+                            });
+                        });
                     return;
                 }
 
-                if !self.signed_in {
-                    egui::Frame::NONE
-                        .fill(rustudio_engine::theme::warn().gamma_multiply(0.18))
-                        .stroke(Stroke::new(1.0, rustudio_engine::theme::warn().gamma_multiply(0.55)))
-                        .corner_radius(4.0)
-                        .inner_margin(egui::Margin::same(8))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(
-                                    "You are not signed in. Sign in via the Account menu to save assets to Roblox.",
-                                )
-                                .color(rustudio_engine::theme::text())
-                                .small(),
-                            );
-                        });
-                    ui.add_space(8.0);
-                }
+                let mut current_group_out = None;
+                let mut can_submit = false;
+                let mut parsed_overwrite = None;
 
-                // Mode toggle: Create New vs Overwrite Existing
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(!self.overwrite_mode, "Create New")
-                        .clicked()
-                    {
-                        self.overwrite_mode = false;
-                    }
-                    if ui
-                        .selectable_label(self.overwrite_mode, "Overwrite Existing...")
-                        .clicked()
-                    {
-                        self.overwrite_mode = true;
-                    }
-                });
-                ui.separator();
-                ui.add_space(6.0);
-
-                let selected_label = self
-                    .creators
-                    .get(self.creator_index)
-                    .map(|c| c.label.as_str())
-                    .unwrap_or("Me");
-
-                egui::Grid::new((window_id, "form_grid"))
-                    .num_columns(2)
-                    .spacing([12.0, 8.0])
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(18, 14))
                     .show(ui, |ui| {
-                        ui.label(RichText::new("Title").color(text_col));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.title)
-                                .char_limit(50)
-                                .desired_width(field_w)
-                                .hint_text(format!("{} name", self.kind.label())),
-                        );
-                        ui.end_row();
+                        ui.set_min_width(inner_w);
+                        egui::ScrollArea::vertical()
+                            .max_height(max_body_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                if !self.signed_in {
+                                    egui::Frame::NONE
+                                        .fill(rustudio_engine::theme::warn().gamma_multiply(if dark { 0.16 } else { 0.12 }))
+                                        .stroke(Stroke::new(1.0, rustudio_engine::theme::warn().gamma_multiply(0.5)))
+                                        .corner_radius(6.0)
+                                        .inner_margin(egui::Margin::symmetric(10, 8))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(
+                                                    "You are not signed in. Sign in via the Account menu to save assets to Roblox.",
+                                                )
+                                                .color(text_col)
+                                                .small(),
+                                            );
+                                        });
+                                    ui.add_space(10.0);
+                                }
 
-                        ui.label(RichText::new("Description").color(text_col));
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.description)
-                                .char_limit(1000)
-                                .desired_rows(3)
-                                .desired_width(field_w)
-                                .hint_text("Optional description"),
-                        );
-                        ui.end_row();
+                                if self.stripped_package_links > 0 {
+                                    let noun = if self.stripped_package_links == 1 {
+                                        "PackageLink"
+                                    } else {
+                                        "PackageLinks"
+                                    };
+                                    egui::Frame::NONE
+                                        .fill(accent.gamma_multiply(if dark { 0.14 } else { 0.10 }))
+                                        .stroke(Stroke::new(1.0, accent.gamma_multiply(0.4)))
+                                        .corner_radius(6.0)
+                                        .inner_margin(egui::Margin::symmetric(10, 8))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Removed {} {noun} from the exported copy for Roblox Creator Store compatibility (your scene was not modified).",
+                                                    self.stripped_package_links,
+                                                ))
+                                                .color(text_col)
+                                                .small(),
+                                            );
+                                        });
+                                    ui.add_space(10.0);
+                                }
 
-                        ui.label(RichText::new("Creator").color(text_col));
-                        ui.horizontal(|ui| {
-                            egui::ComboBox::from_id_salt((window_id, "creator"))
-                                .width((field_w - 40.0).max(120.0))
-                                .selected_text(selected_label)
-                                .show_ui(ui, |ui| {
-                                    for (idx, creator) in self.creators.iter().enumerate() {
-                                        ui.selectable_value(
-                                            &mut self.creator_index,
-                                            idx,
-                                            &creator.label,
-                                        );
+                                // Mode toggle: Create New vs Overwrite Existing
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    for (is_ow, lbl) in [(false, "Create New"), (true, "Overwrite Existing…")] {
+                                        let active = self.overwrite_mode == is_ow;
+                                        let fill = if active {
+                                            accent
+                                        } else if dark {
+                                            rustudio_engine::theme::panel_alt()
+                                        } else {
+                                            rustudio_engine::theme::faint_bg()
+                                        };
+                                        let fg = if active {
+                                            rustudio_engine::theme::text_on(accent)
+                                        } else {
+                                            text_col
+                                        };
+                                        let mut btn = egui::Button::new(RichText::new(lbl).size(12.5).color(fg))
+                                            .fill(fill)
+                                            .corner_radius(egui::CornerRadius::same(6))
+                                            .min_size(Vec2::new(100.0, 28.0));
+                                        if !active {
+                                            btn = btn.stroke(Stroke::new(1.0, border));
+                                        }
+                                        if ui.add(btn).clicked() {
+                                            self.overwrite_mode = is_ow;
+                                        }
                                     }
                                 });
-                            if self.loading_creators {
-                                ui.spinner();
-                            }
-                        });
-                        ui.end_row();
+                                ui.add_space(10.0);
+                                ui.separator();
+                                ui.add_space(10.0);
 
-                        ui.label(RichText::new("Asset Type").color(dimmed));
-                        ui.label(RichText::new(self.kind.label()).color(dimmed));
-                        ui.end_row();
-                    });
+                                let selected_label = self
+                                    .creators
+                                    .get(self.creator_index)
+                                    .map(|c| c.label.as_str())
+                                    .unwrap_or("Me");
 
-                let current_group = self
-                    .creators
-                    .get(self.creator_index)
-                    .and_then(|c| c.group_id);
-
-                if self.overwrite_mode {
-                    if self.signed_in
-                        && !self.loading_existing
-                        && self.existing_loaded_for != Some(current_group)
-                    {
-                        self.trigger_load_existing(current_group);
-                    }
-
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Target Asset ID").color(text_col));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.existing_asset_id_text)
-                                .desired_width((inner_w - 215.0).max(110.0))
-                                .hint_text("123456789 or rbxassetid://..."),
-                        );
-                        if self.signed_in
-                            && !self.loading_existing
-                            && ui.small_button("Refresh").clicked()
-                        {
-                            self.trigger_load_existing(current_group);
-                        }
-                    });
-
-                    ui.add_space(4.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.existing_filter)
-                            .desired_width((inner_w - 25.0).max(200.0))
-                            .hint_text(format!("Filter existing {}...", self.kind.plural_lower())),
-                    );
-                    ui.add_space(4.0);
-
-                    egui::Frame::NONE
-                        .fill(list_bg)
-                        .stroke(Stroke::new(1.0, border))
-                        .corner_radius(3.0)
-                        .inner_margin(egui::Margin::same(4))
-                        .show(ui, |ui| {
-                            ui.set_width((inner_w - 22.0).max(200.0));
-                            ui.set_min_height(110.0);
-                            if self.loading_existing {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Loading existing {}...",
-                                            self.kind.plural_lower()
-                                        ))
-                                        .small()
-                                        .color(dimmed),
-                                    );
-                                });
-                            } else if let Some(err) = &self.existing_error {
-                                ui.label(
-                                    RichText::new(err)
-                                        .small()
-                                        .color(Color32::from_rgb(235, 110, 110)),
-                                );
-                            } else if self.existing_assets.is_empty() {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "No existing {} found for this creator. You can still enter an Asset ID above.",
-                                        self.kind.plural_lower()
-                                    ))
-                                    .small()
-                                    .color(dimmed),
-                                );
-                            } else {
-                                let filter = self.existing_filter.trim().to_ascii_lowercase();
-                                let parsed_cur = parse_asset_id(&self.existing_asset_id_text);
-                                egui::ScrollArea::vertical()
-                                    .max_height(120.0)
+                                egui::Grid::new((window_id, "form_grid"))
+                                    .num_columns(2)
+                                    .spacing([12.0, 10.0])
                                     .show(ui, |ui| {
-                                        for item in &self.existing_assets {
-                                            if !filter.is_empty()
-                                                && !item.name.to_ascii_lowercase().contains(&filter)
-                                                && !item.id.to_string().contains(&filter)
-                                            {
-                                                continue;
+                                        ui.label(RichText::new("Title").color(text_col));
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.title)
+                                                .char_limit(50)
+                                                .desired_width(field_w)
+                                                .hint_text(format!("{} name", self.kind.label())),
+                                        );
+                                        ui.end_row();
+
+                                        ui.label(RichText::new("Description").color(text_col));
+                                        ui.add(
+                                            egui::TextEdit::multiline(&mut self.description)
+                                                .char_limit(1000)
+                                                .desired_rows(3)
+                                                .desired_width(field_w)
+                                                .hint_text("Optional description"),
+                                        );
+                                        ui.end_row();
+
+                                        ui.label(RichText::new("Creator").color(text_col));
+                                        ui.horizontal(|ui| {
+                                            egui::ComboBox::from_id_salt((window_id, "creator"))
+                                                .width((field_w - 36.0).max(120.0))
+                                                .selected_text(selected_label)
+                                                .show_ui(ui, |ui| {
+                                                    for (idx, creator) in self.creators.iter().enumerate() {
+                                                        ui.selectable_value(
+                                                            &mut self.creator_index,
+                                                            idx,
+                                                            &creator.label,
+                                                        );
+                                                    }
+                                                });
+                                            if self.loading_creators {
+                                                ui.spinner();
                                             }
-                                            let selected = parsed_cur == Some(item.id);
-                                            let row = format!("{}  ({})", item.name, item.id);
-                                            if ui.selectable_label(selected, row).clicked() {
-                                                self.existing_asset_id_text = item.id.to_string();
-                                                if self.title.trim().is_empty()
-                                                    || self.title == self.kind.label()
-                                                {
-                                                    self.title = item.name.clone();
-                                                }
-                                            }
+                                        });
+                                        ui.end_row();
+
+                                        ui.label(RichText::new("Asset Type").color(dimmed));
+                                        ui.label(RichText::new(self.kind.label()).color(dimmed));
+                                        ui.end_row();
+                                    });
+
+                                let current_group = self
+                                    .creators
+                                    .get(self.creator_index)
+                                    .and_then(|c| c.group_id);
+                                current_group_out = current_group;
+
+                                if self.overwrite_mode {
+                                    if self.signed_in
+                                        && !self.loading_existing
+                                        && self.existing_loaded_for != Some(current_group)
+                                    {
+                                        self.trigger_load_existing(current_group);
+                                    }
+
+                                    ui.add_space(10.0);
+                                    ui.separator();
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Target Asset ID").color(text_col));
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.existing_asset_id_text)
+                                                .desired_width((inner_w - 205.0).max(110.0))
+                                                .hint_text("123456789 or rbxassetid://…"),
+                                        );
+                                        if self.signed_in
+                                            && !self.loading_existing
+                                            && ui.small_button("Refresh").clicked()
+                                        {
+                                            self.trigger_load_existing(current_group);
                                         }
                                     });
+
+                                    ui.add_space(6.0);
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.existing_filter)
+                                            .desired_width(inner_w)
+                                            .hint_text(format!("Filter existing {}…", self.kind.plural_lower())),
+                                    );
+                                    ui.add_space(6.0);
+
+                                    egui::Frame::NONE
+                                        .fill(list_bg)
+                                        .stroke(Stroke::new(1.0, border))
+                                        .corner_radius(6.0)
+                                        .inner_margin(egui::Margin::same(6))
+                                        .show(ui, |ui| {
+                                            ui.set_width((inner_w - 14.0).max(200.0));
+                                            ui.set_min_height(110.0);
+                                            if self.loading_existing {
+                                                ui.horizontal(|ui| {
+                                                    ui.spinner();
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "Loading existing {}…",
+                                                            self.kind.plural_lower()
+                                                        ))
+                                                        .small()
+                                                        .color(dimmed),
+                                                    );
+                                                });
+                                            } else if let Some(err) = &self.existing_error {
+                                                ui.label(RichText::new(err).small().color(error_col));
+                                            } else if self.existing_assets.is_empty() {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "No existing {} found for this creator. You can still enter an Asset ID above.",
+                                                        self.kind.plural_lower()
+                                                    ))
+                                                    .small()
+                                                    .color(dimmed),
+                                                );
+                                            } else {
+                                                let filter = self.existing_filter.trim().to_ascii_lowercase();
+                                                let parsed_cur = parse_asset_id(&self.existing_asset_id_text);
+                                                egui::ScrollArea::vertical()
+                                                    .max_height(126.0)
+                                                    .show(ui, |ui| {
+                                                        for item in &self.existing_assets {
+                                                            if !filter.is_empty()
+                                                                && !item.name.to_ascii_lowercase().contains(&filter)
+                                                                && !item.id.to_string().contains(&filter)
+                                                            {
+                                                                continue;
+                                                            }
+                                                            let selected = parsed_cur == Some(item.id);
+                                                            let row = format!("{}  ({})", item.name, item.id);
+                                                            if ui
+                                                                .add(
+                                                                    egui::Button::selectable(selected, row)
+                                                                        .truncate()
+                                                                        .min_size(Vec2::new(ui.available_width(), 24.0)),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                self.existing_asset_id_text = item.id.to_string();
+                                                                if self.title.trim().is_empty()
+                                                                    || self.title == self.kind.label()
+                                                                {
+                                                                    self.title = item.name.clone();
+                                                                }
+                                                            }
+                                                        }
+                                                    });
+                                            }
+                                        });
+                                }
+
+                                if let Status::Failed(ref err) = self.status {
+                                    ui.add_space(10.0);
+                                    egui::Frame::NONE
+                                        .fill(error_col.gamma_multiply(if dark { 0.16 } else { 0.10 }))
+                                        .stroke(Stroke::new(1.0, error_col.gamma_multiply(0.45)))
+                                        .corner_radius(6.0)
+                                        .inner_margin(egui::Margin::symmetric(10, 7))
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new(err).color(error_col).small());
+                                        });
+                                }
+
+                                parsed_overwrite = if self.overwrite_mode {
+                                    parse_asset_id(&self.existing_asset_id_text)
+                                } else {
+                                    None
+                                };
+                                let title_ok = !self.title.trim().is_empty();
+                                let overwrite_ok = !self.overwrite_mode || parsed_overwrite.is_some();
+                                can_submit = self.signed_in && title_ok && overwrite_ok;
+                            });
+                    });
+
+                // Footer bar
+                egui::Frame::NONE
+                    .fill(list_bg)
+                    .stroke(Stroke::new(1.0, border))
+                    .inner_margin(egui::Margin::symmetric(18, 10))
+                    .show(ui, |ui| {
+                        ui.set_min_width(inner_w);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let submit_label = if self.overwrite_mode { "Overwrite" } else { "Submit" };
+                            let submit_fill = if can_submit {
+                                accent
+                            } else {
+                                rustudio_engine::theme::panel_alt()
+                            };
+                            let submit_fg = if can_submit {
+                                rustudio_engine::theme::text_on(accent)
+                            } else {
+                                dimmed
+                            };
+                            if ui
+                                .add_enabled(
+                                    can_submit,
+                                    egui::Button::new(RichText::new(submit_label).size(13.0).color(submit_fg))
+                                        .fill(submit_fill)
+                                        .corner_radius(egui::CornerRadius::same(6))
+                                        .min_size(Vec2::new(96.0, 30.0)),
+                                )
+                                .clicked()
+                            {
+                                self.status = Status::Uploading;
+                                let job = UploadJob {
+                                    kind: self.kind,
+                                    title: self.title.trim().to_string(),
+                                    description: self.description.trim().to_string(),
+                                    group_id: current_group_out,
+                                    overwrite_asset_id: parsed_overwrite,
+                                    rbxm_bytes: self.rbxm_bytes.clone(),
+                                };
+                                let tx = self.tx.clone();
+                                let ctx2 = ctx.clone();
+                                #[cfg(target_arch = "wasm32")]
+                                wasm_bindgen_futures::spawn_local(async move {
+                                    let res = match open_session() {
+                                        Ok(session) => {
+                                            let api = CloudApi::new(session, Endpoints::default(), None);
+                                            upload_async(&api, &job).await
+                                        }
+                                        Err(e) => Err(e),
+                                    };
+                                    let _ = tx.send(WorkerMsg::UploadFinished(res));
+                                    ctx2.request_repaint();
+                                });
+                                #[cfg(not(target_arch = "wasm32"))]
+                                std::thread::spawn(move || {
+                                    let res = open_session().and_then(|session| {
+                                        let api = CloudApi::new(session, Endpoints::default(), None);
+                                        upload_with(&api, &job)
+                                    });
+                                    let _ = tx.send(WorkerMsg::UploadFinished(res));
+                                    ctx2.request_repaint();
+                                });
+                                event = DialogEvent::Submitted;
+                            }
+                            ui.add_space(6.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("Cancel").size(13.0).color(text_col))
+                                        .fill(if dark {
+                                            rustudio_engine::theme::panel_alt()
+                                        } else {
+                                            rustudio_engine::theme::panel()
+                                        })
+                                        .stroke(Stroke::new(1.0, border))
+                                        .corner_radius(egui::CornerRadius::same(6))
+                                        .min_size(Vec2::new(82.0, 30.0)),
+                                )
+                                .clicked()
+                            {
+                                close_clicked = true;
                             }
                         });
-                }
-
-                if let Status::Failed(ref err) = self.status {
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(err)
-                            .color(Color32::from_rgb(240, 100, 100))
-                            .small(),
-                    );
-                }
-
-                let parsed_overwrite = if self.overwrite_mode {
-                    parse_asset_id(&self.existing_asset_id_text)
-                } else {
-                    None
-                };
-                let title_ok = !self.title.trim().is_empty();
-                let overwrite_ok = !self.overwrite_mode || parsed_overwrite.is_some();
-                let can_submit = self.signed_in && title_ok && overwrite_ok;
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(6.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let submit_label = if self.overwrite_mode {
-                        "Overwrite"
-                    } else {
-                        "Submit"
-                    };
-                    if ui
-                        .add_enabled(
-                            can_submit,
-                            egui::Button::new(RichText::new(submit_label).color(Color32::WHITE))
-                                .fill(accent)
-                                .min_size(Vec2::new(96.0, 26.0)),
-                        )
-                        .clicked()
-                    {
-                        self.status = Status::Uploading;
-                        let job = UploadJob {
-                            kind: self.kind,
-                            title: self.title.trim().to_string(),
-                            description: self.description.trim().to_string(),
-                            group_id: current_group,
-                            overwrite_asset_id: parsed_overwrite,
-                            rbxm_bytes: self.rbxm_bytes.clone(),
-                        };
-                        let tx = self.tx.clone();
-                        let ctx2 = ctx.clone();
-                        #[cfg(target_arch = "wasm32")]
-                        wasm_bindgen_futures::spawn_local(async move {
-                            let res = match open_session() {
-                                Ok(session) => {
-                                    let api = CloudApi::new(session, Endpoints::default(), None);
-                                    upload_async(&api, &job).await
-                                }
-                                Err(e) => Err(e),
-                            };
-                            let _ = tx.send(WorkerMsg::UploadFinished(res));
-                            ctx2.request_repaint();
-                        });
-                        #[cfg(not(target_arch = "wasm32"))]
-                        std::thread::spawn(move || {
-                            let res = open_session().and_then(|session| {
-                                let api = CloudApi::new(session, Endpoints::default(), None);
-                                upload_with(&api, &job)
-                            });
-                            let _ = tx.send(WorkerMsg::UploadFinished(res));
-                            ctx2.request_repaint();
-                        });
-                        event = DialogEvent::Submitted;
-                    }
-                    if ui
-                        .add(egui::Button::new("Cancel").min_size(Vec2::new(80.0, 26.0)))
-                        .clicked()
-                    {
-                        close_clicked = true;
-                    }
-                });
-                });
+                    });
             });
 
         if close_clicked || (!open && !uploading) {
@@ -917,7 +1116,7 @@ pub async fn upload_async(api: &CloudApi, job: &UploadJob) -> Result<UploadedAss
             resolve_image_id: false,
         })
         .await
-        .map_err(|e| e.0)?;
+        .map_err(|e| format_upload_error(e.0))?;
     rustudio_core::studio_vfs::insert_rbx_asset(
         out.asset_id,
         std::sync::Arc::new(job.rbxm_bytes.clone()),
@@ -1046,7 +1245,7 @@ pub fn upload_with(api: &CloudApi, job: &UploadJob) -> Result<UploadedAsset, Str
             bytes: &job.rbxm_bytes,
             resolve_image_id: false,
         })
-        .map_err(|e| e.0)?;
+        .map_err(|e| format_upload_error(e.0))?;
 
     let cache_path = rustudio_core::assets::cache_path(AssetRef {
         id: out.asset_id,
@@ -1097,6 +1296,77 @@ mod tests {
         assert_eq!(infer_kind(&doc, &[ca]), SaveAssetKind::Animation);
         // Multi-selection falls back to Model even if it includes an AnimationClip.
         assert_eq!(infer_kind(&doc, &[ks, ca]), SaveAssetKind::Model);
+    }
+
+    #[test]
+    fn encode_selection_for_upload_strips_package_links_without_mutating_doc() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let kit = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Kit"));
+        let part = doc.dom.insert(kit, InstanceBuilder::new("Part").with_name("Base"));
+        let pkg1 = doc
+            .dom
+            .insert(kit, InstanceBuilder::new("PackageLink").with_name("PackageLink"));
+        let sub = doc.dom.insert(kit, InstanceBuilder::new("Model").with_name("Sub"));
+        let pkg2 = doc
+            .dom
+            .insert(sub, InstanceBuilder::new("PackageLink").with_name("NestedLink"));
+
+        let (bytes, stripped) =
+            encode_selection_for_upload(&doc, &[kit], SaveAssetKind::Model).expect("encode kit");
+        assert_eq!(stripped, 2);
+
+        // Live document must remain completely untouched.
+        assert!(doc.dom.get_by_ref(pkg1).is_some());
+        assert!(doc.dom.get_by_ref(pkg2).is_some());
+        assert!(doc.dom.get_by_ref(part).is_some());
+
+        // Decoded export must have no PackageLink instances, while preserving parts/submodels.
+        let decoded = Document::decode(&bytes).expect("decode exported .rbxm");
+        assert!(
+            !decoded.descendants().any(|i| i.class == "PackageLink"),
+            "PackageLink should be stripped from exported Model"
+        );
+        assert!(decoded.descendants().any(|i| i.name == "Kit" && i.class == "Model"));
+        assert!(decoded.descendants().any(|i| i.name == "Base" && i.class == "Part"));
+        assert!(decoded.descendants().any(|i| i.name == "Sub" && i.class == "Model"));
+    }
+
+    #[test]
+    fn encode_selection_for_upload_rejects_only_package_link() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let pkg = doc
+            .dom
+            .insert(ws, InstanceBuilder::new("PackageLink").with_name("PackageLink"));
+        let err = encode_selection_for_upload(&doc, &[pkg], SaveAssetKind::Model)
+            .expect_err("uploading bare PackageLink should fail");
+        assert!(err.contains("PackageLink"));
+        // Live doc untouched
+        assert!(doc.dom.get_by_ref(pkg).is_some());
+    }
+
+    #[test]
+    fn encode_selection_for_upload_keeps_plain_model_zero_stripped() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("House"));
+        doc.dom.insert(model, InstanceBuilder::new("Part").with_name("Wall"));
+        let (bytes, stripped) =
+            encode_selection_for_upload(&doc, &[model], SaveAssetKind::Model).expect("encode");
+        assert_eq!(stripped, 0);
+        assert!(!bytes.is_empty());
+    }
+
+    #[test]
+    fn format_upload_error_explains_package_distribution_rejection() {
+        let msg = format_upload_error(
+            "HTTP 400: The user is not authorized to distribute packages.".into(),
+        );
+        assert!(msg.contains("PackageLink"));
+        assert!(msg.contains("not authorized to distribute packages"));
+        let other = format_upload_error("HTTP 500: Internal error".into());
+        assert_eq!(other, "HTTP 500: Internal error");
     }
 
     #[test]

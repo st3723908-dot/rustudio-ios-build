@@ -769,6 +769,8 @@ pub struct LightCache {
     /// keeps its slot while it stays shadowed, so its cached faces
     /// (lshadow.rs) stay its own.
     shadow_slots: rustc_hash::FxHashMap<Ref, usize>,
+    /// DOM `Ref` parallel to the last `gather()` return slice (for Pixel Inspector).
+    last_light_refs: Vec<Ref>,
 }
 
 struct CachedLight {
@@ -976,7 +978,15 @@ impl LightCache {
                 eprintln!("light d={dist:.1} {:?}", l);
             }
         }
+        self.last_light_refs.clear();
+        self.last_light_refs.extend(out.iter().map(|(_, _, r)| *r));
         out.into_iter().map(|(_, l, _)| l).collect()
+    }
+
+    /// DOM `Ref`s corresponding 1-to-1 with the `Vec<LightRaw>` returned by the
+    /// most recent `gather()` call.
+    pub fn last_light_refs(&self) -> &[Ref] {
+        &self.last_light_refs
     }
 }
 

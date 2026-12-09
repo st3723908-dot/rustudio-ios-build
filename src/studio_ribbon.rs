@@ -651,23 +651,6 @@ impl Editor {
             if mode.is_none() && resp.clicked() {
                 self.start_run(self.ui.run_type);
             }
-
-            // Run is a separate server-only action: it executes scripts and
-            // physics without creating a client or spawning a local player.
-            let run_resp = ui
-                .add_enabled(
-                    mode.is_none(),
-                    egui::Button::new(egui::RichText::new("Run").size(11.5))
-                        .min_size(Vec2::new(38.0, 24.0)),
-                )
-                .on_hover_text("Run (F8): execute server scripts and physics without a client or character");
-            self.ui_rects.insert("test.run", run_resp.rect);
-            if mode.is_none() && run_resp.clicked() {
-                let selected_type = self.ui.run_type;
-                self.start_run(RunType::Run);
-                self.ui.run_type = selected_type;
-            }
-
             let resp = top_icon(ui, "player-pause-filled", theme::text(), false).on_hover_text("Pause: not in rustudio yet");
             self.ui_rects.insert("test.pause", resp.rect);
             let stop_tip = if self.game.is_multi_window() {
@@ -1020,17 +1003,26 @@ impl Editor {
             let fly_resp = top_icon(
                 ui,
                 "device-gamepad-2",
-                if fly_on { theme::accent() } else { theme::text() },
+                if fly_on || self.mobile_ui.desktop_fly_customize { theme::accent() } else { theme::text() },
                 true,
             )
             .on_hover_text(if fly_on {
-                "Movement Gizmos: On — shows on-screen fly joystick & altitude pad in the 3D viewport (click to hide)"
+                "Movement Gizmos: On — left-click to hide, right-click to customize position/size/opacity"
             } else {
-                "Movement Gizmos: Off — show on-screen fly joystick & altitude pad in the 3D viewport"
+                "Movement Gizmos: Off — left-click to show, right-click to customize"
             });
             self.ui_rects.insert("test.fly_pad", fly_resp.rect);
             if fly_resp.clicked() {
                 rustudio_core::rustudio_settings::set_desktop_fly_pad(!fly_on);
+                if fly_on {
+                    self.mobile_ui.desktop_fly_customize = false;
+                }
+            } else if fly_resp.secondary_clicked() {
+                if !fly_on {
+                    rustudio_core::rustudio_settings::set_desktop_fly_pad(true);
+                }
+                self.mobile_ui.desktop_fly_customize = !self.mobile_ui.desktop_fly_customize;
+                self.mobile_ui.desktop_fly_drag = None;
             }
             if crate::viewport_fullscreen::supported() {
                 let (enabled, active) = self.action_state("full_screen");
@@ -1358,7 +1350,7 @@ impl Editor {
                     divider(ui);
                     self.material_quick_button(ui, a);
                     self.color_quick_button(ui);
-                    self.rb(ui, "box-multiple", "Group", "group", false, a);
+                    self.group_button(ui, a);
                     self.lock_button(ui, a);
                     let anchored = self.action_state("anchor").1 == Some(true);
                     let r = self.rb(ui, "anchor", "Anchor", "anchor", anchored, a);
@@ -1396,7 +1388,7 @@ impl Editor {
                     self.material_quick_button(ui, a);
                     self.color_quick_button(ui);
                     self.rb(ui, "photo", "Texture", "texture_tool", false, a);
-                    self.rb(ui, "box-multiple", "Group", "group", false, a);
+                    self.group_button(ui, a);
                     self.lock_button(ui, a);
                     let anchored = self.action_state("anchor").1 == Some(true);
                     self.rb(ui, "anchor", "Anchor", "anchor", anchored, a);
@@ -1998,6 +1990,120 @@ impl Editor {
         });
     }
 
+    /// Home / Model > Group: split button whose primary face dynamically
+    /// switches between **Ungroup** (when a single Model or Folder is selected)
+    /// and **Group** (otherwise). The dropdown always offers Group as Model,
+    /// Group as Folder, and Ungroup.
+    fn group_button(&mut self, ui: &mut egui::Ui, act: &mut Option<String>) {
+        let ungroup_primary = self.selection_should_ungroup();
+        let (primary_action, primary_icon, primary_label) = if ungroup_primary {
+            ("ungroup", "folder-minus", "Ungroup")
+        } else {
+            ("group", "box-multiple", "Group")
+        };
+        let (enabled, _) = self.action_state(primary_action);
+        let resp = self.rb_icon_dropdown(
+            ui,
+            primary_icon,
+            Some(primary_action),
+            None,
+            primary_label,
+            false,
+            enabled,
+        );
+        let rect_key = if self.ui.tab == RibbonTab::Home {
+            "home.group"
+        } else {
+            "model.group"
+        };
+        self.ui_rects.insert(rect_key, resp.rect);
+        let arrow = ribbon_dropdown_arrow_rect(resp.rect);
+        let ar = ui.interact(
+            arrow.expand2(Vec2::new(3.0, 5.0)),
+            egui::Id::new(("group_arrow", self.ui.tab)),
+            Sense::click(),
+        );
+        let arrow_col = if ar.hovered() { theme::text() } else { theme::text_dim() };
+        rustudio_engine::ti::paint(ui.painter(), arrow, "chevron-down", arrow_col);
+        if enabled && resp.clicked() && !ar.hovered() {
+            *act = Some(primary_action.into());
+        }
+        let tip = if ungroup_primary {
+            let sc = self.ui.shortcuts.menu_display_shortcut("ungroup", "Ctrl+U");
+            if sc.is_empty() {
+                "Ungroup: ungroup the selected Model or Folder".to_string()
+            } else {
+                format!("Ungroup ({sc}): ungroup the selected Model or Folder")
+            }
+        } else if !enabled {
+            "Group: select objects to group".to_string()
+        } else {
+            let sc = self.ui.shortcuts.menu_display_shortcut("group", "Ctrl+G");
+            if sc.is_empty() {
+                "Group: group selected objects into a Model".to_string()
+            } else {
+                format!("Group ({sc}): group selected objects into a Model")
+            }
+        };
+        resp.on_hover_text(tip);
+
+        let group_enabled = self.action_state("group").0;
+        let group_folder_enabled = self.action_state("group_folder").0;
+        let ungroup_enabled = self.action_state("ungroup").0;
+        egui::Popup::menu(&ar).show(|ui| {
+            ui.set_min_width(164.0);
+            ui.horizontal(|ui| {
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                rustudio_engine::ti::paint(
+                    ui.painter(),
+                    ir,
+                    "box-multiple",
+                    if group_enabled { theme::text() } else { theme::text_dim() },
+                );
+                if ui
+                    .add_enabled(group_enabled, egui::Button::selectable(false, "Group as Model"))
+                    .clicked()
+                {
+                    *act = Some("group".into());
+                    ui.close();
+                }
+            });
+            ui.horizontal(|ui| {
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                rustudio_engine::ti::paint(
+                    ui.painter(),
+                    ir,
+                    "folder-plus",
+                    if group_folder_enabled { theme::text() } else { theme::text_dim() },
+                );
+                if ui
+                    .add_enabled(group_folder_enabled, egui::Button::selectable(false, "Group as Folder"))
+                    .clicked()
+                {
+                    *act = Some("group_folder".into());
+                    ui.close();
+                }
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                rustudio_engine::ti::paint(
+                    ui.painter(),
+                    ir,
+                    "folder-minus",
+                    if ungroup_enabled { theme::text() } else { theme::text_dim() },
+                );
+                if ui
+                    .add_enabled(ungroup_enabled, egui::Button::selectable(false, "Ungroup"))
+                    .clicked()
+                {
+                    *act = Some("ungroup".into());
+                    ui.close();
+                }
+            });
+        });
+    }
+
     /// Home / Model > Lock: split button matching Roblox Studio. Clicking the
     /// button toggles the Lock Tool (click parts in the viewport to lock or
     /// unlock them); the dropdown offers Lock Tool, Lock/Unlock Selection, and
@@ -2245,6 +2351,9 @@ mod tests {
             "chevron-left",
             "chevron-right",
             "chevron-down",
+            "box-multiple",
+            "folder-plus",
+            "folder-minus",
             "folder-code",
             "plug-connected",
             "sparkles",
@@ -2278,7 +2387,6 @@ mod tests {
         let left_keys = [
             "test.type",
             "test.play",
-            "test.run",
             "test.pause",
             "test.stop",
             "test.device_simulator",

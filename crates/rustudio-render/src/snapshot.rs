@@ -12,9 +12,45 @@ use rustudio_core::doc::{Document, Mark, Marks, Reader};
 use crate::{camera::Camera, effects::SnapshotRequests};
 
 #[derive(Default)]
+struct CaptureScratch {
+    tree_roots: FxHashSet<Ref>,
+    prop_keys: FxHashSet<(Ref, Ustr)>,
+    copy_map: FxHashSet<Ref>,
+    pending: Vec<Ref>,
+    visited: FxHashSet<Ref>,
+}
+
+impl CaptureScratch {
+    fn reset(&mut self) {
+        const MAX_CAP: usize = 32_768;
+        self.tree_roots.clear();
+        if self.tree_roots.capacity() > MAX_CAP {
+            self.tree_roots.shrink_to(MAX_CAP);
+        }
+        self.prop_keys.clear();
+        if self.prop_keys.capacity() > MAX_CAP {
+            self.prop_keys.shrink_to(MAX_CAP);
+        }
+        self.copy_map.clear();
+        if self.copy_map.capacity() > MAX_CAP {
+            self.copy_map.shrink_to(MAX_CAP);
+        }
+        self.pending.clear();
+        if self.pending.capacity() > MAX_CAP {
+            self.pending.shrink_to(MAX_CAP);
+        }
+        self.visited.clear();
+        if self.visited.capacity() > MAX_CAP {
+            self.visited.shrink_to(MAX_CAP);
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct SnapshotSource {
     serial: u64,
     document_id: Option<u64>,
+    scratch: CaptureScratch,
 }
 
 /// The main thread's cursor. Keep it alongside the displayed document.
@@ -90,7 +126,7 @@ impl SnapshotSource {
         let prior_id = self.document_id.replace(displayed.id);
         let body = match marks {
             Marks::Some(marks) if prior_id == Some(displayed.id) => {
-                Body::Delta(Delta::capture(displayed, marks))
+                Body::Delta(Delta::capture(displayed, marks, &mut self.scratch))
             }
             _ => {
                 // The mirror's undo limbo does not use a gameplay referent.
@@ -152,12 +188,19 @@ impl RenderSnapshot {
 }
 
 impl Delta {
-    fn capture(doc: &Document, marks: Vec<Mark>) -> Self {
-        let mut delta = Self::default();
-        let mut tree_roots = FxHashSet::default();
-        let mut prop_keys = FxHashSet::default();
-        let mut copy_map = FxHashSet::default();
-        let mut pending = Vec::new();
+    fn capture(doc: &Document, marks: Vec<Mark>, scratch: &mut CaptureScratch) -> Self {
+        scratch.reset();
+        let mut delta = Self {
+            marks: Vec::with_capacity(marks.len().min(8192)),
+            ..Self::default()
+        };
+        let CaptureScratch {
+            tree_roots,
+            prop_keys,
+            copy_map,
+            pending,
+            visited,
+        } = scratch;
         for mark in marks {
             match mark {
                 Mark::Tree(r) if tree_roots.insert(r) => {
@@ -186,7 +229,6 @@ impl Delta {
             }
         }
 
-        let mut visited = FxHashSet::default();
         while let Some(r) = pending.pop() {
             if visited.insert(r) {
                 if let Some(node) = doc.dom.get_by_ref(r) {
@@ -196,6 +238,7 @@ impl Delta {
             }
         }
 
+        delta.properties.reserve(prop_keys.len());
         for &mark in &delta.marks {
             let Mark::Prop(r, key) = mark else { continue };
             if delta.tree.contains_key(&r) {

@@ -52,6 +52,24 @@ struct TokenState {
     token: [u8; 16],
 }
 
+/// Build the client->relay header for this token and RCC endpoint into a fixed 31-byte array.
+#[cfg(not(target_arch = "wasm32"))]
+fn client_header_array(kind: u8, token: &[u8; 16], rcc: (Ipv4Addr, u16)) -> [u8; 31] {
+    let mut h = [0u8; 31];
+    h[0] = 1;
+    h[1] = 0;
+    h[2..4].copy_from_slice(&31u16.to_be_bytes());
+    h[4] = TLV_TOKEN;
+    h[5] = 17;
+    h[6] = kind;
+    h[7..23].copy_from_slice(token);
+    h[23] = TLV_IPV4;
+    h[24] = 6;
+    h[25..29].copy_from_slice(&rcc.0.octets());
+    h[29..31].copy_from_slice(&rcc.1.to_be_bytes());
+    h
+}
+
 /// Build the client->relay header for this token and RCC endpoint.
 pub fn client_header(kind: u8, token: &[u8; 16], rcc: (Ipv4Addr, u16)) -> Vec<u8> {
     let mut h = Vec::with_capacity(31);
@@ -195,15 +213,27 @@ impl AsyncUdpSocket for RuppSocket {
 
     fn try_send(&self, t: &Transmit) -> io::Result<()> {
         let st = self.state.lock().unwrap().clone();
-        let hdr = client_header(st.kind, &st.token, self.rcc);
+        let hdr = client_header_array(st.kind, &st.token, self.rcc);
         // one datagram per segment (max_transmit_segments is 1, but be safe)
         let seg = t.segment_size.unwrap_or(t.contents.len()).max(1);
+        let mut stack_buf = [0u8; 2048];
+        let mut sent = 0u64;
         for chunk in t.contents.chunks(seg) {
-            let mut buf = Vec::with_capacity(hdr.len() + chunk.len());
-            buf.extend_from_slice(&hdr);
-            buf.extend_from_slice(chunk);
-            self.io.try_send_to(&buf, self.relay)?;
-            self.stats.lock().unwrap().1 += 1;
+            let total = hdr.len() + chunk.len();
+            if total <= stack_buf.len() {
+                stack_buf[..hdr.len()].copy_from_slice(&hdr);
+                stack_buf[hdr.len()..total].copy_from_slice(chunk);
+                self.io.try_send_to(&stack_buf[..total], self.relay)?;
+            } else {
+                let mut buf = Vec::with_capacity(total);
+                buf.extend_from_slice(&hdr);
+                buf.extend_from_slice(chunk);
+                self.io.try_send_to(&buf, self.relay)?;
+            }
+            sent += 1;
+        }
+        if sent > 0 {
+            self.stats.lock().unwrap().1 += sent;
         }
         Ok(())
     }
@@ -214,36 +244,74 @@ impl AsyncUdpSocket for RuppSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
+        if bufs.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         let mut raw = [0u8; 2048];
+        let mut count = 0usize;
+        let mut token_switches = 0u64;
+        let mut latest_token: Option<(u8, [u8; 16])> = None;
+
+        // First datagram via poll_recv_from to register waker if Pending;
+        // subsequent datagrams via non-blocking try_recv_from up to bufs.len().
         loop {
-            let mut rb = tokio::io::ReadBuf::new(&mut raw);
-            let from = match self.io.poll_recv_from(cx, &mut rb) {
-                Poll::Ready(Ok(a)) => a,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
+            let n = if count == 0 {
+                let mut rb = tokio::io::ReadBuf::new(&mut raw);
+                let from = match self.io.poll_recv_from(cx, &mut rb) {
+                    Poll::Ready(Ok(a)) => a,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
+                };
+                if from != self.relay {
+                    continue;
+                }
+                rb.filled().len()
+            } else {
+                match self.io.try_recv_from(&mut raw) {
+                    Ok((n, from)) => {
+                        if from != self.relay {
+                            continue;
+                        }
+                        n
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
             };
-            let d = rb.filled();
-            if from != self.relay {
-                continue;
-            }
+            let d = &raw[..n];
             let Some((hl, tok)) = parse_header(d) else { continue };
-            if let Some((kind, token)) = tok {
-                let mut st = self.state.lock().unwrap();
-                if st.kind != kind || st.token != token {
-                    st.kind = kind;
-                    st.token = token;
-                    self.stats.lock().unwrap().2 += 1;
+            if let Some(t) = tok {
+                if latest_token != Some(t) {
+                    latest_token = Some(t);
+                    token_switches += 1;
                 }
             }
             let q = &d[hl..];
-            if q.is_empty() || q.len() > bufs[0].len() {
+            if q.is_empty() || q.len() > bufs[count].len() {
                 continue;
             }
-            bufs[0][..q.len()].copy_from_slice(q);
-            meta[0] = RecvMeta { addr: self.relay, len: q.len(), stride: q.len(), ecn: None, dst_ip: None };
-            self.stats.lock().unwrap().0 += 1;
-            return Poll::Ready(Ok(1));
+            bufs[count][..q.len()].copy_from_slice(q);
+            meta[count] = RecvMeta { addr: self.relay, len: q.len(), stride: q.len(), ecn: None, dst_ip: None };
+            count += 1;
+            if count >= bufs.len() {
+                break;
+            }
         }
+        if let Some((kind, token)) = latest_token {
+            let mut st = self.state.lock().unwrap();
+            if st.kind != kind || st.token != token {
+                st.kind = kind;
+                st.token = token;
+            } else {
+                token_switches = 0;
+            }
+        }
+        if count > 0 || token_switches > 0 {
+            let mut stats = self.stats.lock().unwrap();
+            stats.0 += count as u64;
+            stats.2 += token_switches;
+        }
+        Poll::Ready(Ok(count))
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {

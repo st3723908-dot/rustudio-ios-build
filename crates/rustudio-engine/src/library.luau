@@ -165,7 +165,7 @@ local ugs_values = {
     TouchMovementMode = Enum.TouchMovementMode.Default,
     ControlMode = Enum.ControlMode.MouseLockSwitch,
     RotationType = Enum.RotationType.MovementRelative,
-    SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel10,
+    SavedQualityLevel = Enum.SavedQualitySetting.Automatic,
     GraphicsQualityLevel = 0,
     QualityResetLevel = 0,
     FramerateCap = 0,
@@ -692,11 +692,15 @@ local function load_sequence(id)
         pcall(function() owned_model:Destroy() end)
     end
     -- KeyframeSequences are converted straight into Rust `Seq` by anim_tracks.rs
-    -- and never read back from Lua; only keep curves or registered/failed entries.
+    -- and never read back from Lua; only keep curves or registered entries.
+    -- Never permanently poison `sequences[id] = false` on network/download failure
+    -- so subsequent LoadAnimation calls can retry after transient errors.
     if seq and not seq.curve and not registered[id] then
         return seq
     end
-    sequences[id] = seq
+    if seq then
+        sequences[id] = seq
+    end
     -- Roblox's Output line for a clip that didn't come (not public, not
     -- the signed-in account's, or no such asset): the track then never
     -- plays and never fires Stopped, and the game waits on it — LBG's
@@ -1061,9 +1065,14 @@ end
 
 -- Runs the bound actions for one input; true when one sank it.
 local took = {} -- InputObject → the actions that took its Begin
+local function is_continuous_input(input)
+    local uit = input.UserInputType
+    return uit == Enum.UserInputType.MouseMovement or uit == Enum.UserInputType.MouseWheel
+end
 local function run_actions(input, state)
+    local continuous = is_continuous_input(input)
     local list
-    if state == Enum.UserInputState.Begin or not took[input] then
+    if continuous or state == Enum.UserInputState.Begin or not took[input] then
         list = {}
         local function collect(tbl, core_rank)
             for name, a in tbl do
@@ -1099,7 +1108,9 @@ local function run_actions(input, state)
             end
         end
     end
-    if state == Enum.UserInputState.Begin then
+    if continuous then
+        took[input] = nil
+    elseif state == Enum.UserInputState.Begin then
         took[input] = got
     elseif state == Enum.UserInputState.End or state == Enum.UserInputState.Cancel then
         took[input] = nil
@@ -1110,45 +1121,9 @@ end
 -------------------------------------------------------------- InputObject
 -- One InputObject per key / button / device, reused for its Begin, Change
 -- and End like Roblox's (CameraInput keys tables by them).
--- A userdata like Roblox's (typeof gives "InputObject"; games tell their own
--- table-based inputs apart that way).
-local InputObject = {}
-function InputObject:IsModifierKeyDown(m)
-    local uis = game:GetService("UserInputService")
-    local n = typeof(m) == "EnumItem" and m.Name or tostring(m)
-    if n == "Shift" then return uis:IsKeyDown(Enum.KeyCode.LeftShift) or uis:IsKeyDown(Enum.KeyCode.RightShift) end
-    if n == "Ctrl" then return uis:IsKeyDown(Enum.KeyCode.LeftControl) or uis:IsKeyDown(Enum.KeyCode.RightControl) end
-    if n == "Alt" then return uis:IsKeyDown(Enum.KeyCode.LeftAlt) or uis:IsKeyDown(Enum.KeyCode.RightAlt) end
-    return false
-end
--- Changed / GetPropertyChangedSignal (Studio's InputObject is an Instance;
--- Rojo's buttons watch UserInputState to end their ripple): one signal per
--- object and property, fired once when the engine writes a new value.
-local IO_PROPS = { Delta = true, KeyCode = true, Position = true, UserInputState = true, UserInputType = true }
-local io_signals = setmetatable({}, { __mode = "k" })
-local function io_signal(io, key)
-    local per = io_signals[io]
-    if not per then per = {} io_signals[io] = per end
-    local s = per[key]
-    if not s then s = LuaSignal.new() per[key] = s end
-    return s
-end
-function InputObject:GetPropertyChangedSignal(prop)
-    if type(prop) ~= "string" or not IO_PROPS[prop] then
-        error(tostring(prop) .. " is not a valid property name.", 2)
-    end
-    return io_signal(self, "Changed:" .. prop)
-end
-function __rs_input_changed_signal(io) return io_signal(io, "Changed") end
-local function io_changed(io, key)
-    if type(key) ~= "string" or not IO_PROPS[key] then return end
-    local per = io_signals[io]
-    if not per then return end
-    local s = per["Changed:" .. key]
-    if s then s:Fire() end
-    s = per.Changed
-    if s then s:Fire(key) end
-end
+-- Real Instance subclass (typeof == "Instance", IsA("InputObject") and
+-- IsA("Instance"), compatible with raw Instance.__index and native
+-- Changed / GetPropertyChangedSignal).
 local input_objects = {}
 -- KeyCode 0 (Unknown) for mouse input, whatever the reflection data calls it.
 local keycode_unknown = nil
@@ -1156,15 +1131,14 @@ for _, k in Enum.KeyCode:GetEnumItems() do
     if k.Value == 0 then keycode_unknown = k break end
 end
 local function new_input_object(fields)
-    local d = {
-        KeyCode = keycode_unknown,
-        UserInputType = Enum.UserInputType.None,
-        UserInputState = Enum.UserInputState.None,
-        Position = Vector3.zero,
-        Delta = Vector3.zero,
-    }
-    for k, v in fields or {} do d[k] = v end
-    return __rs_make_input_object(d, InputObject, io_changed)
+    local io = create("InputObject")
+    io.KeyCode = keycode_unknown
+    io.UserInputType = Enum.UserInputType.None
+    io.UserInputState = Enum.UserInputState.None
+    io.Position = Vector3.zero
+    io.Delta = Vector3.zero
+    for k, v in fields or {} do io[k] = v end
+    return io
 end
 __rs_new_input_object = new_input_object
 local mouse_delta = Vector2.zero
@@ -1184,9 +1158,10 @@ local function last_input()
     end
     return last_input_type
 end
--- Called by the engine (in its own thread) for every input on the client:
--- the bound actions first, then UserInputService's events.
-function __rs_input_event(state, uit, key, x, y, z, dx, dy, gpe, pointer)
+-- Shared per-(UserInputType, KeyCode) InputObject so GuiObject.InputBegan /
+-- InputChanged / InputEnded and UserInputService.InputBegan / InputChanged /
+-- InputEnded receive the exact same InputObject instance (matching Roblox).
+function __rs_input_object(state, uit, key, x, y, z, dx, dy)
     local id = uit .. "/" .. key
     local io = input_objects[id]
     if not io then
@@ -1195,7 +1170,15 @@ function __rs_input_event(state, uit, key, x, y, z, dx, dy, gpe, pointer)
         input_objects[id] = io
     end
     io.UserInputState = Enum.UserInputState[state]
-    io.Position = Vector3.new(x, y, z)
+    io.Position = Vector3.new(x or 0, y or 0, z or 0)
+    if dx ~= nil then
+        io.Delta = Vector3.new(dx, dy or 0, 0)
+    end
+    return io
+end
+-- Called by the engine (in its own thread) for every input on the client:
+-- the bound actions first, then UserInputService's events.
+function __rs_input_event(state, uit, key, x, y, z, dx, dy, gpe, pointer)
     -- Mouse motion reaches scripts scaled by UserGameSettings.MouseSensitivity
     -- (Studio 0.747: 10 px of motion with sensitivity 0.52 is Delta 5.2, and
     -- UserInputService:GetMouseDelta() the same:
@@ -1206,7 +1189,7 @@ function __rs_input_event(state, uit, key, x, y, z, dx, dy, gpe, pointer)
         dx, dy = dx * sens, dy * sens
         mouse_delta = Vector2.new(dx, dy)
     end
-    io.Delta = Vector3.new(dx, dy, 0)
+    local io = __rs_input_object(state, uit, key, x, y, z, dx, dy)
     local uis = game:GetService("UserInputService")
     local sunk = false
     if not gpe then sunk = run_actions(io, io.UserInputState) end
@@ -1555,7 +1538,7 @@ local render_steps, render_order, render_conn = {}, {}, nil
 local function render_sort()
     render_order = {}
     for name, e in render_steps do table.insert(render_order, { name = name, p = e.p, n = e.n, fn = e.fn, ident = e.ident, owner = e.owner }) end
-    table.sort(render_order, function(a, b) if a.p ~= b.p then return a.p < b.p end return a.n < b.n end)
+    table.sort(render_order, function(a, b) if a.p ~= b.p then return a.p < b.p end return a.name < b.name end)
 end
 local render_seq = 0
 function M.BindToRenderStep(self, name, priority, fn)

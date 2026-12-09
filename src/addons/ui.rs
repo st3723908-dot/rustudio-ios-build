@@ -90,17 +90,24 @@ impl ManageAddonsDialog {
 
         let mut actions = PendingUiActions::default();
 
-        let screen = ctx.content_rect().size();
-        let default_w = (screen.x - 32.0).clamp(720.0, 920.0);
-        let default_h = (screen.y - 40.0).clamp(500.0, 680.0);
+        let screen = ctx.content_rect();
+        let max_w = (screen.width() - 24.0).max(320.0);
+        let max_h = (screen.height() - 32.0).max(280.0);
+        let default_w = max_w.clamp(720.0_f32.min(max_w), 920.0_f32.min(max_w));
+        let default_h = max_h.clamp(500.0_f32.min(max_h), 680.0_f32.min(max_h));
+        let default_pos = Pos2::new(
+            (screen.center().x - default_w * 0.5).max(screen.min.x + 8.0),
+            (screen.center().y - default_h * 0.5).max(screen.min.y + 8.0),
+        );
 
         egui::Window::new("Manage Addons")
             .id(egui::Id::new("manage_addons_modal"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
+            .default_pos(default_pos)
             .default_size(Vec2::new(default_w, default_h))
-            .min_size(Vec2::new(660.0, 440.0))
+            .min_size(Vec2::new(660.0_f32.min(max_w), 440.0_f32.min(max_h)))
             .show(ctx, |ui| {
                 // Status banner (when set)
                 if let Some((is_err, msg)) = &self.status {
@@ -1566,7 +1573,7 @@ fn toggle_switch(ui: &mut egui::Ui, on: &mut bool, enabled: bool) -> (Rect, bool
         rect.min.x + radius
     };
     let knob_col = if *on {
-        theme::selection_text()
+        theme::text_on(track_bg)
     } else {
         theme::text_dim()
     };

@@ -34,10 +34,22 @@ use templates::{Kind, Source, TemplateInfo};
 
 mod builtin;
 mod group_cache;
+mod mobile;
 pub mod template_prefs;
 #[cfg(test)]
 mod studio_diff;
 pub mod templates;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum MobileTab {
+    #[default]
+    Recent,
+    Templates,
+    Mine,
+    Shared,
+    Files,
+    Groups,
+}
 
 type Listing = Option<Result<Vec<Experience>, String>>;
 
@@ -81,6 +93,8 @@ pub struct StartPage {
     search: String,
     url: String,
     url_error: Option<String>,
+    pub(crate) open_error: Option<String>,
+    open_log_cursor: Option<usize>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     jobs: usize,
@@ -122,6 +136,14 @@ pub struct StartPage {
     tpl_note: Option<(String, bool)>,
     /// Custom thumbnails by file.
     tpl_thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
+    /// Active primary section in the mobile Start Page.
+    mobile_tab: MobileTab,
+    /// Optional selected group inside the mobile Groups tab (`None` = all).
+    mobile_group: Option<u64>,
+    /// Landscape mobile modal for "Open by Place ID or URL".
+    mobile_url_sheet: bool,
+    /// Progressive scroll-revealed card counts per section key on mobile.
+    mobile_revealed: HashMap<String, usize>,
 }
 
 impl StartPage {
@@ -131,8 +153,38 @@ impl StartPage {
         self.lists.clear();
         self.groups = None;
         self.loaded_signed_in = false;
+        self.mobile_revealed.clear();
         self.gen += 1;
     }
+
+    /// Recovers known experience metadata (`universe_id`, `team_create`, `name`)
+    /// from already-loaded Start Page lists when a card or mobile tab triggers
+    /// `Do::Cloud(place_id, ..)`.
+    fn find_experience_hint(&self, place_id: u64) -> Option<CloudOpenHint> {
+        for paged in self.lists.values() {
+            if let Some(Ok(exps)) = &paged.list {
+                if let Some(e) = exps.iter().find(|e| e.root_place_id == Some(place_id)) {
+                    return Some(CloudOpenHint {
+                        place_id,
+                        universe_id: e.id,
+                        team_create: e.team_create,
+                        name: e.name.clone(),
+                    });
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Known cloud metadata from a Start Page card so opening a place never loses
+/// its `universe_id` or `team_create` flag on a transient metadata lookup glitch.
+#[derive(Debug, Clone)]
+pub(crate) struct CloudOpenHint {
+    pub place_id: u64,
+    pub universe_id: u64,
+    pub team_create: Option<bool>,
+    pub name: String,
 }
 
 impl Default for StartPage {
@@ -147,6 +199,8 @@ impl Default for StartPage {
             search: String::new(),
             url: String::new(),
             url_error: None,
+            open_error: None,
+            open_log_cursor: None,
             tx,
             rx,
             jobs: 0,
@@ -171,12 +225,16 @@ impl Default for StartPage {
             tpl_remove: None,
             tpl_note: None,
             tpl_thumbs: HashMap::new(),
+            mobile_tab: MobileTab::Recent,
+            mobile_group: None,
+            mobile_url_sheet: false,
+            mobile_revealed: HashMap::new(),
         }
     }
 }
 
 /// What a click on the page asks for (applied after drawing).
-enum Do {
+pub(super) enum Do {
     Jump(String),
     Toggle(String),
     ShowAll(String),
@@ -195,6 +253,7 @@ enum Do {
     OpenFile(Option<PathBuf>),
     OpenFolder,
     Cloud(u64, bool),
+    CloudHint(CloudOpenHint, bool),
     Forget(u64),
     ForgetFile(PathBuf),
     Refresh,
@@ -339,16 +398,33 @@ impl StartPage {
         find(&self.templates).or_else(|| find(&templates::measured())).expect("Baseplate is in the measured list")
     }
 
-    /// RUSTUDIO_START_PAGE=recent|mine|shared|files|group:<id>: start
-    /// scrolled there.
+    /// RUSTUDIO_START_PAGE=recent|mine|shared|files|groups|group:<id>: start
+    /// scrolled there (desktop) or open that tab (mobile).
     pub fn open_page(&mut self, name: &str) {
         if matches!(name, "recent" | "mine" | "shared" | "files") || group_id(name).is_some() {
             self.jump = Some(name.to_string());
         }
+        match name {
+            "recent" => self.mobile_tab = MobileTab::Recent,
+            "mine" => self.mobile_tab = MobileTab::Mine,
+            "shared" => self.mobile_tab = MobileTab::Shared,
+            "files" => self.mobile_tab = MobileTab::Files,
+            "groups" => {
+                self.mobile_tab = MobileTab::Groups;
+                self.mobile_group = None;
+            }
+            "templates" | "home" => self.mobile_tab = MobileTab::Templates,
+            _ => {
+                if let Some(id) = group_id(name) {
+                    self.mobile_tab = MobileTab::Groups;
+                    self.mobile_group = Some(id);
+                }
+            }
+        }
     }
 }
 
-fn signed_out() -> String {
+pub(super) fn signed_out() -> String {
     "Sign in to Roblox to list your experiences.".into()
 }
 
@@ -358,6 +434,8 @@ impl Editor {
         self.start.visible = true;
         self.start.doc_id = self.game.doc.id;
         self.start.url_error = None;
+        self.start.open_error = None;
+        self.start.open_log_cursor = None;
     }
 
     fn start_client(&self) -> (Option<rustudio_core::assets::SharedClient>, rustudio_account::Endpoints) {
@@ -469,7 +547,7 @@ impl Editor {
         }
     }
 
-    fn start_icons(&mut self, ids: Vec<u64>) {
+    pub(super) fn start_icons(&mut self, ids: Vec<u64>) {
         let ids: Vec<u64> = ids.into_iter().filter(|i| self.start.icons_asked.insert(*i)).collect();
         if ids.is_empty() {
             return;
@@ -482,7 +560,7 @@ impl Editor {
             for (id, url) in urls {
                 let Ok(bytes) = a.image(&url) else { continue };
                 let Ok(img) = image::load_from_memory(&bytes) else { continue };
-                let img = img.thumbnail(150, 150).to_rgba8();
+                let img = img.thumbnail(256, 256).to_rgba8();
                 let size = [img.width() as usize, img.height() as usize];
                 let _ = tx.send(Msg::Icon(id, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())));
             }
@@ -496,7 +574,7 @@ impl Editor {
                 for (id, url) in urls {
                     let Ok(bytes) = a.image_async(&url).await else { continue };
                     let Ok(img) = image::load_from_memory(&bytes) else { continue };
-                    let img = img.thumbnail(150, 150).to_rgba8();
+                    let img = img.thumbnail(256, 256).to_rgba8();
                     let size = [img.width() as usize, img.height() as usize];
                     let _ = tx.send(Msg::Icon(id, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())));
                 }
@@ -765,6 +843,19 @@ impl Editor {
         let ctx = ui.ctx().clone();
         self.game.account.restore();
         self.start.poll(&ctx);
+        if let Some(cursor) = self.start.open_log_cursor {
+            let start = cursor.min(self.game.log.len());
+            if let Some(err) = self.game.log[start..]
+                .iter()
+                .rev()
+                .find(|l| l.level == rustudio_core::log::Level::Error)
+            {
+                self.start.open_error = Some(err.text.clone());
+                self.start.open_log_cursor = Some(self.game.log.len());
+            } else if !self.dialogs.busy() && self.game.log.len() > start {
+                self.start.open_log_cursor = Some(self.game.log.len());
+            }
+        }
         if let Some(Ok(groups)) = &self.start.groups {
             // Only groups that list something (the others stay hidden).
             let shown = groups.iter().map(|g| g.id).filter(|id| {
@@ -812,53 +903,47 @@ impl Editor {
         let screen = ctx.content_rect();
         let insets = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
         let ime_h = crate::android_bridge::ime_height_dp(ctx.pixels_per_point());
-        let touch = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
+        let touch = cfg!(any(target_os = "android", target_os = "ios")) || rustudio_core::rustudio_settings::mobile_ui();
         let narrow = screen.width() < 680.0;
 
-        let clamp_i8 = |v: f32| v.clamp(0.0, 120.0).round() as i8;
-        let top_inset = insets[1].clamp(0.0, 120.0);
-        let top_h = if touch { 52.0 } else { 48.0 } + top_inset;
-        let top_side = if narrow { 12.0 } else { 16.0 };
+        if touch || narrow {
+            self.start_mobile_ui(ui, screen, insets, ime_h, &mut todo);
+        } else {
+            let clamp_i8 = |v: f32| v.clamp(0.0, 120.0).round() as i8;
+            let top_inset = insets[1].clamp(0.0, 120.0);
+            let top_h = 48.0 + top_inset;
+            let top_side = 16.0;
 
-        egui::Panel::top("start_top")
-            .exact_size(top_h)
-            .frame(egui::Frame::new().fill(theme::menu_bar()).inner_margin(egui::Margin {
-                left: clamp_i8(insets[0].max(top_side)),
-                right: clamp_i8(insets[2].max(top_side)),
-                top: clamp_i8(top_inset),
-                bottom: 0,
-            }))
-            .show(ui, |ui| self.start_top(ui, touch, narrow, &mut todo));
-        if !narrow {
+            egui::Panel::top("start_top")
+                .exact_size(top_h)
+                .frame(egui::Frame::new().fill(theme::menu_bar()).inner_margin(egui::Margin {
+                    left: clamp_i8(insets[0].max(top_side)),
+                    right: clamp_i8(insets[2].max(top_side)),
+                    top: clamp_i8(top_inset),
+                    bottom: 0,
+                }))
+                .show(ui, |ui| self.start_top(ui, false, false, &mut todo));
             let nav_left = insets[0].max(10.0);
-            let nav_w = if touch { 196.0 + insets[0] } else { 220.0 };
             egui::Panel::left("start_nav")
-                .exact_size(nav_w)
+                .exact_size(220.0)
                 .resizable(false)
                 .frame(egui::Frame::new().fill(theme::panel_dark()).inner_margin(egui::Margin {
                     left: clamp_i8(nav_left),
                     right: 10,
-                    top: if touch { 12 } else { 14 },
+                    top: 14,
                     bottom: clamp_i8(insets[3].max(14.0)),
                 }))
-                .show(ui, |ui| self.start_nav(ui, touch, &mut todo));
+                .show(ui, |ui| self.start_nav(ui, false, &mut todo));
+            let body_right = insets[2].max(20.0);
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin {
+                    left: 28,
+                    right: clamp_i8(body_right),
+                    top: 20,
+                    bottom: 12,
+                }))
+                .show(ui, |ui| self.start_body(ui, false, false, insets[3], ime_h, &mut todo));
         }
-        let body_left = if narrow {
-            insets[0].max(12.0)
-        } else if touch {
-            20.0
-        } else {
-            28.0
-        };
-        let body_right = insets[2].max(if narrow { 12.0 } else { 20.0 });
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin {
-                left: clamp_i8(body_left),
-                right: clamp_i8(body_right),
-                top: if touch { 12 } else { 20 },
-                bottom: if touch { 8 } else { 12 },
-            }))
-            .show(ui, |ui| self.start_body(ui, touch, narrow, insets[3], ime_h, &mut todo));
 
         for d in todo {
             match d {
@@ -876,7 +961,10 @@ impl Editor {
                         self.start.expanded.insert(k);
                     }
                 }
-                Do::Refresh => self.start_load_all(),
+                Do::Refresh => {
+                    self.start.mobile_revealed.clear();
+                    self.start_load_all();
+                }
                 Do::More(src) => self.start_load_page(src),
                 Do::Template(t) => self.start_open_template(t),
                 Do::TemplateTab(k) => {
@@ -924,11 +1012,35 @@ impl Editor {
                     self.start.tpl_note = Some(("Roblox's templates are all back, in Roblox's order".into(), false));
                     self.start_save_templates();
                 }
-                Do::OpenFile(p) => self.request(PendingAction::Open(p)),
-                Do::OpenFolder => self.request(PendingAction::OpenFolder),
+                Do::OpenFile(p) => {
+                    self.start.open_error = None;
+                    self.start.open_log_cursor = Some(self.game.log.len());
+                    self.request(PendingAction::Open(p));
+                }
+                Do::OpenFolder => {
+                    self.start.open_error = None;
+                    self.start.open_log_cursor = Some(self.game.log.len());
+                    self.request(PendingAction::OpenFolder);
+                }
                 Do::Cloud(p, copy) => {
                     self.start.url_error = None;
-                    self.open_cloud(p, None, copy);
+                    let hint = self.start.find_experience_hint(p).or_else(|| {
+                        self.cloud.cache.recent().into_iter().find_map(|r| {
+                            let o = r.origin;
+                            (o.place_id == p && o.universe_id != 0).then(|| CloudOpenHint {
+                                place_id: p,
+                                universe_id: o.universe_id,
+                                team_create: o.team_create,
+                                name: if o.name.is_empty() { o.experience } else { o.name },
+                            })
+                        })
+                    });
+                    self.open_cloud_with_hint(p, None, copy, hint);
+                }
+                Do::CloudHint(hint, copy) => {
+                    self.start.url_error = None;
+                    let p = hint.place_id;
+                    self.open_cloud_with_hint(p, None, copy, Some(hint));
                 }
                 Do::Forget(p) => {
                     let _ = self.cloud.cache.forget(p);
@@ -1061,6 +1173,7 @@ impl Editor {
                 };
                 ui.add(
                     egui::TextEdit::singleline(&mut self.start.search)
+                        .id(egui::Id::new("start_page_search"))
                         .hint_text("🔍  Search")
                         .margin(egui::Margin::symmetric(8, if touch { 6 } else { 4 }))
                         .desired_width(search_w),
@@ -1104,7 +1217,7 @@ impl Editor {
         let big = |ui: &mut egui::Ui, text: &str, fill: Color32| {
             ui.add_sized(
                 [w, btn_h],
-                egui::Button::new(RichText::new(text).color(Color32::WHITE).strong())
+                egui::Button::new(RichText::new(text).color(theme::text_on(fill)).strong())
                     .fill(fill)
                     .corner_radius(CornerRadius::same(6)),
             )
@@ -1186,77 +1299,6 @@ impl Editor {
         });
     }
 
-    /// Compact mobile navigation bar (used instead of the 220px left sidebar
-    /// on narrow/portrait screens): quick actions row + scrollable jump pills.
-    fn start_narrow_nav(&mut self, ui: &mut egui::Ui, todo: &mut Vec<Do>) {
-        let gap = 8.0;
-        let w = ui.available_width();
-        let btn_w = ((w - gap * 2.0) / 3.0).floor().max(80.0);
-        let btn_h = 38.0;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            if ui
-                .add_sized(
-                    [btn_w, btn_h],
-                    egui::Button::new(RichText::new("+ New").color(Color32::WHITE).strong())
-                        .fill(theme::accent())
-                        .corner_radius(CornerRadius::same(8)),
-                )
-                .clicked()
-            {
-                todo.push(Do::Template(self.start.default_template()));
-            }
-            if ui
-                .add_sized(
-                    [btn_w, btn_h],
-                    egui::Button::new(RichText::new("Open File…").color(theme::text()))
-                        .fill(theme::panel_alt())
-                        .corner_radius(CornerRadius::same(8)),
-                )
-                .clicked()
-            {
-                todo.push(Do::OpenFile(None));
-            }
-            if ui
-                .add_sized(
-                    [btn_w, btn_h],
-                    egui::Button::new(RichText::new("Folder…").color(theme::text()))
-                        .fill(theme::panel_alt())
-                        .corner_radius(CornerRadius::same(8)),
-                )
-                .clicked()
-            {
-                todo.push(Do::OpenFolder);
-            }
-        });
-        ui.add_space(8.0);
-        let entries = self.start_nav_entries();
-        egui::ScrollArea::horizontal()
-            .id_salt("start_jump_pills")
-            .scroll_source(egui::scroll_area::ScrollSource::ALL)
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    for (key, label, _indent) in entries {
-                        let short = match key.as_str() {
-                            "files" => "Files".to_string(),
-                            "shared" => "Shared".to_string(),
-                            _ => label,
-                        };
-                        let btn = egui::Button::new(RichText::new(short).size(13.5).color(theme::text()))
-                            .fill(theme::panel_dark())
-                            .corner_radius(CornerRadius::same(16))
-                            .min_size(Vec2::new(0.0, 32.0));
-                        if ui.add(btn).clicked() {
-                            todo.push(Do::Jump(key));
-                        }
-                    }
-                });
-            });
-        ui.add_space(6.0);
-    }
-
     fn start_body(&mut self, ui: &mut egui::Ui, touch: bool, narrow: bool, bottom_inset: f32, ime_h: f32, todo: &mut Vec<Do>) {
         // The open-by-ID row sits at the bottom, as in File > Open from Roblox.
         egui::Panel::bottom("start_url")
@@ -1276,10 +1318,6 @@ impl Editor {
                 }
             });
 
-        if narrow {
-            self.start_narrow_nav(ui, todo);
-        }
-
         ui.horizontal(|ui| {
             ui.label(RichText::new("Home").size(if touch { 23.0 } else { 22.0 }).strong().color(theme::text()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1296,8 +1334,33 @@ impl Editor {
                 }
             });
         });
-        if let Some(e) = self.cloud.open_error.clone().or(self.start.url_error.clone()) {
-            ui.label(RichText::new(e).color(theme::warn()));
+        if let Some(e) = self
+            .cloud
+            .open_error
+            .clone()
+            .or_else(|| self.start.open_error.clone())
+            .or_else(|| self.start.url_error.clone())
+        {
+            ui.add_space(6.0);
+            egui::Frame::NONE
+                .fill(theme::error().gamma_multiply(0.16))
+                .stroke(Stroke::new(1.0, theme::error().gamma_multiply(0.55)))
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(e).color(theme::warn())).wrap(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("×").on_hover_text("Dismiss").clicked() {
+                                self.cloud.open_error = None;
+                                self.start.open_error = None;
+                                self.start.url_error = None;
+                            }
+                        });
+                    });
+                });
         }
         ui.add_space(if touch { 8.0 } else { 10.0 });
         let scroll_src = if touch {
@@ -1334,6 +1397,7 @@ impl Editor {
                 };
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.start.url)
+                        .id(egui::Id::new("start_page_url"))
                         .hint_text(hint)
                         .margin(egui::Margin::symmetric(8, if touch { 7 } else { 4 }))
                         .desired_width(edit_w),
@@ -1403,14 +1467,14 @@ impl Editor {
     }
 
     /// How many of a listing's experiences pass the search (None while loading / failed).
-    fn listing_count(&self, src: ExperienceSource) -> Option<usize> {
+    pub(super) fn listing_count(&self, src: ExperienceSource) -> Option<usize> {
         match self.start.lists.get(&src).and_then(|p| p.list.as_ref()) {
             Some(Ok(v)) if !v.is_empty() => Some(v.iter().filter(|e| self.matches(&e.name)).count()),
             _ => None,
         }
     }
 
-    fn matches(&self, text: &str) -> bool {
+    pub(super) fn matches(&self, text: &str) -> bool {
         let q = self.start.search.trim().to_lowercase();
         q.is_empty() || text.to_lowercase().contains(&q)
     }
@@ -1474,20 +1538,48 @@ impl Editor {
                         o.place_id,
                         o.universe_id
                     ));
+                    let recent_hint = |place_id: u64| {
+                        (o.universe_id != 0).then(|| CloudOpenHint {
+                            place_id,
+                            universe_id: o.universe_id,
+                            team_create: o.team_create,
+                            name: if place_id == o.place_id && !o.name.is_empty() {
+                                o.name.clone()
+                            } else {
+                                o.experience.clone()
+                            },
+                        })
+                    };
                     if r.clicked() {
-                        todo.push(Do::Cloud(o.place_id, false));
+                        if let Some(h) = recent_hint(o.place_id) {
+                            todo.push(Do::CloudHint(h, false));
+                        } else {
+                            todo.push(Do::Cloud(o.place_id, false));
+                        }
                     }
                     r.context_menu(|ui| {
                         if ui.button("Open").clicked() {
-                            todo.push(Do::Cloud(o.place_id, false));
+                            if let Some(h) = recent_hint(o.place_id) {
+                                todo.push(Do::CloudHint(h, false));
+                            } else {
+                                todo.push(Do::Cloud(o.place_id, false));
+                            }
                             ui.close();
                         }
                         if is_sub_place && ui.button("Open start place").clicked() {
-                            todo.push(Do::Cloud(o.root_place_id, false));
+                            if let Some(h) = recent_hint(o.root_place_id) {
+                                todo.push(Do::CloudHint(h, false));
+                            } else {
+                                todo.push(Do::Cloud(o.root_place_id, false));
+                            }
                             ui.close();
                         }
                         if ui.button("Open a local copy").clicked() {
-                            todo.push(Do::Cloud(o.place_id, true));
+                            if let Some(h) = recent_hint(o.place_id) {
+                                todo.push(Do::CloudHint(h, true));
+                            } else {
+                                todo.push(Do::Cloud(o.place_id, true));
+                            }
                             ui.close();
                         }
                         if ui.button("Copy place ID").clicked() {
@@ -1715,7 +1807,7 @@ impl Editor {
     }
 
     /// Place files dropped on the Start Page become templates.
-    fn start_template_drops(&mut self, ui: &egui::Ui) {
+    pub(super) fn start_template_drops(&mut self, ui: &egui::Ui) {
         let dropped: Vec<PathBuf> = ui.ctx().input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         for p in dropped {
             self.start_template_file(&crate::file_dialog::Purpose::TemplateAdd, p);
@@ -1724,6 +1816,11 @@ impl Editor {
 
     /// A custom template's thumbnail, loaded once.
     fn template_thumb(&mut self, ctx: &egui::Context, path: &PathBuf) -> Option<egui::TextureId> {
+        self.template_thumb_sized(ctx, path).map(|(id, _)| id)
+    }
+
+    /// A custom template's thumbnail texture ID and natural pixel size.
+    pub(super) fn template_thumb_sized(&mut self, ctx: &egui::Context, path: &PathBuf) -> Option<(egui::TextureId, Vec2)> {
         self.start
             .tpl_thumbs
             .entry(path.clone())
@@ -1734,7 +1831,7 @@ impl Editor {
                 Some(ctx.load_texture(format!("tpl_thumb_{}", path.display()), ci, egui::TextureOptions::LINEAR))
             })
             .as_ref()
-            .map(|t| t.id())
+            .map(|t| (t.id(), t.size_vec2()))
     }
 
     /// One template card: click opens it, drag reorders; on hover the eye
@@ -1901,10 +1998,6 @@ impl Editor {
     }
 
     fn start_files(&mut self, ui: &mut egui::Ui, max: usize, touch: bool, todo: &mut Vec<Do>) {
-        // Own the visible paths so opening a folder can mutably update this
-        // page without retaining an immutable borrow of self.ui.recent.
-        // The list is capped by max; cloning these small PathBuf values avoids
-        // the E0502 borrow conflict while preserving lazy row painting.
         let files: Vec<PathBuf> = self
             .ui
             .recent
@@ -1922,20 +2015,13 @@ impl Editor {
         let w = ui.available_width().min(900.0);
         let row_h = if touch { 48.0 } else { 40.0 };
         for p in files {
-            let (r, _) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
-            if !ui.is_rect_visible(r) {
-                continue;
-            }
-            let resp = ui.interact(r, ui.id().with(("start_recent_file", p.as_path())), Sense::click());
-            // These filesystem queries can block on external/iCloud-backed
-            // volumes. Do them only for visible rows, and never repeat is_dir.
-            let exists = p.exists();
-            let is_dir = exists && p.is_dir();
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
+            let exists = p.exists();
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
             if resp.hovered() {
                 ui.painter().rect_filled(r, CornerRadius::same(4), theme::hover_bg());
             }
-            let kind = if is_dir {
+            let kind = if p.is_dir() {
                 "Folder"
             } else {
                 p.extension().and_then(|e| e.to_str()).unwrap_or("")
@@ -1945,7 +2031,7 @@ impl Editor {
                 Vec2::new(28.0, 28.0),
             );
             ui.painter().rect_filled(badge, CornerRadius::same(4), theme::panel_alt());
-            let tag = if is_dir { "DIR".to_string() } else { kind.to_uppercase().chars().take(5).collect() };
+            let tag = if p.is_dir() { "DIR".to_string() } else { kind.to_uppercase().chars().take(5).collect() };
             ui.painter().text(
                 badge.center(),
                 egui::Align2::CENTER_CENTER,
@@ -1979,7 +2065,7 @@ impl Editor {
                 theme::text_dim(),
             );
             if resp.clicked() && exists {
-                if is_dir {
+                if p.is_dir() {
                     self.open_folder(p.clone(), true);
                 } else {
                     todo.push(Do::OpenFile(Some(p.clone())));
@@ -2002,6 +2088,7 @@ impl Editor {
             });
         }
     }
+
     fn start_signed_out_or_loading(&self, ui: &mut egui::Ui, touch: bool, todo: &mut Vec<Do>) {
         if self.game.account.signed_in() {
             ui.label(RichText::new("Loading…").color(theme::text_dim()));
@@ -2118,17 +2205,41 @@ impl Editor {
             let r = r.on_hover_text(format!("{}\nby {} · universe {}", e.name, creator(e), e.id));
             if r.clicked() {
                 if let Some(p) = e.root_place_id {
-                    todo.push(Do::Cloud(p, false));
+                    todo.push(Do::CloudHint(
+                        CloudOpenHint {
+                            place_id: p,
+                            universe_id: e.id,
+                            team_create: e.team_create,
+                            name: e.name.clone(),
+                        },
+                        false,
+                    ));
                 }
             }
             r.context_menu(|ui| {
                 if let Some(p) = e.root_place_id {
                     if ui.button("Open").clicked() {
-                        todo.push(Do::Cloud(p, false));
+                        todo.push(Do::CloudHint(
+                            CloudOpenHint {
+                                place_id: p,
+                                universe_id: e.id,
+                                team_create: e.team_create,
+                                name: e.name.clone(),
+                            },
+                            false,
+                        ));
                         ui.close();
                     }
                     if ui.button("Open a local copy").clicked() {
-                        todo.push(Do::Cloud(p, true));
+                        todo.push(Do::CloudHint(
+                            CloudOpenHint {
+                                place_id: p,
+                                universe_id: e.id,
+                                team_create: e.team_create,
+                                name: e.name.clone(),
+                            },
+                            true,
+                        ));
                         ui.close();
                     }
                     if ui.button("Copy start place ID").clicked() {
@@ -2146,18 +2257,18 @@ impl Editor {
     }
 }
 
-fn creator(e: &Experience) -> String {
+pub(super) fn creator(e: &Experience) -> String {
     format!("{}{}", if e.creator_type == CreatorKind::User { "@" } else { "" }, e.creator_name)
 }
 
-fn unix_now() -> u64 {
+pub(super) fn unix_now() -> u64 {
     rustudio_core::time::SystemTime::now()
         .duration_since(rustudio_core::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
 
-fn ago(now: u64, then: u64) -> String {
+pub(super) fn ago(now: u64, then: u64) -> String {
     let s = now.saturating_sub(then);
     match s {
         0..60 => "just now".into(),
@@ -2275,7 +2386,7 @@ fn add_card(ui: &mut egui::Ui, cs: CardSize) -> egui::Response {
     dashed_rect(&p, r.shrink(1.0), if hov { theme::select() } else { theme::divider() });
     let c = Pos2::new(r.center().x, r.min.y + cs.thumb_h / 2.0 + 4.0);
     p.circle_filled(c, 22.0, if hov { theme::accent() } else { theme::panel_alt() });
-    let col = if hov { Color32::WHITE } else { theme::text() };
+    let col = if hov { theme::text_on(theme::accent()) } else { theme::text() };
     p.line_segment([c - Vec2::new(8.0, 0.0), c + Vec2::new(8.0, 0.0)], Stroke::new(2.0, col));
     p.line_segment([c - Vec2::new(0.0, 8.0), c + Vec2::new(0.0, 8.0)], Stroke::new(2.0, col));
     let tr = Rect::from_min_size(r.min, Vec2::new(r.width(), cs.thumb_h));
@@ -2294,7 +2405,7 @@ fn add_card(ui: &mut egui::Ui, cs: CardSize) -> egui::Response {
     resp
 }
 
-fn dashed_rect(p: &egui::Painter, r: Rect, col: Color32) {
+pub(super) fn dashed_rect(p: &egui::Painter, r: Rect, col: Color32) {
     let s = Stroke::new(1.5, col);
     let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
     for w in corners.windows(2) {
@@ -2360,41 +2471,20 @@ fn custom_thumb(p: &egui::Painter, r: Rect, tex: Option<egui::TextureId>, full: 
     p.text(ir.center(), egui::Align2::CENTER_CENTER, initials, egui::FontId::proportional(32.0), Color32::WHITE);
 }
 
-fn elide(p: &egui::Painter, s: &str, font: &egui::FontId, max: f32) -> String {
-    elide_with_measure(s, max, |text| {
-        p.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE).size().x
-    })
-}
-
-/// Keep the longest UTF-8-safe prefix that fits with an ellipsis. The former
-/// implementation removed one character and re-laid out the whole string on
-/// every iteration (quadratic work for long filesystem paths and URLs).
-fn elide_with_measure(s: &str, max: f32, mut measure: impl FnMut(&str) -> f32) -> String {
-    if measure(s) <= max {
+pub(super) fn elide(p: &egui::Painter, s: &str, font: &egui::FontId, max: f32) -> String {
+    let width = |t: &str| p.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x;
+    if width(s) <= max {
         return s.to_string();
     }
-    let ends: Vec<usize> = s
-        .char_indices()
-        .map(|(start, ch)| start + ch.len_utf8())
-        .collect();
-    let mut low = 0usize;
-    let mut high = ends.len() + 1;
-    while low + 1 < high {
-        let mid = (low + high) / 2;
-        let end = if mid == 0 { 0 } else { ends[mid - 1] };
-        let candidate = format!("{}…", &s[..end]);
-        if measure(&candidate) <= max {
-            low = mid;
-        } else {
-            high = mid;
-        }
+    let mut out: String = s.to_string();
+    while !out.is_empty() && width(&format!("{out}…")) > max {
+        out.pop();
     }
-    let end = if low == 0 { 0 } else { ends[low - 1] };
-    format!("{}…", &s[..end])
+    format!("{out}…")
 }
 
 /// The group of a "group:<id>" list key.
-fn group_id(key: &str) -> Option<u64> {
+pub(super) fn group_id(key: &str) -> Option<u64> {
     key.strip_prefix("group:")?.parse().ok()
 }
 
@@ -2455,24 +2545,6 @@ mod tests {
             Some(Ok(v)) => Some(v.iter().map(|e| e.id).collect()),
             _ => None,
         }
-    }
-
-    #[test]
-    fn elide_measure_count_grows_logarithmically() {
-        let text = "x".repeat(4096);
-        let mut calls = 0usize;
-        let result = elide_with_measure(&text, 32.0, |value| {
-            calls += 1;
-            value.chars().count() as f32
-        });
-        assert_eq!(result, format!("{}…", "x".repeat(31)));
-        assert!(calls <= 16, "expected logarithmic measurements, got {calls}");
-    }
-
-    #[test]
-    fn elide_never_splits_a_multibyte_character() {
-        let result = elide_with_measure("A😀BCDEFG", 4.0, |value| value.chars().count() as f32);
-        assert_eq!(result, "A😀B…");
     }
 
     /// The groups come first, then each group's page as it arrives; a

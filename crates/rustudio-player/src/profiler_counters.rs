@@ -3,17 +3,32 @@
 //! (physics, GUI, draws, network, Luau heaps) are set where they happen.
 
 use std::sync::Mutex;
+use rbx_dom_weak::types::Ref;
 use rustudio_core::time::Instant;
 
 use rustudio_core::profiler::{self, counter, counter_unit, Cat, Unit};
 
 use crate::game::Game;
 
+/// Maximum DOM nodes visited per display frame while refreshing profiler
+/// instance/part counts (~0.1 ms at 2048 nodes so a 96k-instance place never
+/// hitches the main UI thread).
+const WALK_BUDGET_PER_FRAME: usize = 2048;
+
+struct CountWalk {
+    doc_id: u64,
+    start_rev: u64,
+    stack: Vec<Ref>,
+    n: usize,
+    parts: usize,
+}
+
 struct Slow {
     at: Option<Instant>,
-    /// (document id, tree revision) the instance counts were taken at.
+    /// (document id, structure revision) the instance counts were taken at.
     rev: (u64, u64),
     counted: Option<Instant>,
+    walk: Option<CountWalk>,
     instances: f64,
     parts: f64,
     rss: f64,
@@ -26,12 +41,88 @@ static SLOW: std::sync::LazyLock<Mutex<Slow>> = std::sync::LazyLock::new(|| {
         at: None,
         rev: (0, 0),
         counted: None,
+        walk: None,
         instances: 0.0,
         parts: 0.0,
         rss: 0.0,
         part_class: Default::default(),
     })
 });
+
+impl Slow {
+    fn step_instance_counts(&mut self, doc: &rustudio_core::doc::Document, budget: usize) {
+        let rev = (doc.id, doc.structure_revision);
+        // Reset an in-flight walk if the active document changed.
+        if self.walk.as_ref().is_some_and(|w| w.doc_id != doc.id) {
+            self.walk = None;
+        }
+        if self.walk.is_none()
+            && rev != self.rev
+            && (self.rev.0 != doc.id || self.counted.is_none_or(|t| t.elapsed().as_secs() >= 5))
+        {
+            if self.rev.0 != doc.id {
+                self.instances = doc.dom.len() as f64;
+                self.parts = 0.0;
+            }
+            let mut stack = Vec::with_capacity(64);
+            stack.push(doc.dom.root_ref());
+            self.walk = Some(CountWalk {
+                doc_id: doc.id,
+                start_rev: doc.structure_revision,
+                stack,
+                n: 0,
+                parts: 0,
+            });
+        }
+        let Some(mut walk) = self.walk.take() else {
+            return;
+        };
+        let _c = profiler::scope("profiler_count_instances", Cat::Other);
+        let d = &doc.dom;
+        // Finish small documents in a single slice; time-slice large places.
+        let limit = if d.len() <= budget * 2 { usize::MAX } else { budget };
+        let max_nodes = d.len().saturating_mul(2).max(16);
+        let mut last: Option<(rbx_dom_weak::Ustr, bool)> = None;
+        let mut visited = 0usize;
+        while visited < limit {
+            let Some(r) = walk.stack.pop() else {
+                break;
+            };
+            let Some(i) = d.get_by_ref(r) else {
+                continue;
+            };
+            walk.n += 1;
+            visited += 1;
+            let part = match last {
+                Some((c, p)) if c == i.class => p,
+                _ => {
+                    let p = *self
+                        .part_class
+                        .entry(i.class)
+                        .or_insert_with(|| rustudio_core::doc::is_a(&i.class, "BasePart"));
+                    last = Some((i.class, p));
+                    p
+                }
+            };
+            walk.parts += part as usize;
+            walk.stack.extend_from_slice(i.children());
+            if walk.n > max_nodes {
+                // Guard against mid-walk reparenting causing repeated visits.
+                walk.stack.clear();
+                walk.n = d.len();
+                break;
+            }
+        }
+        if walk.stack.is_empty() {
+            self.instances = walk.n as f64;
+            self.parts = walk.parts as f64;
+            self.rev = (walk.doc_id, walk.start_rev);
+            self.counted = Some(Instant::now());
+        } else {
+            self.walk = Some(walk);
+        }
+    }
+}
 
 /// Once per display frame, on the thread that draws (no-op while the
 /// profiler is off). Costly counts are refreshed at most 4 times a second.
@@ -45,32 +136,9 @@ pub fn sample(game: &Game) {
     if due {
         s.at = Some(Instant::now());
         s.rss = rustudio_core::platform::resident_bytes().unwrap_or(0) as f64;
-        // (a full walk: ~70 ns an instance, 4-5 ms for a 64k-instance place,
-        // so at most every 5 s and only when the tree changed; the timeline
-        // shows it as the profiler's own `profiler_count_instances`)
-        let rev = (game.doc.id, game.doc.tree_revision);
-        if rev != s.rev && s.counted.is_none_or(|t| t.elapsed().as_secs() >= 5) {
-            let _c = profiler::scope("profiler_count_instances", Cat::Other);
-            s.rev = rev;
-            s.counted = Some(Instant::now());
-            let d = &game.doc.dom;
-            let (mut n, mut parts) = (0usize, 0usize);
-            let mut last: Option<(rbx_dom_weak::Ustr, bool)> = None;
-            for i in d.descendants_of(d.root_ref()) {
-                n += 1;
-                let part = match last {
-                    Some((c, p)) if c == i.class => p,
-                    _ => {
-                        let p = *s.part_class.entry(i.class).or_insert_with(|| rustudio_core::doc::is_a(&i.class, "BasePart"));
-                        last = Some((i.class, p));
-                        p
-                    }
-                };
-                parts += part as usize;
-            }
-            s.instances = n as f64;
-            s.parts = parts as f64;
-        }
+    }
+    if due || s.walk.is_some() {
+        s.step_instance_counts(&game.doc, WALK_BUDGET_PER_FRAME);
     }
     counter("instances", Cat::Other, s.instances);
     counter("parts", Cat::Physics, s.parts);
@@ -127,5 +195,93 @@ pub fn rate_from_total(name: &'static str, cat: Cat, total: u64, last: &mut u64)
     }
     if d > 0 && profiler::active() {
         profiler::rate(name, cat, Unit::BytesPerSec, d as f64);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbx_dom_weak::{ustr, InstanceBuilder, WeakDom};
+    use rustudio_core::doc::{is_a, Document};
+
+    fn full_counts(doc: &Document) -> (usize, usize) {
+        let mut n = 0;
+        let mut parts = 0;
+        for i in doc.dom.descendants_of(doc.dom.root_ref()) {
+            n += 1;
+            if is_a(&i.class, "BasePart") {
+                parts += 1;
+            }
+        }
+        (n, parts)
+    }
+
+    #[test]
+    fn sliced_walk_matches_descendants_and_ignores_name_only_edits() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let ws = dom.insert(root, InstanceBuilder::new("Workspace"));
+        let folder = dom.insert(ws, InstanceBuilder::new("Folder"));
+        let mut refs = Vec::new();
+        for idx in 0..25 {
+            let cls = if idx % 3 == 0 {
+                "Part"
+            } else if idx % 3 == 1 {
+                "MeshPart"
+            } else {
+                "Script"
+            };
+            refs.push(dom.insert(folder, InstanceBuilder::new(cls)));
+        }
+        let mut doc = Document::from_play_dom(dom, "test".into());
+
+        let mut s = Slow {
+            at: None,
+            rev: (0, 0),
+            counted: None,
+            walk: None,
+            instances: 0.0,
+            parts: 0.0,
+            rss: 0.0,
+            part_class: Default::default(),
+        };
+
+        // Small budget forces multi-slice DFS (doc has 28 nodes > 4 * 2).
+        let mut slices = 0;
+        loop {
+            s.step_instance_counts(&doc, 4);
+            slices += 1;
+            if s.walk.is_none() {
+                break;
+            }
+            assert!(slices < 32, "walk must terminate");
+        }
+        assert!(slices > 1, "expected multi-slice walk");
+        let (n, p) = full_counts(&doc);
+        assert_eq!(s.instances as usize, n);
+        assert_eq!(s.parts as usize, p);
+
+        // Name-only edits bump tree_revision but NOT structure_revision.
+        let prev_struct = doc.structure_revision;
+        doc.mark_prop(refs[0], ustr("Name"));
+        assert_eq!(doc.structure_revision, prev_struct);
+        s.counted = None;
+        s.step_instance_counts(&doc, 4);
+        assert!(s.walk.is_none(), "rename must not restart walk");
+
+        // Structural removal bumps structure_revision and updates counts cleanly.
+        doc.dom.destroy(refs[0]);
+        doc.mark_tree(refs[0]);
+        assert!(doc.structure_revision > prev_struct);
+        s.counted = None;
+        loop {
+            s.step_instance_counts(&doc, 4);
+            if s.walk.is_none() {
+                break;
+            }
+        }
+        let (n2, p2) = full_counts(&doc);
+        assert_eq!(s.instances as usize, n2);
+        assert_eq!(s.parts as usize, p2);
     }
 }

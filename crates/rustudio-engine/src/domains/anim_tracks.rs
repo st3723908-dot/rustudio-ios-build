@@ -201,11 +201,20 @@ pub struct Tracks {
     /// The step `load_ms` is for, and the time spent loading clips in it.
     load_step: u64,
     load_ms: f64,
+    /// Reused per-frame scratch buffers for `step_filtered` (taken via
+    /// `std::mem::take` so re-entrant `StepAnimations` calls stay isolated).
+    scratch_order: Vec<Ref>,
+    scratch_by_rig: Vec<(Ref, Vec<Ref>)>,
+    scratch_track_vecs: Vec<Vec<Ref>>,
+    scratch_rig_at: rustc_hash::FxHashMap<Ref, usize>,
+    scratch_pose_tracks: Vec<PoseTrack>,
+    scratch_rigs: Vec<(Rc<Vec<BoundJoint>>, Rc<Vec<Ref>>, std::ops::Range<usize>, f32)>,
+    scratch_history: Vec<(Ref, Xform, Xform)>,
 }
 
 struct RigBindings {
     joints: Rc<Vec<BoundJoint>>,
-    face_controls: Vec<Ref>,
+    face_controls: Rc<Vec<Ref>>,
     /// Representative root BasePart of the rig for distance-based animation LOD.
     root_part: Option<Ref>,
     /// Joint and Bone references, their ancestors inside the rig, and the
@@ -1437,7 +1446,7 @@ fn joints_of(lua: &Lua, rig: Ref) -> mlua::Result<RigBindings> {
     for binding in out.iter_mut().rev() {
         binding.unqualified = seen.insert(binding.name.1);
     }
-    Ok(RigBindings { joints: Rc::new(out), face_controls, root_part, dependencies })
+    Ok(RigBindings { joints: Rc::new(out), face_controls: Rc::new(face_controls), root_part, dependencies })
 }
 
 fn dirty_bindings(lua: &Lua) -> mlua::Result<FxHashSet<Ref>> {
@@ -1494,13 +1503,13 @@ fn dirty_bindings(lua: &Lua) -> mlua::Result<FxHashSet<Ref>> {
 /// a game's viewmodel (ScaleFactor 0.042): its idle pose puts the
 /// right hand within 0.2 studs of the pistol grip only with its offsets ×
 /// 0.042, while unscaled the clavicle offset alone is 9 studs].
-fn write_transforms(lua: &Lua, dt: f64, pose: impl IntoIterator<Item = (Ref, Xform)>, scale: f32) -> mlua::Result<()> {
-    // Transform goes to the engine's readers without firing Changed or
-    // replicating. Apply each completed pose on the VM thread.
-    let mut w = world(lua)?;
-    let d = w.dm();
-    let key = *TRANSFORM_KEY.get_or_init(|| rbx_dom_weak::ustr("Transform"));
-    let mut history: Vec<(Ref, Xform, Xform)> = Vec::new();
+fn write_transforms_into_doc(
+    d: &mut Document,
+    key: Ustr,
+    pose: impl IntoIterator<Item = (Ref, Xform)>,
+    scale: f32,
+    history: &mut Vec<(Ref, Xform, Xform)>,
+) {
     for (motor, xf) in pose {
         let xf = Xform { pos: xf.pos * scale, rot: xf.rot };
         let Some(i) = d.dom.get_by_ref_mut(motor) else { continue };
@@ -1533,12 +1542,31 @@ fn write_transforms(lua: &Lua, dt: f64, pose: impl IntoIterator<Item = (Ref, Xfo
             d.mark_prop(motor, key);
         }
     }
-    drop(w);
+}
+
+fn write_transforms_with(
+    lua: &Lua,
+    dt: f64,
+    pose: impl IntoIterator<Item = (Ref, Xform)>,
+    scale: f32,
+    history: &mut Vec<(Ref, Xform, Xform)>,
+) -> mlua::Result<()> {
+    // Transform goes to the engine's readers without firing Changed or
+    // replicating. Apply each completed pose on the VM thread.
+    history.clear();
+    {
+        let mut w = world(lua)?;
+        let d = w.dm();
+        let key = *TRANSFORM_KEY.get_or_init(|| rbx_dom_weak::ustr("Transform"));
+        write_transforms_into_doc(d, key, pose, scale, history);
+    }
     if !history.is_empty() && dt > 0.0 {
         let mut t = tracks(lua);
-        for (m, prev, curr) in history {
+        for (m, prev, curr) in history.drain(..) {
             t.prev_transforms.insert(m, (prev, curr, dt));
         }
+    } else {
+        history.clear();
     }
     Ok(())
 }
@@ -1723,8 +1751,11 @@ fn blend(poses: &mut [(i64, Xform, f64)]) -> Option<Xform> {
     Some(Xform { pos: position, rot: Mat3::from_quat(rot) })
 }
 
-fn evaluate_native(joints: &[BoundJoint], tracks: &[NativePoseTrack<'_>]) -> Vec<(Ref, Xform)> {
-    let mut contributions = Vec::with_capacity(tracks.len());
+fn evaluate_native_with(
+    joints: &[BoundJoint],
+    tracks: &[NativePoseTrack<'_>],
+    contributions: &mut Vec<(i64, Xform, f64)>,
+) -> Vec<(Ref, Xform)> {
     let mut pose = Vec::with_capacity(joints.len());
     for joint in joints {
         contributions.clear();
@@ -1733,7 +1764,7 @@ fn evaluate_native(joints: &[BoundJoint], tracks: &[NativePoseTrack<'_>]) -> Vec
                 contributions.push((track.rank, retarget(joint.name.1.as_str(), cf, track.retargeter), track.weight));
             }
         }
-        if let Some(cf) = blend(&mut contributions) {
+        if let Some(cf) = blend(contributions) {
             pose.push((joint.instance, cf));
         }
     }
@@ -1753,7 +1784,7 @@ pub fn step_animator(lua: &Lua, animator: Ref, dt: f64) -> mlua::Result<()> {
 fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()> {
     let _animator = rustudio_core::bench::scope("animator");
     let advance = rustudio_core::bench::scope("anim_tracks_advance");
-    let order = {
+    let (mut order, mut by_rig, mut track_vecs, mut rig_at, mut pose_tracks, mut rigs, mut history) = {
         let mut t = tracks(lua);
         if only_owner.is_none() {
             t.steps += 1;
@@ -1771,22 +1802,36 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
         if t.order.is_empty() && t.animated.is_empty() {
             return Ok(());
         }
+        let mut order = std::mem::take(&mut t.scratch_order);
+        order.clear();
         match only_owner {
-            Some(owner) => t.order.iter().copied().filter(|r| t.all.get(r).is_some_and(|s| s.owner == owner)).collect(),
-            None => t.order.clone(),
+            Some(owner) => order.extend(t.order.iter().copied().filter(|r| t.all.get(r).is_some_and(|s| s.owner == owner))),
+            None => order.extend_from_slice(&t.order),
         }
+        let mut by_rig = std::mem::take(&mut t.scratch_by_rig);
+        by_rig.clear();
+        let track_vecs = std::mem::take(&mut t.scratch_track_vecs);
+        let mut rig_at = std::mem::take(&mut t.scratch_rig_at);
+        rig_at.clear();
+        let mut pose_tracks = std::mem::take(&mut t.scratch_pose_tracks);
+        pose_tracks.clear();
+        let mut rigs = std::mem::take(&mut t.scratch_rigs);
+        rigs.clear();
+        let mut history = std::mem::take(&mut t.scratch_history);
+        history.clear();
+        (order, by_rig, track_vecs, rig_at, pose_tracks, rigs, history)
     };
     // rig → tracks posing it, in step order.
-    let mut by_rig: Vec<(Ref, Vec<Ref>)> = Vec::new();
-    // (rig → its entry in by_rig)
-    let mut rig_at: rustc_hash::FxHashMap<Ref, usize> = Default::default();
-    for r in order {
+    for &r in &order {
         if let Some(rig) = step_track(lua, r, dt)? {
             match rig_at.get(&rig) {
                 Some(&i) => by_rig[i].1.push(r),
                 None => {
                     rig_at.insert(rig, by_rig.len());
-                    by_rig.push((rig, vec![r]));
+                    let mut v = track_vecs.pop().unwrap_or_default();
+                    v.clear();
+                    v.push(r);
+                    by_rig.push((rig, v));
                 }
             }
         }
@@ -1804,7 +1849,7 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
         t.retargeters.retain(|(_, r), _| !dirty.contains(r));
     }
     let mut retarget_on: Option<bool> = None;
-    let mut rigs = Vec::with_capacity(by_rig.len());
+    rigs.reserve(by_rig.len());
     #[cfg(target_arch = "wasm32")]
     let (cam_pos, step_num) = if only_owner.is_none() {
         (camera_pos(), tracks(lua).steps)
@@ -1870,25 +1915,28 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
         }
         #[cfg(not(target_arch = "wasm32"))]
         let _ = root_part;
-        let mut posing: Vec<PoseTrack> = {
+        let tracks_start = pose_tracks.len();
+        {
             let t = tracks(lua);
-            list.iter()
-                .filter_map(|r| t.all.get(r))
-                .filter_map(|s| Some(PoseTrack {
-                    seq: s.seq.clone()?,
+            for r in list {
+                let Some(s) = t.all.get(r) else { continue };
+                let Some(seq) = s.seq.clone() else { continue };
+                pose_tracks.push(PoseTrack {
+                    seq,
                     weight: s.weight,
                     rank: rank(&s.priority),
                     time: s.time,
                     retargeter: None,
-                }))
-                .collect()
-        };
+                });
+            }
+        }
+        let tracks_range = tracks_start..pose_tracks.len();
         let retarget = match retarget_on {
             Some(v) => v,
             None => *retarget_on.insert(retargeting_enabled(lua)?),
         };
         if retarget {
-            for track in &mut posing {
+            for track in &mut pose_tracks[tracks_range.clone()] {
                 track.retargeter = retargeter_for(lua, &track.seq, *rig)?;
             }
         }
@@ -1900,50 +1948,84 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                 _ => 1.0,
             }
         };
-        rigs.push((joints, face_controls, posing, scale));
+        rigs.push((joints, face_controls, tracks_range, scale));
     }
     let keyframes_only = |tracks: &[PoseTrack]| tracks.iter().all(|t| t.seq.curves.is_empty());
-    let native_count = rigs.iter().filter(|(_, _, tracks, _)| keyframes_only(tracks)).count();
+    let native_count = rigs.iter().filter(|(_, _, range, _)| keyframes_only(&pose_tracks[range.clone()])).count();
     let mut worker_poses = if let Some(pool) = crate::rig::character_pool(native_count) {
-        let inputs: Vec<_> = rigs.iter().filter(|(_, _, tracks, _)| keyframes_only(tracks)).map(|(joints, _, tracks, _)| {
-            let tracks: Vec<_> = tracks.iter().map(|t| NativePoseTrack {
+        let mut native_tracks: Vec<NativePoseTrack<'_>> = Vec::with_capacity(pose_tracks.len());
+        let mut inputs: Vec<(&[BoundJoint], std::ops::Range<usize>)> = Vec::with_capacity(native_count);
+        for (joints, _, range, _) in &rigs {
+            let slice = &pose_tracks[range.clone()];
+            if !keyframes_only(slice) {
+                continue;
+            }
+            let start = native_tracks.len();
+            native_tracks.extend(slice.iter().map(|t| NativePoseTrack {
                 keys: &t.seq.keys,
                 weight: t.weight,
                 rank: t.rank,
                 time: t.time,
                 retargeter: t.retargeter.as_deref(),
-            }).collect();
-            (joints.as_slice(), tracks)
-        }).collect();
+            }));
+            inputs.push((joints.as_slice(), start..native_tracks.len()));
+        }
         // The worker input contains only immutable keyframes and numeric
         // blend parameters. Lua callbacks, curves and writes stay ordered.
         use rapier3d::rayon::prelude::*;
         let _worker = rustudio_core::bench::scope("anim_keyframes_parallel");
+        let native_tracks_ref = native_tracks.as_slice();
         let poses = pool.install(|| {
-            inputs.into_par_iter().map(|(joints, tracks)| evaluate_native(joints, &tracks)).collect::<Vec<_>>()
+            inputs
+                .into_par_iter()
+                .map_init(Vec::new, |contributions, (joints, range)| {
+                    evaluate_native_with(joints, &native_tracks_ref[range], contributions)
+                })
+                .collect::<Vec<_>>()
         });
         Some(poses.into_iter())
     } else {
         None
     };
     if native_count == rigs.len() && worker_poses.is_some() {
-        for (poses, (_, face_controls, tracks, scale)) in worker_poses.take().unwrap().zip(&rigs) {
-            write_transforms(lua, dt, poses, *scale)?;
-            write_facs(lua, face_controls, tracks)?;
+        history.clear();
+        {
+            let mut w = world(lua)?;
+            let d = w.dm();
+            let key = *TRANSFORM_KEY.get_or_init(|| rbx_dom_weak::ustr("Transform"));
+            for (poses, (_, _, _, scale)) in worker_poses.take().unwrap().zip(&rigs) {
+                write_transforms_into_doc(d, key, poses, *scale, &mut history);
+            }
+        }
+        if !history.is_empty() && dt > 0.0 {
+            let mut t = tracks(lua);
+            for (m, prev, curr) in history.drain(..) {
+                t.prev_transforms.insert(m, (prev, curr, dt));
+            }
+        } else {
+            history.clear();
+        }
+        for (_, face_controls, range, _) in &rigs {
+            if !face_controls.is_empty() {
+                write_facs(lua, face_controls, &pose_tracks[range.clone()])?;
+            }
         }
     } else {
         let mut contributions = Vec::new();
         let mut pose = Vec::new();
-        for (joints, face_controls, tracks, scale) in rigs {
-            let native = keyframes_only(&tracks);
+        for (joints, face_controls, range, scale) in &rigs {
+            let track_slice = &pose_tracks[range.clone()];
+            let native = keyframes_only(track_slice);
             if let Some(worker) = worker_poses.as_mut().filter(|_| native) {
-                write_transforms(lua, dt, worker.next().expect("keyframe pose in rig order"), scale)?;
-                write_facs(lua, &face_controls, &tracks)?;
+                write_transforms_with(lua, dt, worker.next().expect("keyframe pose in rig order"), *scale, &mut history)?;
+                if !face_controls.is_empty() {
+                    write_facs(lua, face_controls, track_slice)?;
+                }
                 continue;
             }
             for joint in joints.iter() {
                 contributions.clear();
-                for track in &tracks {
+                for track in track_slice {
                     let cf = if let Some(curves) = joint.channel(&track.seq.curves) {
                         let f: Function = lua.globals().get("__rs_anim_sample")?;
                         xform_of(&f.call::<Value>((curves.clone(), track.time))?)
@@ -1958,23 +2040,25 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                     if native {
                         pose.push((joint.instance, cf));
                     } else {
-                        write_transforms(lua, dt, [(joint.instance, cf)], scale)?;
+                        write_transforms_with(lua, dt, [(joint.instance, cf)], *scale, &mut history)?;
                     }
                 }
             }
             if native {
-                write_transforms(lua, dt, pose.drain(..), scale)?;
+                write_transforms_with(lua, dt, pose.drain(..), *scale, &mut history)?;
             }
-            write_facs(lua, &face_controls, &tracks)?;
+            if !face_controls.is_empty() {
+                write_facs(lua, face_controls, track_slice)?;
+            }
         }
     }
     // Drop cached rig bindings once no active tracks remain (smooth fade-outs
     // already wrote Identity on the frame weight reached 0; Stop(0) keeps the
     // last pose in Studio, so we do not force-reset Transforms here).
+    let mut t = tracks(lua);
     if only_owner.is_none() {
-        let mut t = tracks(lua);
-        let mut order = std::mem::take(&mut t.animated_order);
-        order.retain(|r| {
+        let mut anim_order = std::mem::take(&mut t.animated_order);
+        anim_order.retain(|r| {
             if rig_at.contains_key(r) {
                 return true;
             }
@@ -1985,7 +2069,7 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
             t.posed_once.remove(r);
             false
         });
-        t.animated_order = order;
+        t.animated_order = anim_order;
         // The Animator holds playing and fading tracks only: a released one is
         // the collector's once no script holds it.
         for st in t.all.values_mut() {
@@ -1994,6 +2078,25 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
             }
         }
     }
+    // Return scratch storage to `Tracks` (dropping any `Rc` references first).
+    rigs.clear();
+    pose_tracks.clear();
+    for (_, mut v) in by_rig.drain(..) {
+        v.clear();
+        if track_vecs.len() < 512 && v.capacity() <= 64 {
+            track_vecs.push(v);
+        }
+    }
+    rig_at.clear();
+    order.clear();
+    history.clear();
+    t.scratch_order = order;
+    t.scratch_by_rig = by_rig;
+    t.scratch_track_vecs = track_vecs;
+    t.scratch_rig_at = rig_at;
+    t.scratch_pose_tracks = pose_tracks;
+    t.scratch_rigs = rigs;
+    t.scratch_history = history;
     Ok(())
 }
 
@@ -2056,6 +2159,43 @@ pub fn mark_mirrored(lua: &Lua, track: &Value) {
     }
 }
 
+/// Normalizes an animation asset id to its trailing numeric id when present so
+/// `http://www.roblox.com/asset/?id=...` and `rbxassetid://...` compare equal.
+pub fn anim_id_key(id: &str) -> &str {
+    let trimmed = id.trim();
+    let prefix = trimmed.trim_end_matches(|c: char| c.is_ascii_digit());
+    let digits = &trimmed[prefix.len()..];
+    if !digits.is_empty() { digits } else { trimmed }
+}
+
+/// Whether `animator` already has a non-mirrored track (loaded or playing) for
+/// `asset_id`. Used under Server Authority so client-predicted tracks (such as
+/// `humanoidAnimateSAuth`) are not duplicated while server-only tracks (such as
+/// carry/emote animations played solely on the server) still mirror to the
+/// owning client.
+pub fn has_local_track(lua: &Lua, animator: Ref, asset_id: &str) -> bool {
+    let want = anim_id_key(asset_id);
+    if want.is_empty() {
+        return false;
+    }
+    let anim_refs: Vec<Ref> = {
+        let t = tracks(lua);
+        t.all
+            .values()
+            .filter(|s| s.owner == animator && !s.mirrored)
+            .filter_map(|s| opt_inst(&s.anim))
+            .collect()
+    };
+    if anim_refs.is_empty() {
+        return false;
+    }
+    let Ok(w) = crate::runtime::world(lua) else { return false };
+    anim_refs.into_iter().any(|a| {
+        rustudio_render::scene::content_string(w.d().prop(a, "AnimationId"))
+            .is_some_and(|id| anim_id_key(&id) == want)
+    })
+}
+
 /// Marks a server-side track mirrored from a client's character Animator so
 /// `publish` forwards it to every other client without echoing back to `player`.
 pub fn mark_mirrored_from_client(lua: &Lua, track: &Value, player: Ref) {
@@ -2080,6 +2220,7 @@ fn new_track(lua: &Lua, (me, anim, owner, rig, id): (Value, Value, Value, Value,
         .map(|e| crate::ltypes::enum_value(lua, e))
         .transpose()?
         .unwrap_or(Value::Nil);
+    let id_for_dedup = id.clone();
     let st = Track {
         me: Value::Nil,
         anim,
@@ -2109,9 +2250,22 @@ fn new_track(lua: &Lua, (me, anim, owner, rig, id): (Value, Value, Value, Value,
         mirrored: false,
         origin_player: None,
     };
+    let owner_ref = st.owner;
     let mut t = tracks(lua);
     t.all.insert(r, st);
     t.order.push(r);
+    drop(t);
+    // If a predicted client Animator just loaded a local track for an asset
+    // that the server had already mirrored before the client caught up, drop
+    // the mirrored copy so the Animator keeps a single set of tracks.
+    let predicted_client = crate::runtime::world(lua).is_ok_and(|w| {
+        w.side == crate::runtime::Side::Client
+            && w.authority.server
+            && w.predicted.on.contains(&owner_ref)
+    });
+    if predicted_client && !id_for_dedup.is_empty() {
+        crate::anim_replicate::drop_mirrored_for(lua, owner_ref, &id_for_dedup);
+    }
     Ok(())
 }
 
@@ -2249,21 +2403,22 @@ fn set(lua: &Lua, (me, key, value): (Value, String, Value)) -> mlua::Result<bool
             st.priority_set = true;
         }
         "TimePosition" => {
-            let length = st.seq.as_ref().map(|s| s.length).unwrap_or(0.0);
             let v = match value {
                 Value::Number(n) => n,
                 Value::Integer(i) => i as f64,
                 Value::String(s) => s.to_str().ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0.0),
                 _ => 0.0,
             };
-            st.time = if length <= 0.0 {
-                0.0
-            } else if st.looped {
-                v.rem_euclid(length)
-            } else {
-                v.clamp(0.0, length)
+            st.time = match st.seq.as_ref() {
+                // Preserve requested seek position while the KeyframeSequence is
+                // still decoding so mirrored/replicated tracks don't reset to 0.
+                None => v.max(0.0),
+                Some(seq) if seq.length <= 0.0 => 0.0,
+                Some(seq) if st.looped => v.rem_euclid(seq.length),
+                Some(seq) => v.clamp(0.0, seq.length),
             };
             st.start_at_end = false;
+            st.play_gen = st.play_gen.wrapping_add(1);
         }
         _ => return Ok(false),
     }

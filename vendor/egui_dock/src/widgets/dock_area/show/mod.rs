@@ -474,9 +474,9 @@ impl<Tab> DockArea<'_, Tab> {
 
         duplicate! {
             [
-                orientation   dim_point  dim_size;
-                [Horizontal]  [x]        [width];
-                [Vertical]    [y]        [height];
+                orientation   dim_point  dim_size  other_dim_point  other_dim_size;
+                [Horizontal]  [x]        [width]   [y]              [height];
+                [Vertical]    [y]        [height]  [x]              [width];
             ]
             if let Node::orientation(split) = &mut self.dock_state[path.surface][path.node] {
                 let rect = split.rect;
@@ -492,6 +492,32 @@ impl<Tab> DockArea<'_, Tab> {
 
                 let response = ui.allocate_rect(interact_rect, Sense::click_and_drag())
                     .on_hover_and_drag_cursor(paste!{ CursorIcon::[<Resize orientation>]});
+
+                // On touch-widened separators, add a centered 32×52dp drag-only grab notch
+                // (orthogonal to the divider orientation) so the full-height hit strip stays
+                // thin and clear of adjacent panel edge controls (e.g. Explorer chevrons)
+                // while still offering a generous thumb grab handle in the center.
+                let notch_response = if style.separator.extra_interact_width > 0.0 {
+                    const NOTCH_HALF_W: f32 = 16.0;
+                    const NOTCH_HALF_LEN: f32 = 26.0;
+                    let center = separator.center();
+                    let half_len = NOTCH_HALF_LEN.min(separator.other_dim_size() * 0.5);
+                    let mut notch_rect = Rect::from_center_size(center, Vec2::ZERO);
+                    notch_rect.min.dim_point = center.dim_point - NOTCH_HALF_W;
+                    notch_rect.max.dim_point = center.dim_point + NOTCH_HALF_W;
+                    notch_rect.min.other_dim_point = center.other_dim_point - half_len;
+                    notch_rect.max.other_dim_point = center.other_dim_point + half_len;
+                    if notch_rect.is_positive() {
+                        Some(
+                            ui.allocate_rect(notch_rect, Sense::drag())
+                                .on_hover_and_drag_cursor(paste!{ CursorIcon::[<Resize orientation>]}),
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
 
                 let should_respond_to_arrow_keys = ui.input(|i| i.modifiers.command || i.modifiers.shift);
 
@@ -534,15 +560,42 @@ impl<Tab> DockArea<'_, Tab> {
                     f32::round,
                 );
 
-                let color = if response.dragged() {
+                let notch_dragged = notch_response.as_ref().is_some_and(|r| r.dragged());
+                let notch_hovered = notch_response.as_ref().is_some_and(|r| r.hovered());
+                let dragged = response.dragged() || notch_dragged;
+                let hovered = response.hovered() || notch_hovered;
+
+                let color = if dragged {
                     style.separator.color_dragged
-                } else if response.hovered() || response.has_focus() {
+                } else if hovered || response.has_focus() {
                     style.separator.color_hovered
                 } else {
                     style.separator.color_idle
                 };
 
                 ui.painter().rect_filled(separator, CornerRadius::ZERO, color);
+
+                if style.separator.extra_interact_width > 0.0 && separator.other_dim_size() >= 18.0 {
+                    let center = separator.center();
+                    let pill_half_w: f32 = if dragged || hovered { 3.0 } else { 2.5 };
+                    let pill_half_len: f32 = (if dragged || hovered { 16.0_f32 } else { 14.0_f32 })
+                        .min((separator.other_dim_size() - 6.0) * 0.5);
+                    if pill_half_len > 2.0 {
+                        let mut pill = Rect::from_center_size(center, Vec2::ZERO);
+                        pill.min.dim_point = center.dim_point - pill_half_w;
+                        pill.max.dim_point = center.dim_point + pill_half_w;
+                        pill.min.other_dim_point = center.other_dim_point - pill_half_len;
+                        pill.max.other_dim_point = center.other_dim_point + pill_half_len;
+                        let pill_color = if dragged {
+                            style.separator.color_dragged
+                        } else if hovered {
+                            style.separator.color_hovered
+                        } else {
+                            ui.visuals().text_color().gamma_multiply(0.32)
+                        };
+                        ui.painter().rect_filled(pill, CornerRadius::same(3), pill_color);
+                    }
+                }
 
                 // Update 'fraction' interaction after drawing separator,
                 // otherwise it may overlap on other separator / bodies when
@@ -552,7 +605,12 @@ impl<Tab> DockArea<'_, Tab> {
                     let min = (style.separator.extra / range).min(1.0);
                     let max = 1.0 - min;
                     let (min, max) = (min.min(max), max.max(min));
-                    let delta = arrow_key_offset.unwrap_or(response.drag_delta()).dim_point;
+                    let drag_delta = if notch_dragged {
+                        notch_response.as_ref().unwrap().drag_delta()
+                    } else {
+                        response.drag_delta()
+                    };
+                    let delta = arrow_key_offset.unwrap_or(drag_delta).dim_point;
                     split.fraction = (split.fraction + delta / range).clamp(min, max);
                 }
 

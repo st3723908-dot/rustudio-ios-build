@@ -15,6 +15,7 @@ mod counters;
 mod customize;
 mod dialogs;
 mod gpu;
+mod pixel;
 mod strip;
 mod table;
 mod timeline;
@@ -115,6 +116,7 @@ pub struct ProfilerWindow {
     pub(crate) table: table::State,
     pub(crate) counters: counters::State,
     pub(crate) scripts: scripts::ScriptsTabState,
+    pub(crate) pixel: pixel::State,
     pub(crate) customize_open: bool,
     menu: Menu,
     menu_anchor: Pos2,
@@ -163,6 +165,7 @@ impl ProfilerWindow {
             table: Default::default(),
             counters: Default::default(),
             scripts: Default::default(),
+            pixel: Default::default(),
             customize_open: false,
             menu: Menu::None,
             menu_anchor: Pos2::ZERO,
@@ -189,6 +192,9 @@ impl ProfilerWindow {
                 profiler::enable();
             } else {
                 profiler::disable();
+                profiler::pixel_inspect::set_armed(false);
+                profiler::pixel_inspect::set_freeze_frame(false);
+                profiler::pixel_inspect::clear_result();
             }
         }
     }
@@ -457,6 +463,21 @@ impl ProfilerWindow {
         );
         let mut b = region(ui, body, ("body", self.prefs.tab));
         b.set_clip_rect(body);
+        if profiler::pixel_inspect::armed()
+            && !ui.ctx().egui_wants_keyboard_input()
+            && ui.ctx().input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            profiler::pixel_inspect::set_armed(false);
+            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+        }
+        if self.prefs.tab != TabId::Gpu
+            && (profiler::pixel_inspect::armed() || profiler::pixel_inspect::show_reticle())
+        {
+            profiler::pixel_inspect::set_armed(false);
+            profiler::pixel_inspect::set_overlay_visible(false);
+            profiler::pixel_inspect::set_loupe_hovered(false);
+            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+        }
         match self.prefs.tab {
             TabId::Timeline => timeline::show(self, &mut b, cap, live),
             TabId::Table => table::show(self, &mut b, cap, live),

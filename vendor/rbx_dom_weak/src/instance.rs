@@ -154,6 +154,14 @@ impl InstanceBuilder {
         self
     }
 
+    /// Attaches a shared class-level [`crate::PropTemplate`] to this builder,
+    /// turning any already-added properties into compact per-instance overrides
+    /// over `template`.
+    pub fn attach_shared_template(&mut self, template: crate::PropTemplate) {
+        let overrides = std::mem::take(&mut self.properties);
+        self.shared = Some(PropMap::from_template_and_overrides(template, overrides));
+    }
+
     /// Add multiple properties to the `InstanceBuilder` at once.
     pub fn with_properties<K, V, I>(mut self, props: I) -> Self
     where

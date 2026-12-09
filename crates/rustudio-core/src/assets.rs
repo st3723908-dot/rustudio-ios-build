@@ -315,7 +315,10 @@ pub fn asset_ref(content: &str) -> Option<AssetRef> {
 }
 
 fn strip_rbxasset_prefix(s: &str) -> Option<&str> {
-    if s.len() >= 11 && s[..11].eq_ignore_ascii_case("rbxasset://") {
+    if s.as_bytes()
+        .get(..11)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"rbxasset://"))
+    {
         Some(&s[11..])
     } else {
         None
@@ -1036,7 +1039,9 @@ pub enum Priority {
 
 /// Preloads downloading at once, out of [`MAX_ASSET_DOWNLOADS`]: the rest
 /// of the slots stay free for what is needed now.
-#[cfg(any(target_os = "ios", target_os = "android"))]
+#[cfg(target_os = "android")]
+pub const MAX_PRELOAD_DOWNLOADS: usize = 5;
+#[cfg(target_os = "ios")]
 pub const MAX_PRELOAD_DOWNLOADS: usize = 3;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub const MAX_PRELOAD_DOWNLOADS: usize = 8;
@@ -1620,6 +1625,13 @@ static ASSET_WORKERS: LazyLock<()> = LazyLock::new(|| {
 static ASSET_DOWNLOADS: LazyLock<AssetDownloads> =
     LazyLock::new(|| AssetDownloads::new(ASSET_BACKOFF));
 
+/// Separate permit pool for CDN content downloads (`tr.rbxcdn.com`) so a 429
+/// backoff on `assetdelivery.roblox.com/v2/assets/batch` never pauses active
+/// CDN downloads, and slow CDN bodies never starve batch URL resolution.
+#[cfg(not(target_arch = "wasm32"))]
+static CDN_DOWNLOADS: LazyLock<AssetDownloads> =
+    LazyLock::new(|| AssetDownloads::new(ASSET_BACKOFF));
+
 #[cfg(not(target_arch = "wasm32"))]
 struct AssetDownloads {
     state: Mutex<DownloadState>,
@@ -1754,9 +1766,141 @@ impl AssetDownloads {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-const MAX_BATCH_RESOLVE: usize = 64;
+const MAX_BATCH_RESOLVE: usize = 100;
 #[cfg(not(target_arch = "wasm32"))]
 const BATCH_COALESCE_WINDOW: Duration = Duration::from_millis(8);
+
+/// How long batch resolution stays off after the batch endpoint answers 429.
+/// Asset delivery's `POST /v2/assets/batch` can refuse a caller outright
+/// (`x-ratelimit-limit: 0`, measured 2026-12-07 for anonymous requests, and
+/// a signed-in session got only 429s for 30+ minutes): asking again every
+/// few seconds only keeps every download paused, while the single-asset
+/// endpoints still answer.
+#[cfg(not(target_arch = "wasm32"))]
+const BATCH_COOLDOWN: Duration = Duration::from_secs(600);
+
+/// Whether batch resolution is worth trying: closed for [`BATCH_COOLDOWN`]
+/// after the endpoint rate-limits, so downloads go one by one meanwhile.
+#[cfg(not(target_arch = "wasm32"))]
+struct BatchGate(Mutex<Option<Instant>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl BatchGate {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    fn open(&self) -> bool {
+        let g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.is_none_or(|until| Instant::now() >= until)
+    }
+
+    fn close(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + BATCH_COOLDOWN);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static AUTH_BATCH_GATE: BatchGate = BatchGate::new();
+#[cfg(not(target_arch = "wasm32"))]
+static PUBLIC_BATCH_GATE: BatchGate = BatchGate::new();
+
+/// Resolves `a` through `batcher` while `gate` is open. `Ok(Some)` is a CDN
+/// location; `Ok(None)` means fall back to single-asset delivery (batching
+/// rate-limited, a server error, or an unexpected answer); a refusal
+/// (private, deleted, moderated) is final.
+#[cfg(not(target_arch = "wasm32"))]
+fn batch_location(
+    gate: &BatchGate,
+    batcher: &LocationBatcher,
+    a: AssetRef,
+    fetch_batch: impl FnMut(&[(u64, Option<u64>)]) -> Result<Vec<Result<String, AssetDownloadError>>, AssetDownloadError>,
+) -> Result<Option<String>, AssetDownloadError> {
+    if !gate.open() {
+        return Ok(None);
+    }
+    match batcher.resolve(a, fetch_batch) {
+        Ok(loc) => Ok(Some(loc)),
+        Err(e @ AssetDownloadError::Refused(_)) => Err(e),
+        Err(AssetDownloadError::Transient { status: 429, .. }) => {
+            gate.close();
+            Ok(None)
+        }
+        Err(_) => Ok(None),
+    }
+}
+#[cfg(not(target_arch = "wasm32"))]
+const LOCATION_CACHE_TTL: Duration = Duration::from_secs(300);
+#[cfg(not(target_arch = "wasm32"))]
+const LOCATION_CACHE_MAX: usize = 8192;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct LocationKey {
+    asset: AssetRef,
+    authed: bool,
+    place_context: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct LocationCache {
+    entries: Mutex<HashMap<LocationKey, (String, Instant)>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LocationCache {
+    fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn get(&self, key: LocationKey) -> Option<String> {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((url, at)) = map.get(&key) {
+            if at.elapsed() < LOCATION_CACHE_TTL {
+                return Some(url.clone());
+            }
+            map.remove(&key);
+        }
+        None
+    }
+
+    fn contains_fresh(&self, key: LocationKey) -> bool {
+        let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&key)
+            .is_some_and(|(_, at)| at.elapsed() < LOCATION_CACHE_TTL)
+    }
+
+    fn insert(&self, key: LocationKey, url: String) {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= LOCATION_CACHE_MAX && !map.contains_key(&key) {
+            map.retain(|_, (_, at)| at.elapsed() < LOCATION_CACHE_TTL);
+            if map.len() >= LOCATION_CACHE_MAX {
+                // Drop ~1/4 of entries to keep insertions O(1) amortized.
+                let drop_n = LOCATION_CACHE_MAX / 4;
+                let victims: Vec<LocationKey> = map.keys().take(drop_n).copied().collect();
+                for v in victims {
+                    map.remove(&v);
+                }
+            }
+        }
+        map.insert(key, (url, Instant::now()));
+    }
+
+    fn remove(&self, key: LocationKey) {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&key);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static RESOLVED_LOCATIONS: LazyLock<LocationCache> = LazyLock::new(LocationCache::new);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn current_place_context() -> u64 {
+    rustudio_account::session::PLACE_CONTEXT.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 type BatchSlot = Arc<(Mutex<Option<Result<String, AssetDownloadError>>>, Condvar)>;
@@ -1883,7 +2027,11 @@ impl LocationBatcher {
                 guard.in_flight = batch;
                 let keys: Vec<(u64, Option<u64>)> =
                     guard.in_flight.iter().map(|it| (it.asset.id, it.asset.version)).collect();
-                let resolved = ASSET_DOWNLOADS.retry_typed(|| fetch_batch(&keys));
+                // One try: on a 429 or a server error every item falls back to
+                // single-asset delivery (`batch_location`), which has its own
+                // retries. Retrying here would pause every download in the
+                // shared limiter for the batch endpoint's sake.
+                let resolved = fetch_batch(&keys);
                 let items = std::mem::take(&mut guard.in_flight);
                 match resolved {
                     Ok(results) => {
@@ -1938,30 +2086,258 @@ static AUTH_BATCHER: LazyLock<LocationBatcher> = LazyLock::new(LocationBatcher::
 #[cfg(not(target_arch = "wasm32"))]
 static PUBLIC_BATCHER: LazyLock<LocationBatcher> = LazyLock::new(LocationBatcher::new);
 
-/// Downloads one asset using coalesced `POST /v2/assets/batch` URL resolution
-/// + parallel CDN download, falling back to single-asset delivery on unexpected
-/// batch errors.
+/// Downloads one asset using pre-resolved CDN URLs (from place DOM pre-scan)
+/// or coalesced `POST /v2/assets/batch` URL resolution + parallel CDN download,
+/// falling back to single-asset delivery when the batch endpoint is rate-limited
+/// or answers unexpectedly.
 #[cfg(not(target_arch = "wasm32"))]
 fn download_with_session_batched(
     d: &rustudio_account::Session,
     a: AssetRef,
 ) -> DownloadResult {
-    match AUTH_BATCHER.resolve(a, |items| d.resolve_asset_batch(items)) {
-        Ok(loc) => ASSET_DOWNLOADS.retry(|| d.download_asset_location(a.id, &loc)),
-        Err(e @ (AssetDownloadError::Transient { .. } | AssetDownloadError::Refused(_))) => Err(e),
-        Err(AssetDownloadError::Other(_)) => {
-            ASSET_DOWNLOADS.retry(|| d.download_asset_typed(a.id, a.version))
+    let key = LocationKey {
+        asset: a,
+        authed: true,
+        place_context: current_place_context(),
+    };
+    if let Some(cached_loc) = RESOLVED_LOCATIONS.get(key) {
+        match CDN_DOWNLOADS.retry(|| d.download_asset_location(a.id, &cached_loc)) {
+            Ok(bytes) => return Ok(bytes),
+            Err(_) => {
+                // Signed CDN URL may have expired; evict and re-resolve once.
+                RESOLVED_LOCATIONS.remove(key);
+            }
         }
+    }
+    match batch_location(&AUTH_BATCH_GATE, &AUTH_BATCHER, a, |items| d.resolve_asset_batch(items))? {
+        Some(loc) => {
+            RESOLVED_LOCATIONS.insert(key, loc.clone());
+            CDN_DOWNLOADS.retry(|| d.download_asset_location(a.id, &loc))
+        }
+        None => ASSET_DOWNLOADS.retry(|| d.download_asset_typed(a.id, a.version)),
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn download_public_batched(id: u64) -> DownloadResult {
     let a = AssetRef { id, version: None };
-    match PUBLIC_BATCHER.resolve(a, public_asset_batch) {
-        Ok(loc) => ASSET_DOWNLOADS.retry(|| public_download_location(id, &loc)),
-        Err(e @ (AssetDownloadError::Transient { .. } | AssetDownloadError::Refused(_))) => Err(e),
-        Err(AssetDownloadError::Other(_)) => ASSET_DOWNLOADS.retry(|| public_asset_typed(id)),
+    let key = LocationKey {
+        asset: a,
+        authed: false,
+        place_context: 0,
+    };
+    if let Some(cached_loc) = RESOLVED_LOCATIONS.get(key) {
+        match CDN_DOWNLOADS.retry(|| public_download_location(id, &cached_loc)) {
+            Ok(bytes) => return Ok(bytes),
+            Err(_) => {
+                RESOLVED_LOCATIONS.remove(key);
+            }
+        }
+    }
+    match batch_location(&PUBLIC_BATCH_GATE, &PUBLIC_BATCHER, a, public_asset_batch)? {
+        Some(loc) => {
+            RESOLVED_LOCATIONS.insert(key, loc.clone());
+            CDN_DOWNLOADS.retry(|| public_download_location(id, &loc))
+        }
+        None => ASSET_DOWNLOADS.retry(|| public_asset_typed(id)),
+    }
+}
+
+/// Walks `doc` in priority order (`Workspace`, `StarterGui`, `Lighting`,
+/// `StarterPlayer`, `ReplicatedStorage`, `SoundService`, then remaining
+/// services) and collects all unique remote `AssetRef`s referenced by content
+/// properties. Pure in-memory scan (no disk or network I/O).
+pub fn collect_document_asset_refs(doc: &crate::doc::Document) -> Vec<AssetRef> {
+    use rbx_dom_weak::types::Variant;
+    let mut seen: HashSet<AssetRef> = HashSet::new();
+    let mut out: Vec<AssetRef> = Vec::new();
+    let mut visited_inst: HashSet<rbx_dom_weak::types::Ref> = HashSet::new();
+
+    let mut push_uri = |uri: &str| {
+        if let Some(a) = asset_ref(uri) {
+            if seen.insert(a) {
+                out.push(a);
+            }
+        }
+    };
+    let mut scan_inst = |r: rbx_dom_weak::types::Ref| {
+        if !visited_inst.insert(r) {
+            return;
+        }
+        let Some(inst) = doc.dom.get_by_ref(r) else {
+            return;
+        };
+        for (_, v) in &inst.properties {
+            match v {
+                Variant::ContentId(c) => push_uri(c.as_str()),
+                Variant::Content(c) => {
+                    if let Some(uri) = c.as_uri() {
+                        push_uri(uri);
+                    }
+                }
+                Variant::Font(f) => push_uri(&f.family),
+                Variant::String(s)
+                    if s.contains("rbxassetid://") || s.contains("roblox.com/asset") =>
+                {
+                    push_uri(s);
+                }
+                _ => {}
+            }
+        }
+    };
+
+    let root = doc.dom.root_ref();
+    let priority_services = [
+        "Workspace",
+        "StarterGui",
+        "Lighting",
+        "StarterPlayer",
+        "ReplicatedStorage",
+        "SoundService",
+    ];
+    for svc_name in priority_services {
+        if let Some(svc) = doc.find_child(root, svc_name) {
+            for r in doc.subtree(svc) {
+                scan_inst(r);
+            }
+        }
+    }
+    for inst in doc.dom.descendants() {
+        scan_inst(inst.referent());
+    }
+    out
+}
+
+/// Pre-scans `doc` on place open and resolves all uncached remote asset IDs in
+/// full 100-ID `POST /v2/assets/batch` requests on a dedicated background
+/// thread, populating [`RESOLVED_LOCATIONS`] so asset download workers go
+/// straight to parallel CDN fetches without trickling small batches.
+#[cfg(target_arch = "wasm32")]
+pub fn prescan_document_assets(_doc: &crate::doc::Document) {}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn prescan_document_assets(doc: &crate::doc::Document) {
+    if offline() || std::env::var_os("RUSTUDIO_NO_PRESCAN").is_some() {
+        return;
+    }
+    let all = collect_document_asset_refs(doc);
+    if all.is_empty() {
+        return;
+    }
+    let authed = session_client()
+        .and_then(|c| c.lock().ok().map(|g| g.is_some()))
+        .unwrap_or(false);
+    let place_ctx = if authed { current_place_context() } else { 0 };
+    let uncached: Vec<AssetRef> = all
+        .into_iter()
+        .filter(|&a| {
+            if refused(a.id).is_some() || local_store_path(a.id).is_some() {
+                return false;
+            }
+            let key = LocationKey {
+                asset: a,
+                authed,
+                place_context: place_ctx,
+            };
+            if RESOLVED_LOCATIONS.contains_fresh(key) {
+                return false;
+            }
+            !cache_path(a).metadata().is_ok_and(|m| m.len() > 0)
+        })
+        .collect();
+    if uncached.len() < 4 {
+        return;
+    }
+    static PRESCAN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static PRESCAN_TX: LazyLock<Mutex<Sender<(u64, Vec<AssetRef>)>>> = LazyLock::new(|| {
+        let (tx, rx) = channel::<(u64, Vec<AssetRef>)>();
+        let _ = std::thread::Builder::new()
+            .name("asset-prescan".into())
+            .spawn(move || {
+                while let Ok((gen, assets)) = rx.recv() {
+                    if PRESCAN_GEN.load(std::sync::atomic::Ordering::Acquire) != gen {
+                        continue;
+                    }
+                    let downloader = session_client().and_then(|c| {
+                        c.lock()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(|cl| cl.session.downloader()))
+                    });
+                    let authed = downloader.is_some();
+                    let gate = if authed { &AUTH_BATCH_GATE } else { &PUBLIC_BATCH_GATE };
+                    let place_ctx = if authed { current_place_context() } else { 0 };
+                    let mut resolved_ok = 0usize;
+                    let mut batches = 0usize;
+                    for chunk in assets.chunks(MAX_BATCH_RESOLVE) {
+                        if PRESCAN_GEN.load(std::sync::atomic::Ordering::Acquire) != gen
+                            || offline()
+                            || !gate.open()
+                        {
+                            break;
+                        }
+                        let pending: Vec<AssetRef> = chunk
+                            .iter()
+                            .copied()
+                            .filter(|&a| {
+                                let key = LocationKey {
+                                    asset: a,
+                                    authed,
+                                    place_context: place_ctx,
+                                };
+                                !RESOLVED_LOCATIONS.contains_fresh(key)
+                                    && !cache_path(a).metadata().is_ok_and(|m| m.len() > 0)
+                            })
+                            .collect();
+                        if pending.is_empty() {
+                            continue;
+                        }
+                        let keys: Vec<(u64, Option<u64>)> =
+                            pending.iter().map(|a| (a.id, a.version)).collect();
+                        let res = match &downloader {
+                            Some(d) => d.resolve_asset_batch(&keys),
+                            None => public_asset_batch(&keys),
+                        };
+                        batches += 1;
+                        match res {
+                            Ok(list) => {
+                                for (a, item) in pending.into_iter().zip(list.into_iter()) {
+                                    if let Ok(url) = item {
+                                        RESOLVED_LOCATIONS.insert(
+                                            LocationKey {
+                                                asset: a,
+                                                authed,
+                                                place_context: place_ctx,
+                                            },
+                                            url,
+                                        );
+                                        resolved_ok += 1;
+                                    }
+                                }
+                            }
+                            Err(AssetDownloadError::Transient { status: 429, .. }) => {
+                                gate.close();
+                                break;
+                            }
+                            Err(_) => {
+                                // Stop pre-scanning on persistent transient error; on-demand
+                                // workers will still resolve visible assets as needed.
+                                break;
+                            }
+                        }
+                    }
+                    if batches > 0 {
+                        log::info!(
+                            "asset prescan: pre-resolved {resolved_ok}/{} uncached assets in {batches} batch(es)",
+                            assets.len()
+                        );
+                    }
+                }
+            });
+        Mutex::new(tx)
+    });
+    let gen = PRESCAN_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    if let Ok(tx) = PRESCAN_TX.lock() {
+        let _ = tx.send((gen, uncached));
     }
 }
 
@@ -2179,7 +2555,17 @@ fn public_prefetch_inner(id: u64) -> Fetch {
         };
     }
     use std::sync::Mutex;
-    static STATES: Mutex<Option<HashMap<u64, Option<Result<(), String>>>>> = Mutex::new(None);
+    enum PrefetchState {
+        Pending,
+        Ready,
+        Failed {
+            err: String,
+            attempts: u8,
+            at: crate::time::Instant,
+            permanent: bool,
+        },
+    }
+    static STATES: Mutex<Option<HashMap<u64, PrefetchState>>> = Mutex::new(None);
     #[cfg(target_arch = "wasm32")]
     if let Some(b) = crate::studio_vfs::read_rbx_asset(id) {
         return Fetch::Ready(b);
@@ -2192,11 +2578,25 @@ fn public_prefetch_inner(id: u64) -> Fetch {
             Err(e) => Fetch::Unavailable(e),
         };
     }
+    let is_permanent = |e: &str| {
+        e.contains("HTTP 403")
+            || e.contains("HTTP 404")
+            || e.contains("HTTP 401")
+            || e.contains("HTTP 400")
+            || e.contains("not found")
+            || e.contains("private")
+    };
     let mut g = STATES.lock().unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_with(HashMap::new);
+    let mut prev_attempts: u8 = 0;
     match map.get(&id) {
-        Some(Some(Err(e))) => return Fetch::Unavailable(e.clone()),
-        Some(Some(Ok(()))) => {
+        Some(PrefetchState::Failed { err, attempts, at, permanent }) => {
+            if *permanent || *attempts >= 3 || at.elapsed() < std::time::Duration::from_secs(2) {
+                return Fetch::Unavailable(err.clone());
+            }
+            prev_attempts = *attempts;
+        }
+        Some(PrefetchState::Ready) => {
             #[cfg(target_arch = "wasm32")]
             if let Some(b) = crate::studio_vfs::read_rbx_asset(id) {
                 return Fetch::Ready(b);
@@ -2204,14 +2604,14 @@ fn public_prefetch_inner(id: u64) -> Fetch {
             return match public_cached(id) {
                 Ok(b) => Fetch::Ready(b),
                 Err(e) => Fetch::Unavailable(e),
-            }
+            };
         }
-        Some(None) => return Fetch::Pending,
+        Some(PrefetchState::Pending) => return Fetch::Pending,
         None => {}
     }
     #[cfg(target_arch = "wasm32")]
     {
-        map.insert(id, None);
+        map.insert(id, PrefetchState::Pending);
         drop(g);
         let client = session_client();
         wasm_queue_fetch(
@@ -2220,7 +2620,16 @@ fn public_prefetch_inner(id: u64) -> Fetch {
             client,
             Box::new(move |r| {
                 if let Ok(mut g) = STATES.lock() {
-                    g.get_or_insert_with(HashMap::new).insert(id, Some(r));
+                    let st = match r {
+                        Ok(()) => PrefetchState::Ready,
+                        Err(e) => PrefetchState::Failed {
+                            permanent: is_permanent(&e),
+                            err: e,
+                            attempts: prev_attempts.saturating_add(1),
+                            at: crate::time::Instant::now(),
+                        },
+                    };
+                    g.get_or_insert_with(HashMap::new).insert(id, st);
                 }
             }),
         );
@@ -2233,23 +2642,41 @@ fn public_prefetch_inner(id: u64) -> Fetch {
         let r = public_cached(id);
         content_track(&format!("rbxassetid://{id}"), if r.is_ok() { 2 } else { 3 });
         if let Ok(mut g) = STATES.lock() {
-            g.get_or_insert_with(HashMap::new).insert(id, Some(r.as_ref().map(|_| ()).map_err(|e| e.clone())));
+            let st = match &r {
+                Ok(_) => PrefetchState::Ready,
+                Err(e) => PrefetchState::Failed {
+                    permanent: is_permanent(e),
+                    err: e.clone(),
+                    attempts: prev_attempts.saturating_add(1),
+                    at: crate::time::Instant::now(),
+                },
+            };
+            g.get_or_insert_with(HashMap::new).insert(id, st);
         }
         return match r {
             Ok(b) => Fetch::Ready(b),
             Err(e) => Fetch::Unavailable(e),
         };
     }
-    map.insert(id, None);
+    map.insert(id, PrefetchState::Pending);
     drop(g);
     // On the asset workers, ahead of preloads (a track was made for this
     // clip, a sound was told to play): a thread per id made a client
     // warming 1400 animations spawn 1400 threads.
     schedule(Priority::Needed, move || {
         let r = public_cached(id).map(|_| ());
-        content_track(&format!("rbxassetid://{id}"),if r.is_ok(){2}else{3});
+        content_track(&format!("rbxassetid://{id}"), if r.is_ok() { 2 } else { 3 });
         if let Ok(mut g) = STATES.lock() {
-            g.get_or_insert_with(HashMap::new).insert(id, Some(r));
+            let st = match r {
+                Ok(()) => PrefetchState::Ready,
+                Err(e) => PrefetchState::Failed {
+                    permanent: is_permanent(&e),
+                    err: e,
+                    attempts: prev_attempts.saturating_add(1),
+                    at: crate::time::Instant::now(),
+                },
+            };
+            g.get_or_insert_with(HashMap::new).insert(id, st);
         }
     });
     Fetch::Pending
@@ -2330,6 +2757,7 @@ fn web_image(key: String, disk: PathBuf, job: impl FnOnce() -> Result<Vec<u8>, S
 struct ThumbRequest {
     kind: String,
     id: u64,
+    username: Option<String>,
     w: u32,
     h: u32,
 }
@@ -2347,10 +2775,89 @@ enum ThumbAnswer {
     Failed(String),
 }
 
+/// Whether `uri` is a thumbnail URI (`rbxthumb://...` or a legacy
+/// `https://www.roblox.com/*-thumbnail/image?...` / `Thumbs/*.ashx?...` URL
+/// used by older Roblox plugins like Load Character Lite).
+fn is_thumb_uri(uri: &str) -> bool {
+    uri.starts_with("rbxthumb://") || parse_legacy_roblox_thumb(uri).is_some()
+}
+
+/// Parses Roblox's legacy web thumbnail URLs (e.g.
+/// `https://www.roblox.com/bust-thumbnail/image?userId=24243319&width=420&height=420&format=png`)
+/// into a `ThumbRequest` for `thumbnails.roblox.com/v1/batch`.
+fn parse_legacy_roblox_thumb(uri: &str) -> Option<ThumbRequest> {
+    let rest = uri
+        .strip_prefix("https://")
+        .or_else(|| uri.strip_prefix("http://"))?;
+    let (authority, path_and_query) = rest.split_once('/')?;
+    if authority.contains('@') {
+        return None;
+    }
+    let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
+    if host != "roblox.com" && host != "www.roblox.com" && host != "web.roblox.com" {
+        return None;
+    }
+    let (raw_path, query) = path_and_query.split_once('?')?;
+    let query = query.split('#').next().unwrap_or(query);
+    let path = raw_path.trim_matches('/').to_ascii_lowercase();
+    let kind = match path.as_str() {
+        "bust-thumbnail/image" => "AvatarBust",
+        "headshot-thumbnail/image" => "AvatarHeadShot",
+        "avatar-thumbnail/image" | "thumbs/avatar.ashx" => "Avatar",
+        "asset-thumbnail/image" | "thumbs/asset.ashx" => "Asset",
+        "outfit-thumbnail/image" => "Outfit",
+        _ => return None,
+    };
+    let mut id: u64 = 0;
+    let mut username: Option<String> = None;
+    let mut w: u32 = 150;
+    let mut h: u32 = 150;
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else { continue };
+        match k.to_ascii_lowercase().as_str() {
+            "userid" | "assetid" | "useroutfitid" | "id" => {
+                if let Ok(parsed) = v.trim().parse::<u64>() {
+                    id = parsed;
+                }
+            }
+            "username" => {
+                let u = v.trim();
+                if !u.is_empty() {
+                    username = Some(u.to_string());
+                }
+            }
+            "width" | "w" | "x" => {
+                if let Ok(parsed) = v.trim().parse::<u32>() {
+                    w = parsed;
+                }
+            }
+            "height" | "h" | "y" => {
+                if let Ok(parsed) = v.trim().parse::<u32>() {
+                    h = parsed;
+                }
+            }
+            _ => {}
+        }
+    }
+    if id == 0 && username.is_none() {
+        return None;
+    }
+    Some(ThumbRequest {
+        kind: kind.to_string(),
+        id,
+        username,
+        w: w.max(1),
+        h: h.max(1),
+    })
+}
+
 impl ThumbRequest {
     fn parse(uri: &str) -> Result<ThumbRequest, String> {
+        if let Some(req) = parse_legacy_roblox_thumb(uri) {
+            return Ok(req);
+        }
         let rest = uri.strip_prefix("rbxthumb://").ok_or("not an rbxthumb uri")?;
-        let mut req = ThumbRequest { kind: String::new(), id: 0, w: 150, h: 150 };
+        let mut req = ThumbRequest { kind: String::new(), id: 0, username: None, w: 150, h: 150 };
         for pair in rest.split('&') {
             let Some((k, v)) = pair.split_once('=') else { continue };
             match k {
@@ -2386,6 +2893,14 @@ impl ThumbRequest {
     }
 
     fn key(&self) -> String {
+        if self.id == 0 {
+            if let Some(u) = &self.username {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                u.to_ascii_lowercase().hash(&mut h);
+                return format!("{}_u{:016x}_{}", self.kind, h.finish(), self.size());
+            }
+        }
         format!("{}_{}_{}", self.kind, self.id, self.size())
     }
 
@@ -2453,17 +2968,37 @@ fn download_web_image(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String>
 /// Fetches a Roblox CDN image URL, cached in memory and under
 /// `cache_dir()/thumbs/`.
 fn fetch_cdn_image(uri: &str) -> Fetch {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    uri.hash(&mut h);
+    let key = format!("cdn_{:016x}", h.finish());
+    let disk = cache_dir().join("thumbs").join(format!("{key}.img"));
     #[cfg(target_arch = "wasm32")]
     {
-        Fetch::Unavailable(format!("{uri}: web URLs aren't fetched in the browser build"))
+        if let Some(known) = web_image_known(&key, &disk) {
+            return known;
+        }
+        if web_image_begin(&key) {
+            let url = uri.to_string();
+            wasm_bindgen_futures::spawn_local(async move {
+                let r = async {
+                    use rustudio_account::web::web_http::rbx_fetch;
+                    let resp = rbx_fetch("GET", &url, None, None, None, None)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if !(200..300).contains(&resp.status) {
+                        return Err(format!("image HTTP {}", resp.status));
+                    }
+                    Ok(resp.bytes)
+                }
+                .await;
+                web_image_done(key, &disk, r);
+            });
+        }
+        Fetch::Pending
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        uri.hash(&mut h);
-        let key = format!("cdn_{:016x}", h.finish());
-        let disk = cache_dir().join("thumbs").join(format!("{key}.img"));
         let url = uri.to_string();
         web_image(key, disk, move || download_web_image(&rustudio_account::api::agent(), &url))
     }
@@ -2530,6 +3065,12 @@ fn fetch_rbxthumb(uri: &str) -> Fetch {
     #[cfg(not(target_arch = "wasm32"))]
     {
         web_image(key, disk, move || {
+            let mut req = req;
+            if req.id == 0 {
+                if let Some(u) = req.username.as_deref() {
+                    req.id = rustudio_account::avatar::user_id_for(u).map_err(|e| e.to_string())?;
+                }
+            }
             let agent = rustudio_account::api::agent();
             let mut size = req.size();
             let mut wait = crate::mech::THUMB_PENDING_WAIT_S;
@@ -3037,7 +3578,7 @@ impl AssetStore {
         if let Some(b) = crate::studio_vfs::read_uri(id) {
             return Fetch::Ready(b);
         }
-        if id.starts_with("rbxthumb://") {
+        if is_thumb_uri(id) {
             return fetch_rbxthumb(id);
         }
         if rbx_cdn_url(id) {
@@ -3111,15 +3652,24 @@ fn normalize_mesh(m: mesh::MeshData) -> Result<(Vec<Vec3>, Vec<Vec3>, Vec<Vec2>,
     Ok((positions, normals, m.uvs, extent, colors, planes, center))
 }
 
-/// Uploads positions, normals, UVs and (possibly empty) per-corner colours.
-pub type MeshUpload<'a> = dyn FnMut(&[Vec3], &[Vec3], &[Vec2], &[glam::Vec4], &[glam::Vec4], &mesh::MeshLods) -> u32 + 'a;
+/// Uploads a mesh made ready on the asset workers (vertex::Prepared).
+pub type MeshUpload<'a> = dyn FnMut(&crate::vertex::Prepared) -> u32 + 'a;
 /// Uploads an image; the second argument is the texture slot it replaces
 /// (`None`: a new one), so the slot itself stays with the renderer.
 pub type TextureUpload<'a> = dyn FnMut(&Rgba, Option<u32>) -> u32 + 'a;
 
-/// A mesh parsed and normalised on the asset workers, waiting for its
-/// upload, and whether it carries skinning data.
-type Parsed = Result<((Vec<Vec3>, Vec<Vec3>, Vec<Vec2>, Vec3, Vec<glam::Vec4>, Vec<glam::Vec4>, Vec3), mesh::MeshLods, bool), String>;
+/// A mesh parsed, normalised and laid out for its upload on the asset
+/// workers, waiting for the upload.
+struct ParsedMesh {
+    prepared: crate::vertex::Prepared,
+    extent: Vec3,
+    center: Vec3,
+    /// Every corner's UV is (0, 0).
+    uvless: bool,
+    /// The mesh file carries skinning data.
+    skinned: bool,
+}
+type Parsed = Result<ParsedMesh, String>;
 
 fn smooth_angle_from_id(id: &str) -> f32 {
     let Some(pos) = id.find("#smooth=") else {
@@ -3130,16 +3680,25 @@ fn smooth_angle_from_id(id: &str) -> f32 {
     digits.parse::<u32>().map(|t| (t as f32 * 0.1).clamp(0.0, 180.0)).unwrap_or(0.0)
 }
 
-fn parse_for_upload(bytes: &[u8], smooth_deg: f32) -> Parsed {
-    mesh::parse_with_lods(bytes)
-        .or_else(|_| mesh::parse(bytes).map(|mesh| (mesh, mesh::MeshLods::default())))
-        .and_then(|(mut mesh, lods)| {
-            if smooth_deg > 0.0 {
-                mesh::apply_smoothing_angle(&mut mesh, smooth_deg);
-            }
-            let is_skinned = mesh.skin.is_some();
-            normalize_mesh(mesh).map(|geometry| (geometry, lods, is_skinned))
-        })
+/// Parses `bytes` for upload; `colors` false drops the per-corner colours.
+/// The corners are laid out (and shared through an index) here, on the
+/// asset workers: done at upload, a large mesh's hashing held the render
+/// thread for tens of ms.
+fn parse_for_upload(bytes: &[u8], smooth_deg: f32, colors: bool) -> Parsed {
+    let (mut mesh, lods) = mesh::parse_with_lods(bytes)
+        .or_else(|_| mesh::parse(bytes).map(|mesh| (mesh, mesh::MeshLods::default())))?;
+    if smooth_deg > 0.0 {
+        mesh::apply_smoothing_angle(&mut mesh, smooth_deg);
+    }
+    let skinned = mesh.skin.is_some();
+    let (pos, nrm, uv, extent, mut corner_colors, planes, center) = normalize_mesh(mesh)?;
+    if !colors {
+        corner_colors.clear();
+    }
+    let uvless = uv.iter().all(|t| *t == Vec2::ZERO);
+    let corners = crate::vertex::corners(&pos, &nrm, &uv, &corner_colors, &planes);
+    drop((pos, nrm, uv, corner_colors, planes));
+    Ok(ParsedMesh { prepared: crate::vertex::Prepared::new(corners, lods), extent, center, uvless, skinned })
 }
 
 /// Positions, normals and UVs of a mesh made from another's bytes
@@ -3236,7 +3795,8 @@ impl MeshCache {
                 f32::from_bits(u32::from_str_radix(fields[2], 16).ok()?),
             );
             let (p, n, uv) = crate::truss::generate(size, fields[3].parse().ok()?);
-            let mesh = LoadedMesh { index: upload(&p, &n, &uv, &[], &[], &mesh::MeshLods::default()), extent: size, center: Vec3::ZERO };
+            let prepared = crate::vertex::Prepared::new(crate::vertex::corners(&p, &n, &uv, &[], &[]), mesh::MeshLods::default());
+            let mesh = LoadedMesh { index: upload(&prepared), extent: size, center: Vec3::ZERO };
             self.entries.insert(id.to_owned(), Some(mesh));
             bump_mesh_generation();
             return Some(mesh);
@@ -3278,10 +3838,14 @@ impl MeshCache {
                     bump_mesh_generation();
                     return None;
                 }
-                Fetch::Ready(bytes) if sync_decode() => parse_for_upload(&bytes, smooth_angle_from_id(id)),
+                // (A union with UsePartColor: its own Color, not its children's.)
+                Fetch::Ready(bytes) if sync_decode() => {
+                    parse_for_upload(&bytes, smooth_angle_from_id(id), colors && !id.contains("#partcolor"))
+                }
                 Fetch::Ready(bytes) => {
                     let smooth = smooth_angle_from_id(id);
-                    self.parses.start(key, move || parse_for_upload(&bytes, smooth));
+                    let colors = colors && !id.contains("#partcolor");
+                    self.parses.start(key, move || parse_for_upload(&bytes, smooth, colors));
                     return None;
                 }
             },
@@ -3292,21 +3856,17 @@ impl MeshCache {
             return None;
         }
         let loaded = match parsed {
-            Ok(((pos, nrm, uv, extent, mut corner_colors, planes, center), lods, is_skinned)) => {
-                // A union with UsePartColor: its own Color, not its children's.
-                if !colors || id.contains("#partcolor") {
-                    corner_colors.clear();
-                }
-                if uv.iter().all(|t| *t == Vec2::ZERO) {
+            Ok(m) => {
+                if m.uvless {
                     self.uvless.insert(id.to_string());
                 }
-                if is_skinned {
+                if m.skinned {
                     self.skinned.insert(id.to_string());
                 }
                 let t0 = crate::time::Instant::now();
-                let index = upload(&pos, &nrm, &uv, &corner_colors, &planes, &lods);
-                self.uploaded(t0, pos.len() * 40 + corner_colors.len() * 16 + planes.len() * 16);
-                Some(LoadedMesh { index, extent, center })
+                let index = upload(&m.prepared);
+                self.uploaded(t0, m.prepared.bytes());
+                Some(LoadedMesh { index, extent: m.extent, center: m.center })
             }
             Err(e) => {
                 self.messages
@@ -3459,6 +4019,22 @@ impl MeshCache {
             Some(_) => Some(Ok(())),
             None => Some(Err(self.reasons.get(id).cloned().unwrap_or_else(|| "failed".into()))),
         }
+    }
+
+    /// Whether asking for mesh `id` again can get further: false while its
+    /// download or parse is still running (a part waiting on it is left
+    /// alone until then, as `TextureCache::can_progress`). Covers the copy
+    /// without vertex colours (`get_colored`) too.
+    pub fn can_progress(&self, id: &str, store: &AssetStore) -> bool {
+        let novc = format!("{id}#novc");
+        let keys = [id, novc.as_str()];
+        if keys.iter().any(|k| self.entries.contains_key(*k) || self.parses.finished(k)) {
+            return true;
+        }
+        if keys.iter().any(|k| self.parses.running(k)) {
+            return false;
+        }
+        !asset_ref(id).is_some_and(|a| store.pending.contains(&a))
     }
 }
 
@@ -3711,7 +4287,7 @@ impl TextureCache {
             None => match store.texture_content(id, doc_dir) {
                 Fetch::Pending => return None,
                 Fetch::Unavailable(why) => {
-                    if !id.starts_with("rbxthumb://") {
+                    if !is_thumb_uri(id) {
                         self.messages
                             .push(format!("Texture {id} not loaded ({why})"));
                     }
@@ -3902,7 +4478,7 @@ impl TextureCache {
             None => match store.texture_content(id, doc_dir) {
                 Fetch::Pending => return None,
                 Fetch::Unavailable(why) => {
-                    if !id.starts_with("rbxthumb://") {
+                    if !is_thumb_uri(id) {
                         self.messages.push(format!("Texture {id} not loaded ({why})"));
                     }
                     self.reasons.insert(id.to_string(), format!("not fetched: {why}"));
@@ -4729,6 +5305,58 @@ pub fn composite_over(under: Option<&Rgba>, over: Option<&Rgba>) -> Option<Rgba>
 mod tests {
     use super::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rate_limited_batch_falls_back_and_stays_off() {
+        let gate = BatchGate::new();
+        let batcher = LocationBatcher::new();
+        let a = AssetRef { id: 42, version: None };
+        let calls = std::cell::Cell::new(0);
+        let limited = |_: &[(u64, Option<u64>)]| {
+            calls.set(calls.get() + 1);
+            Err(AssetDownloadError::Transient {
+                status: 429,
+                retry_after: None,
+                error: rustudio_account::Error::new("asset 42: asset batch returned HTTP 429"),
+            })
+        };
+        // a 429 is a fall-back to single-asset delivery, not a failure
+        assert!(matches!(batch_location(&gate, &batcher, a, limited), Ok(None)));
+        assert_eq!(calls.get(), 1, "one batch POST, no retries pausing every download");
+        // and the endpoint is not asked again during the cooldown
+        assert!(matches!(batch_location(&gate, &batcher, a, limited), Ok(None)));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn batch_location_keeps_refusals_and_locations() {
+        let gate = BatchGate::new();
+        let batcher = LocationBatcher::new();
+        let a = AssetRef { id: 7, version: None };
+        let ok = batch_location(&gate, &batcher, a, |items: &[(u64, Option<u64>)]| {
+            Ok(items.iter().map(|_| Ok("https://cdn/7".to_string())).collect())
+        });
+        assert_eq!(ok.unwrap().as_deref(), Some("https://cdn/7"));
+        let refused = batch_location(&gate, &batcher, a, |items: &[(u64, Option<u64>)]| {
+            Ok(items
+                .iter()
+                .map(|_| Err(AssetDownloadError::Refused(rustudio_account::Error::new("private"))))
+                .collect())
+        });
+        assert!(matches!(refused, Err(AssetDownloadError::Refused(_))));
+        // a server error falls back without closing the gate
+        let flaky = batch_location(&gate, &batcher, a, |_: &[(u64, Option<u64>)]| {
+            Err(AssetDownloadError::Transient {
+                status: 503,
+                retry_after: None,
+                error: rustudio_account::Error::new("503"),
+            })
+        });
+        assert!(matches!(flaky, Ok(None)));
+        assert!(gate.open());
+    }
+
     fn texture_wrapper(uri: &str) -> Arc<Vec<u8>> {
         Arc::new(format!(r#"<roblox version="4"><Item class="Decal" referent="RBX0"><Properties><string name="Name">Decal</string><Content name="Texture"><url>{uri}</url></Content></Properties></Item></roblox>"#).into_bytes())
     }
@@ -5369,6 +5997,60 @@ mod tests {
     }
 
     #[test]
+    fn collect_document_asset_refs_prioritizes_workspace_and_deduplicates() {
+        use rbx_dom_weak::{InstanceBuilder, types::{ContentId, Variant}};
+        let mut doc = crate::doc::Document::new_place();
+        let ws = doc.find_child(doc.dom.root_ref(), "Workspace").unwrap();
+        let rs = doc.find_child(doc.dom.root_ref(), "ReplicatedStorage").unwrap();
+
+        let _mp = doc.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_name("HeroMesh")
+                .with_property("MeshId", Variant::ContentId(ContentId::from("rbxassetid://111111")))
+                .with_property("TextureID", Variant::ContentId(ContentId::from("rbxassetid://222222"))),
+        );
+        let _decal = doc.insert(
+            rs,
+            InstanceBuilder::new("Decal")
+                .with_name("StoredDecal")
+                .with_property("Texture", Variant::ContentId(ContentId::from("rbxassetid://333333"))),
+        );
+        let _dup = doc.insert(
+            rs,
+            InstanceBuilder::new("Decal")
+                .with_name("DupDecal")
+                .with_property("Texture", Variant::ContentId(ContentId::from("rbxassetid://111111"))),
+        );
+
+        let refs = collect_document_asset_refs(&doc);
+        let ids: Vec<u64> = refs.iter().map(|a| a.id).collect();
+        assert_eq!(ids.iter().filter(|&&id| id == 111111).count(), 1);
+        assert!(ids.contains(&222222));
+        assert!(ids.contains(&333333));
+        let pos_ws = ids.iter().position(|&id| id == 111111).unwrap();
+        let pos_rs = ids.iter().position(|&id| id == 333333).unwrap();
+        assert!(pos_ws < pos_rs, "Workspace assets should precede ReplicatedStorage: {ids:?}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn location_cache_stores_returns_and_evicts() {
+        let cache = LocationCache::new();
+        let key = LocationKey {
+            asset: AssetRef { id: 424242, version: None },
+            authed: true,
+            place_context: 99,
+        };
+        assert!(!cache.contains_fresh(key));
+        cache.insert(key, "https://tr.rbxcdn.com/test".into());
+        assert!(cache.contains_fresh(key));
+        assert_eq!(cache.get(key).as_deref(), Some("https://tr.rbxcdn.com/test"));
+        cache.remove(key);
+        assert!(cache.get(key).is_none());
+    }
+
+    #[test]
     fn inflight_decode_cap_prioritizes_ready_results() {
         let mut cache = TextureCache::default();
         let store = AssetStore::default();
@@ -5381,6 +6063,45 @@ mod tests {
         assert!(!cache.can_progress("rbxassetid://999999", &store));
         cache.decoded.remove("rbxassetid://1000");
         assert!(cache.can_progress("rbxassetid://999999", &store));
+    }
+
+    /// A part waiting on its mesh is left alone while the mesh downloads or
+    /// parses; the parse lays the corners out for the GPU on the workers, so
+    /// the upload gets them ready-made.
+    #[test]
+    fn a_mesh_waiting_on_its_download_or_parse_cannot_progress() {
+        let a = AssetRef { id: 90000001201, version: None };
+        let uri = format!("rbxassetid://{}", a.id);
+        let mut store = AssetStore::default();
+        let mut meshes = MeshCache::default();
+        store.pending.insert(a);
+        assert!(!meshes.can_progress(&uri, &store));
+        store.pending.remove(&a);
+        let v1 = b"version 1.01\n1\n[0,1,0][0,0,1][0,0,0][2,1,0][0,0,1][1,0,0][0,3,1][0,0,1][0,1,0]";
+        store.memory.insert(a, Arc::new(v1.to_vec()));
+        assert!(meshes.can_progress(&uri, &store));
+        let mut uploaded: Vec<crate::vertex::Prepared> = Vec::new();
+        let mut upload = |p: &crate::vertex::Prepared| {
+            uploaded.push(p.clone());
+            7
+        };
+        let mut got = meshes.get(&uri, None, &mut store, &mut upload);
+        if !sync_decode() {
+            assert!(got.is_none());
+            assert!(!meshes.can_progress(&uri, &store), "parsing: nothing to do yet");
+            let t0 = std::time::Instant::now();
+            while !meshes.can_progress(&uri, &store) && t0.elapsed().as_secs() < 10 {
+                meshes.poll();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(meshes.can_progress(&uri, &store), "parsed: ready to upload");
+            got = meshes.get(&uri, None, &mut store, &mut upload);
+        }
+        assert_eq!(got.map(|m| m.index), Some(7));
+        assert_eq!(uploaded.len(), 1);
+        assert_eq!(uploaded[0].count, 3);
+        assert_eq!(uploaded[0].corners.len(), 3, "a triangle stays a corner list");
+        assert!(meshes.can_progress(&uri, &store));
     }
 
     #[test]
@@ -5397,7 +6118,7 @@ mod tests {
     #[test]
     fn rbxthumb_uris_become_batch_items_of_their_own_type_and_size() {
         let look = ThumbRequest::parse("rbxthumb://type=Look&id=4977126752321798286&w=300&h=450").unwrap();
-        assert_eq!(look, ThumbRequest { kind: "Look".into(), id: 4977126752321798286, w: 300, h: 450 });
+        assert_eq!(look, ThumbRequest { kind: "Look".into(), id: 4977126752321798286, username: None, w: 300, h: 450 });
         assert_eq!(look.size(), "300x450");
         let body: serde_json::Value = serde_json::from_str(&look.body("300x450")).unwrap();
         assert_eq!(body[0]["type"], "Look");
@@ -5411,6 +6132,32 @@ mod tests {
         assert_eq!(ThumbRequest::parse("rbxthumb://type=AvatarHeadShot&id=1&w=100&h=100").unwrap().fallback_size(), "100x100");
         assert!(ThumbRequest::parse("rbxthumb://type=Asset&w=150&h=150").is_err());
         assert!(ThumbRequest::parse("rbxthumb://id=5").is_err());
+
+        // Legacy Roblox web thumbnail URLs (e.g. AlreadyPro Load Character Lite).
+        let bust = ThumbRequest::parse(
+            "https://www.roblox.com/bust-thumbnail/image?userId=24243319&width=420&height=420&format=png",
+        )
+        .unwrap();
+        assert_eq!(bust, ThumbRequest { kind: "AvatarBust".into(), id: 24243319, username: None, w: 420, h: 420 });
+        assert!(is_thumb_uri(
+            "https://www.roblox.com/bust-thumbnail/image?userId=24243319&width=420&height=420&format=png"
+        ));
+        let head = ThumbRequest::parse(
+            "https://roblox.com/headshot-thumbnail/image?userId=1&width=150&height=150&format=png",
+        )
+        .unwrap();
+        assert_eq!(head.kind, "AvatarHeadShot");
+        let ashx = ThumbRequest::parse(
+            "http://www.roblox.com/Thumbs/Avatar.ashx?x=180&y=180&Format=Png&userId=156",
+        )
+        .unwrap();
+        assert_eq!(ashx, ThumbRequest { kind: "Avatar".into(), id: 156, username: None, w: 180, h: 180 });
+        let by_name = ThumbRequest::parse(
+            "https://www.roblox.com/headshot-thumbnail/image?username=Builderman&width=150&height=150&format=png",
+        )
+        .unwrap();
+        assert_eq!(by_name, ThumbRequest { kind: "AvatarHeadShot".into(), id: 0, username: Some("Builderman".into()), w: 150, h: 150 });
+        assert!(!is_thumb_uri("https://evilroblox.com/bust-thumbnail/image?userId=1&width=420&height=420"));
     }
 
     #[test]

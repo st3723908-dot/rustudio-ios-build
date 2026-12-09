@@ -21,6 +21,7 @@ pub mod addons;
 pub mod android_bridge;
 pub mod anim_editor;
 pub mod mobile_ui;
+pub mod virtual_keyboard;
 pub mod setup_screen;
 pub mod command_bar;
 pub mod asset_manager;
@@ -76,9 +77,11 @@ pub mod assistant;
 pub mod file_sync;
 pub mod layout_store;
 pub mod camera_store;
+pub mod autosave;
 mod panel_cache;
 pub mod panels;
 pub mod part_drag;
+pub mod part_comments;
 pub mod output_panel;
 pub mod os_clipboard;
 pub mod wayland_dnd;
@@ -200,6 +203,9 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
                        assets arrive, table/function addresses in tostring,
                        GUIDs. tick / os.time / os.date / DateTime.now start at
                        2026-01-01 00:00 UTC (RUSTUDIO_EPOCH=SECONDS to change)
+  --rtt MS             simulate round-trip network latency in milliseconds
+                       (one-way lag = MS/2 on replication and remotes; also
+                       RUSTUDIO_RTT_MS)
   --screenshot FILE    draw ~120 frames, save the window as PNG, exit
   --self-test FILE     drive the editor with scripted input, write results, exit
   --shot-after S       with --screenshot: take it S seconds after start
@@ -989,6 +995,18 @@ pub fn run() -> eframe::Result<()> {
                     Some(dt) => fixed_dt = Some(dt),
                     None => {
                         eprintln!("--fixed-dt: can't read {v:?} (1/60, 0.0166 or 60hz)");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--rtt" => {
+                let v = args.next().unwrap_or_default();
+                match v.parse::<f64>() {
+                    Ok(ms) if ms.is_finite() && ms >= 0.0 => {
+                        rustudio_core::rustudio_settings::set_rtt_ms(ms);
+                    }
+                    _ => {
+                        eprintln!("--rtt: expected non-negative milliseconds, got {v:?}");
                         std::process::exit(2);
                     }
                 }

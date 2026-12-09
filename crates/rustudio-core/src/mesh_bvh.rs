@@ -300,28 +300,72 @@ mod tests {
 /// by this × Size. Only union meshes (`rbxtemp://rustudio/union/…`) and
 /// GeometryService's MeshParts (`rbxtemp://rustudio/geometry/…`: fragments
 /// keep the source part's CFrame the same way).
-pub fn union_offset(id: &str) -> Vec3 {
-    if !id.starts_with("rbxtemp://rustudio/union/") && !id.starts_with("rbxtemp://rustudio/geometry/") {
-        return Vec3::ZERO;
+fn union_bounds(id: &str, allow_cloud: bool) -> Option<(Vec3, Vec3)> {
+    let is_generated = id.starts_with("rbxtemp://rustudio/union/") || id.starts_with("rbxtemp://rustudio/geometry/");
+    if !is_generated && !allow_cloud {
+        return None;
     }
-    static CACHE: Mutex<Option<HashMap<String, Vec3>>> = Mutex::new(None);
+    static CACHE: Mutex<Option<HashMap<String, Option<(Vec3, Vec3)>>>> = Mutex::new(None);
     if let Some(v) = CACHE.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(id).copied())) {
         return v;
     }
-    let Some(bytes) = crate::assets::generated(id) else { return Vec3::ZERO };
+    static MISS_AT: Mutex<Option<HashMap<String, crate::time::Instant>>> = Mutex::new(None);
+    let bytes: std::sync::Arc<Vec<u8>> = if is_generated {
+        crate::assets::generated(id)?
+    } else {
+        // Cloud union assets (AssetId / SolidModelContent): throttle repeated disk
+        // probes while an asset is still downloading, and only lock the parsed
+        // result into CACHE once bytes are available.
+        let now = crate::time::Instant::now();
+        if let Ok(g) = MISS_AT.lock() {
+            if let Some(t) = g.as_ref().and_then(|m| m.get(id)) {
+                if now.saturating_duration_since(*t) < std::time::Duration::from_secs(1) {
+                    return None;
+                }
+            }
+        }
+        match crate::assets::cached_bytes(id, None) {
+            Some(b) => {
+                if let Ok(mut g) = MISS_AT.lock() {
+                    if let Some(m) = g.as_mut() {
+                        m.remove(id);
+                    }
+                }
+                std::sync::Arc::new(b)
+            }
+            None => {
+                if let Ok(mut g) = MISS_AT.lock() {
+                    g.get_or_insert_with(HashMap::new).insert(id.to_string(), now);
+                }
+                return None;
+            }
+        }
+    };
     // Text (an OBJ in MeshData: test fixtures, imports) is fitted as before.
     let text = bytes.iter().take(64).all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace());
-    let v = match crate::mesh::parse(&bytes).ok().filter(|_| !text) {
-        Some(m) => {
-            let ext = m.max - m.min;
-            let c = (m.max + m.min) * 0.5;
-            let f = |c: f32, e: f32| if e > 1e-6 && (c / e).abs() > 1e-5 { c / e } else { 0.0 };
-            Vec3::new(f(c.x, ext.x), f(c.y, ext.y), f(c.z, ext.z))
-        }
-        None => Vec3::ZERO,
-    };
+    let bounds = crate::mesh::parse(&bytes).ok().filter(|_| !text).map(|m| (m.min, m.max));
     if let Ok(mut g) = CACHE.lock() {
-        g.get_or_insert_with(HashMap::new).insert(id.to_string(), v);
+        g.get_or_insert_with(HashMap::new).insert(id.to_string(), bounds);
     }
-    v
+    bounds
+}
+
+pub fn union_offset(id: &str) -> Vec3 {
+    offset_from_bounds(union_bounds(id, false), None)
+}
+
+pub fn union_offset_for_initial(id: &str, initial_size: Option<Vec3>, allow_cloud: bool) -> Vec3 {
+    offset_from_bounds(union_bounds(id, allow_cloud), initial_size)
+}
+
+fn offset_from_bounds(bounds: Option<(Vec3, Vec3)>, initial_size: Option<Vec3>) -> Vec3 {
+    let Some((min, max)) = bounds else { return Vec3::ZERO };
+    let ext = max - min;
+    let c = (max + min) * 0.5;
+    let denom = match initial_size {
+        Some(init) if init.is_finite() && init.min_element() > 1e-4 => init,
+        _ => ext,
+    };
+    let f = |c: f32, e: f32| if e > 1e-6 && (c / e).abs() > 1e-5 { c / e } else { 0.0 };
+    Vec3::new(f(c.x, denom.x), f(c.y, denom.y), f(c.z, denom.z))
 }

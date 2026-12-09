@@ -12,7 +12,7 @@ use serde_json::{json, Value as J};
 use super::server::ToolResult;
 #[cfg(not(target_arch = "wasm32"))]
 use super::{project_apply, sessions, BatchUploadEntry, BatchUploadOutcome, UploadMeta};
-use super::{tree, Op, ProfileGuard, Step};
+use super::{clip_text, tree, Op, ProfileGuard, Step};
 use crate::app::Editor;
 
 type R<T> = Result<T, String>;
@@ -88,6 +88,7 @@ impl Editor {
             "capture_profile" => self.mcp_capture_profile(a),
             #[cfg(not(target_arch = "wasm32"))]
             "profile_diff" => self.mcp_profile_diff(a).map(Into::into),
+            "inspect_pixel" => self.mcp_inspect_pixel(a),
             "run_luau" => self.mcp_run_luau(a),
             "set_properties" => self.mcp_writable().and_then(|_| self.mcp_set_properties(a)).map(Into::into),
             "set_source" => self.mcp_writable().and_then(|_| self.mcp_set_source(a)).map(Into::into),
@@ -546,10 +547,7 @@ impl Editor {
                     total += 1;
                     if hits.len() < limit {
                         let mut t = l.trim().to_string();
-                        if t.len() > 200 {
-                            t.truncate(200);
-                            t.push('…');
-                        }
+                        clip_text(&mut t, 200);
                         hits.push(format!("{p}:{}: {t}", n + 1));
                     }
                 }
@@ -1786,6 +1784,31 @@ impl Editor {
                 let _ = save_path;
                 Some(ToolResult::json(&report))
             }
+            Op::PixelInspect { uv, include_shader_probe, requested, start_seq } => {
+                if self.app_suspended {
+                    return Some(ToolResult::error(
+                        "inspect_pixel is unavailable while Rustudio is in the background",
+                    ));
+                }
+                if !*requested {
+                    *requested = true;
+                    rustudio_core::profiler::pixel_inspect::request_pick(
+                        rustudio_core::profiler::pixel_inspect::PixelPickRequest {
+                            uv: *uv,
+                            include_shader_probe: *include_shader_probe,
+                        },
+                    );
+                    ctx.request_repaint();
+                    return None;
+                }
+                if let Some(res) = rustudio_core::profiler::pixel_inspect::latest_result() {
+                    if res.seq > *start_seq {
+                        return Some(ToolResult::json(&json!(res)));
+                    }
+                }
+                ctx.request_repaint();
+                None
+            }
         }
     }
 
@@ -1808,7 +1831,11 @@ impl Editor {
                 r.is_error = true;
                 r
             }
-            Op::Shot { .. } => ToolResult::error("The screenshot didn't come back"),
+            Op::Shot { .. } => ToolResult::error(if self.app_suspended {
+                "The screenshot didn't come back because Rustudio is in the background; bring Rustudio to the foreground and retry"
+            } else {
+                "The screenshot didn't come back"
+            }),
             Op::Play { want: true } => ToolResult::error(format!("Play didn't start in 2 minutes ({}); read_output may say why", self.mcp_mode())),
             Op::Play { want: false } => ToolResult::error("Play didn't stop in a minute"),
             Op::Input { .. } => ToolResult::error("The input wasn't all sent in time"),
@@ -1826,11 +1853,57 @@ impl Editor {
             #[cfg(not(target_arch = "wasm32"))]
             Op::UploadBatch { .. } => ToolResult::error("Batch asset upload timed out"),
             Op::Profile { .. } => ToolResult::error("Profile capture timed out"),
+            Op::PixelInspect { .. } => ToolResult::error(if self.app_suspended {
+                "Pixel inspect timed out because Rustudio is in the background"
+            } else {
+                "Pixel inspect timed out waiting for the viewport frame"
+            }),
         }
+    }
+
+    fn mcp_inspect_pixel(&mut self, a: &J) -> R<Step> {
+        if self.app_suspended {
+            return Err("Rustudio is in the background; bring it to the foreground and retry".into());
+        }
+        let disp = self
+            .game
+            .renderer
+            .as_ref()
+            .and_then(|r| r.display_size());
+        let mut u = a.get("u").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+        let mut v = a.get("v").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+        if let Some(x) = a.get("x").and_then(|v| v.as_u64()) {
+            let [w, _] = disp.ok_or("The 3D viewport has not rendered yet")?;
+            u = ((x as f32 + 0.5) / w.max(1) as f32).clamp(0.0, 1.0);
+        }
+        if let Some(y) = a.get("y").and_then(|v| v.as_u64()) {
+            let [_, h] = disp.ok_or("The 3D viewport has not rendered yet")?;
+            v = ((y as f32 + 0.5) / h.max(1) as f32).clamp(0.0, 1.0);
+        }
+        let include_shader_probe = a
+            .get("include_shader_probe")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let start_seq = rustudio_core::profiler::pixel_inspect::latest_result()
+            .map_or(0, |r| r.seq);
+        Ok(Step::Wait(
+            Op::PixelInspect {
+                uv: [u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)],
+                include_shader_probe,
+                requested: false,
+                start_seq,
+            },
+            Duration::from_secs(15),
+        ))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn mcp_poll_shot(&mut self, ctx: &egui::Context, save: Option<PathBuf>, requested: &mut bool, settled: &mut bool, asked: Instant) -> Option<ToolResult> {
+        // Never submit GPU readback / screenshot commands while iOS or Android
+        // is suspended with no surface.
+        if self.app_suspended {
+            return None;
+        }
         if !*requested {
             let ready = self.game.viewport_rect.is_positive()
                 && !self.place_loading()

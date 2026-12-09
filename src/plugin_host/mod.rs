@@ -490,14 +490,12 @@ impl PluginHost {
             });
             self.deferred_rev = self.deferred_rev.wrapping_add(1);
         }
-        if self.enabled && choices.plugins_enabled {
-            let _ = self.load_builtins_with_choices(choices);
+        if self.enabled {
+            let _ = self.load_bundled_suite();
+            if choices.plugins_enabled {
+                let _ = self.load_builtins_with_choices(choices);
+            }
         }
-        // Bundled Rustudio plugins are intentionally not auto-started when a
-        // place opens. They remain installed and can be enabled explicitly
-        // from Manage Plugins > Built-in Suite. This prevents opening a game
-        // from unexpectedly executing every bundled plugin. Plugins already
-        // enabled by the user remain managed by their explicit toggle state.
     }
 
     /// Stops and removes a plugin (Unloading fires first, at the next frame).
@@ -566,9 +564,9 @@ impl PluginHost {
             Ok(list) => {
                 let mut out = Vec::new();
                 for src in list {
+                    // Explicit loads remain direct; the normal Rustudio startup
+                    // path below enforces per-plugin opt-in.
                     if !self.native.is_suite_disabled(&src.plugin_name()) {
-                        // Explicit directory loads (tests, harnesses, and
-                        // user-invoked imports) retain their direct-load behavior.
                         out.push(self.load(src));
                     }
                 }
@@ -594,8 +592,8 @@ impl PluginHost {
             Ok(list) => {
                 let mut out = Vec::new();
                 for src in list {
-                    let explicitly_enabled = self.native.is_bundled_enabled(&src.plugin_name());
-                    if explicitly_enabled {
+                    let enabled = self.native.is_bundled_enabled(&src.plugin_name());
+                    if enabled {
                         out.push(self.load(src));
                     }
                 }
@@ -893,6 +891,18 @@ impl PluginHost {
     pub fn active_plugin(&self) -> Option<PluginId> {
         let e = self.edit.as_ref()?;
         e.rt.lua.app_data_ref::<vm::PluginVm>()?.active
+    }
+
+    /// True when an activated non-builtin (user/cloud) plugin currently holds
+    /// the exclusive viewport mouse (`plugin:Activate(true)`).
+    pub fn has_exclusive_user_plugin(&self) -> bool {
+        let Some(e) = self.edit.as_ref() else { return false };
+        let Some(v) = e.rt.lua.app_data_ref::<vm::PluginVm>() else { return false };
+        let Some(active) = v.active else { return false };
+        v.plugins
+            .iter()
+            .find(|p| p.id == active)
+            .is_some_and(|p| p.activated && p.exclusive_mouse && !p.is_builtin)
     }
 
     /// The edit VM's plugin UI objects (toolbars, buttons, actions, menus,

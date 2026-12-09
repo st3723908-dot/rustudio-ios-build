@@ -200,6 +200,77 @@ pub fn ios_shared_documents_url(path: &Path) -> String {
     format!("shareddocuments://{}", percent_encode_path(&abs.to_string_lossy()))
 }
 
+/// Returns whether OS process `pid` appears to be running right now.
+/// Used to distinguish live sibling sessions from crashed ones during
+/// local auto-recovery scanning.
+pub fn process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    {
+        if pid == std::process::id() {
+            return true;
+        }
+        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: kill(pid, 0) only probes process existence and delivers no signal.
+        let rc = unsafe { libc::kill(raw_pid, 0) };
+        let exists = if rc == 0 {
+            true
+        } else {
+            std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        };
+        if !exists {
+            return false;
+        }
+        // On Linux, treat zombie processes ('Z' / 'X') as dead so a defunct
+        // child never blocks recovery.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some(after_comm) = stat.rsplit_once(')').map(|(_, rest)| rest.trim_start()) {
+                if let Some(state) = after_comm.chars().next() {
+                    if matches!(state, 'Z' | 'X' | 'x') {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+    #[cfg(windows)]
+    {
+        if pid == std::process::id() {
+            return true;
+        }
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError},
+            System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        };
+        const STILL_ACTIVE: u32 = 259;
+        // SAFETY: OpenProcess/GetExitCodeProcess/CloseHandle are standard Win32 calls.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return GetLastError() == ERROR_ACCESS_DENIED;
+            }
+            let mut exit_code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &raw mut exit_code);
+            CloseHandle(handle);
+            ok != 0 && exit_code == STILL_ACTIVE
+        }
+    }
+    #[cfg(not(any(unix, windows, target_arch = "wasm32")))]
+    {
+        false
+    }
+}
+
 /// Opens a file or folder with the system's default handler (the Files app via
 /// `shareddocuments://` on iOS).
 pub fn open_path(path: &Path) -> std::io::Result<()> {
@@ -393,7 +464,21 @@ pub fn fallback_font_files() -> &'static [&'static str] {
             "/system/fonts/DroidSansFallback.ttf",
         ]
     }
-    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
+    #[cfg(target_os = "windows")]
+    {
+        static FILES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+        FILES
+            .get_or_init(|| {
+                let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
+                ["seguisym.ttf", "seguiemj.ttf"]
+                    .iter()
+                    .map(|f| format!(r"{windir}\Fonts\{f}"))
+                    .map(|p| &*Box::leak(p.into_boxed_str()))
+                    .collect()
+            })
+            .as_slice()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "windows")))]
     {
         &[
             "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
@@ -403,6 +488,97 @@ pub fn fallback_font_files() -> &'static [&'static str] {
             "/usr/share/fonts/TTF/DejaVuSans.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         ]
+    }
+}
+
+/// First available system CJK fallback font (Chinese / Japanese / Korean) when
+/// Studio's own `PlatformContent/pc/fonts/NotoSansCJK*` is unavailable.
+pub fn cjk_fallback_font_file() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        const CANDIDATES: &[&str] = &[
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+            "/System/Library/Fonts/Hiragino Sans W3.ttc",
+            "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+        ];
+        CANDIDATES.iter().map(std::path::PathBuf::from).find(|p| p.is_file())
+    }
+    #[cfg(target_os = "ios")]
+    {
+        const CANDIDATES: &[&str] = &[
+            "/System/Library/Fonts/Core/PingFang.ttc",
+            "/System/Library/Fonts/LanguageSupport/PingFang.ttc",
+        ];
+        CANDIDATES.iter().map(std::path::PathBuf::from).find(|p| p.is_file())
+    }
+    #[cfg(target_os = "android")]
+    {
+        const CANDIDATES: &[&str] = &[
+            "/system/fonts/NotoSansCJK-Regular.ttc",
+            "/system/fonts/DroidSansFallback.ttf",
+        ];
+        CANDIDATES.iter().map(std::path::PathBuf::from).find(|p| p.is_file())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
+        const CANDIDATES: &[&str] = &[
+            "msyh.ttc",
+            "msyhl.ttc",
+            "simsun.ttc",
+            "YuGothR.ttc",
+            "malgun.ttf",
+        ];
+        CANDIDATES
+            .iter()
+            .map(|f| std::path::PathBuf::from(format!(r"{windir}\Fonts\{f}")))
+            .find(|p| p.is_file())
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android",
+        target_os = "windows",
+        target_arch = "wasm32"
+    )))]
+    {
+        const CANDIDATES: &[&str] = &[
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJKsc-Regular.otf",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.otf",
+            "/usr/share/fonts/adobe-source-han-sans/SourceHanSansCN-Regular.otf",
+            "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        ];
+        if let Some(p) = CANDIDATES.iter().map(std::path::PathBuf::from).find(|p| p.is_file()) {
+            return Some(p);
+        }
+        // Fallback to fontconfig (`fc-match`) for distros with custom font paths.
+        if let Ok(out) = std::process::Command::new("fc-match")
+            .args(["-f", "%{file}", ":lang=zh-cn"])
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    let p = std::path::PathBuf::from(s);
+                    if p.is_file() {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
     }
 }
 

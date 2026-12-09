@@ -212,6 +212,17 @@ impl WeakDom {
         self.instances.reserve(additional);
     }
 
+    /// Returns the total number of instances currently stored in the `WeakDom`
+    /// (including the root instance).
+    pub fn len(&self) -> usize {
+        self.instances.len()
+    }
+
+    /// Returns `true` if the `WeakDom` contains no instances.
+    pub fn is_empty(&self) -> bool {
+        self.instances.is_empty()
+    }
+
     /// Consumes the WeakDom, returning its underlying root ref and backing
     /// storage. This method is useful when tree-preserving operations are too
     /// slow.

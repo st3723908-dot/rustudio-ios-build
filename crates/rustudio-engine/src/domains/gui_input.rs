@@ -96,6 +96,8 @@ pub const METHODS: &[(&str, &str)] = &[
     ("RecenterUserHeadCFrame", "UserInputService"),
     ("SetNavigationGamepad", "UserInputService"),
     ("GetFocusedTextBox", "UserInputService"),
+    // InputObject (real Instance subclass)
+    ("IsModifierKeyDown", "InputObject"),
     // VirtualInput (also its non-Instance form from CreateVirtualInput)
     ("SendKey", "VirtualInput"),
     ("SendMouseButton", "VirtualInput"),
@@ -226,6 +228,7 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("GuiVisibilityChangedSignal", "GuiService"),
     ("InspectMenuEnabledChangedSignal", "GuiService"),
     ("InspectPlayerFromHumanoidDescriptionRequest", "GuiService"),
+    ("InspectPlayerFromUserIdRequest", "GuiService"),
     ("InspectPlayerFromUserIdWithCtxRequest", "GuiService"),
     ("KeyPressed", "GuiService"),
     ("NetworkPausedEnabledChanged", "GuiService"),
@@ -285,9 +288,23 @@ pub const EVENTS: &[(&str, &str)] = &[
 /// saved and replicated like any other): class, name, type, enum, Studio's
 /// default (a Luau expression; measured, the API dump's are placeholders).
 const STORED: &[(&str, &str, VariantType, &str, &str)] = &[
+    ("InputObject", "Delta", VariantType::Vector3, "", "Vector3.zero"),
+    ("InputObject", "KeyCode", VariantType::Enum, "KeyCode", "Enum.KeyCode.Unknown"),
+    ("InputObject", "Position", VariantType::Vector3, "", "Vector3.zero"),
+    ("InputObject", "UserInputState", VariantType::Enum, "UserInputState", "Enum.UserInputState.None"),
+    ("InputObject", "UserInputType", VariantType::Enum, "UserInputType", "Enum.UserInputType.None"),
     ("UserInputService", "OverrideMouseIconBehavior", VariantType::Enum, "OverrideMouseIconBehavior", "Enum.OverrideMouseIconBehavior.None"),
     ("ScreenGui", "OnTopOfCoreBlur", VariantType::Bool, "", "false"),
     ("ScreenGui", "IgnoresTitleBarReservation", VariantType::Bool, "", "false"),
+    ("SurfaceGui", "Shape", VariantType::Enum, "SurfaceGuiShape", "Enum.SurfaceGuiShape.Flat"),
+    ("SurfaceGui", "HorizontalCurvature", VariantType::Float32, "", "0"),
+    ("BillboardGui", "DistanceLowerLimit", VariantType::Float32, "", "0"),
+    ("BillboardGui", "DistanceUpperLimit", VariantType::Float32, "", "-1"),
+    ("BillboardGui", "DistanceStep", VariantType::Float32, "", "0"),
+    ("GuiObject", "SelectionBehaviorUp", VariantType::Enum, "SelectionBehavior", "Enum.SelectionBehavior.Escape"),
+    ("GuiObject", "SelectionBehaviorDown", VariantType::Enum, "SelectionBehavior", "Enum.SelectionBehavior.Escape"),
+    ("GuiObject", "SelectionBehaviorLeft", VariantType::Enum, "SelectionBehavior", "Enum.SelectionBehavior.Escape"),
+    ("GuiObject", "SelectionBehaviorRight", VariantType::Enum, "SelectionBehavior", "Enum.SelectionBehavior.Escape"),
     ("UIBlur", "Color", VariantType::Color3, "", "Color3.new(1, 1, 1)"),
     ("UIBlur", "Enabled", VariantType::Bool, "", "true"),
     ("UIBlur", "Strength", VariantType::Enum, "UIBlurStrength", "Enum.UIBlurStrength.Heavy"),
@@ -710,6 +727,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    g.set(
+        "has_handler",
+        lua.create_function(|lua, (inst, name): (Value, String)| {
+            let Some(r) = opt_inst(&inst) else {
+                return Ok(false);
+            };
+            Ok(has_any_handler(lua, r, &[name.as_str()]))
+        })?,
+    )?;
     // Studio's error / warning lines (Output) without throwing.
     g.set(
         "log",
@@ -975,6 +1001,16 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, ()| {
             // (The World borrow ends before inst_value borrows it again.)
             let m = world(lua)?.input.mouse;
+            match m {
+                Some(m) => inst_value(lua, m),
+                None => Ok(Value::Nil),
+            }
+        })?,
+    )?;
+    g.set(
+        "tool_mouse",
+        lua.create_function(|lua, ()| {
+            let m = world(lua)?.input.tool_mouse;
             match m {
                 Some(m) => inst_value(lua, m),
                 None => Ok(Value::Nil),
@@ -1660,6 +1696,13 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     g.set(
+        "drag_held",
+        lua.create_function(|_, ()| {
+            let sh = crate::gui::share();
+            Ok(sh.buttons[0] || sh.touch_dragging)
+        })?,
+    )?;
+    g.set(
         "content_text",
         lua.create_function(|_, s: String| Ok(crate::gui::content_text(&s)))?,
     )?;
@@ -1685,13 +1728,39 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, ()| {
             let evs = std::mem::take(&mut crate::gui::share().page_scrolls);
             let out = lua.create_table()?;
-            for (lay, dir) in evs {
+            for (lay, dir, is_touch) in evs {
                 let t = lua.create_table()?;
                 t.set("layout", inst_value(lua, lay)?)?;
                 t.set("dir", dir)?;
+                t.set("touch", is_touch)?;
                 out.push(t)?;
             }
             Ok(out)
+        })?,
+    )?;
+    g.set(
+        "set_custom_sort",
+        lua.create_function(|_, (lay, ordered): (Value, Value)| {
+            let Some(l) = opt_inst(&lay) else { return Ok(()) };
+            let mut sh = crate::gui::share();
+            match ordered {
+                Value::Table(tbl) => {
+                    let mut refs = Vec::new();
+                    for v in tbl.sequence_values::<Value>() {
+                        if let Ok(val) = v {
+                            if let Some(r) = opt_inst(&val) {
+                                refs.push(r);
+                            }
+                        }
+                    }
+                    sh.custom_sorts.insert(l, refs);
+                }
+                _ => {
+                    sh.custom_sorts.remove(&l);
+                }
+            }
+            sh.custom_sorts_rev = sh.custom_sorts_rev.wrapping_add(1);
+            Ok(())
         })?,
     )?;
     g.set(
@@ -1817,7 +1886,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(match super::avatar::web::poll(id) {
                 None => MultiValue::new(),
                 Some(Ok((status, text))) => MultiValue::from_vec(vec![
-                    Value::Integer(status as i64),
+                    crate::lua_int(status as i64),
                     Value::String(lua.create_string(text)?),
                 ]),
                 Some(Err(e)) => MultiValue::from_vec(vec![Value::Integer(0), Value::String(lua.create_string(e)?)]),
@@ -2145,6 +2214,25 @@ fn apply_prompt_ui_shims(raw: &str) -> Result<String, &'static str> {
             return Err(from);
         }
         src = src.replacen(from, to, 1);
+    }
+    // Optional Touch/mobile hardening for Studio's ProximityPrompt.lua:
+    // keep the clickable TextButton above the prompt frame and avoid a 0-width
+    // BillboardGui (or NaN SizeOffset) before AutomaticSize settles.
+    let touch_btn = "button.Parent = promptUI\n\t\tbutton.Selectable = false";
+    if src.contains(touch_btn) {
+        src = src.replacen(
+            touch_btn,
+            "button.ZIndex = 10\n\t\tbutton.Parent = promptUI\n\t\tbutton.Selectable = false",
+            1,
+        );
+    }
+    let width_assign = "promptWidth = frame.AbsoluteSize.X";
+    if src.contains(width_assign) {
+        src = src.replacen(
+            width_assign,
+            "if frame.AbsoluteSize.X > 0 then promptWidth = frame.AbsoluteSize.X end",
+            1,
+        );
     }
     Ok(src)
 }

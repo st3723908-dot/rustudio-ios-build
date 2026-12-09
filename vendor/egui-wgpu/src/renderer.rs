@@ -731,12 +731,29 @@ impl Renderer {
                             view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
                         });
                         if let Some(err) = pop_error_scope(oom) {
-                            log::error!(
-                                "egui_wgpu: out of GPU memory growing texture {label_str} ({width}x{height}): {err}"
-                            );
-                            return;
+                            // Free speculative prewarmed atlas textures and retry once.
+                            crate::prewarm::drop_except(&[]);
+                            let oom_retry = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+                            let t_retry = device.create_texture(&wgpu::TextureDescriptor {
+                                label,
+                                size,
+                                mip_level_count: 1,
+                                sample_count: 1,
+                                dimension: wgpu::TextureDimension::D2,
+                                format: wgpu::TextureFormat::Rgba8Unorm,
+                                usage,
+                                view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
+                            });
+                            if let Some(err2) = pop_error_scope(oom_retry) {
+                                log::error!(
+                                    "egui_wgpu: out of GPU memory growing texture {label_str} ({width}x{height}): {err}; retry: {err2}"
+                                );
+                                return;
+                            }
+                            t_retry
+                        } else {
+                            t
                         }
-                        t
                     }
                 };
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label });
@@ -1035,7 +1052,19 @@ impl Renderer {
             })
         });
 
-        queue_write_data_to_texture(&texture, origin);
+        if origin.x + width <= texture.width() && origin.y + height <= texture.height() {
+            queue_write_data_to_texture(&texture, origin);
+        } else {
+            log::warn!(
+                "egui_wgpu: skipping out-of-bounds partial write to {id:?} ({}+{}x{}+{} > {}x{})",
+                origin.x,
+                width,
+                origin.y,
+                height,
+                texture.width(),
+                texture.height()
+            );
+        }
 
         // A full update must (re)create the texture at exactly the delta's size,
         // or glyph UVs (normalized by the CPU atlas size) will sample the wrong rows.

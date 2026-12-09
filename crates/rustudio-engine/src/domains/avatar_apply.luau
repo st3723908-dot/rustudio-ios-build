@@ -423,6 +423,36 @@ local function attach(char, acc, a)
 	if handle and handle:IsA("BasePart") then
 		handle.Anchored = false
 		handle.CanCollide = false
+		if a and not a.IsLayered and typeof(a.Scale) == "Vector3" then
+			local sx = math.clamp(a.Scale.X, 0.1, 4.0)
+			local sy = math.clamp(a.Scale.Y, 0.1, 4.0)
+			local sz = math.clamp(a.Scale.Z, 0.1, 4.0)
+			if math.abs(sx - 1) > 1e-4 or math.abs(sy - 1) > 1e-4 or math.abs(sz - 1) > 1e-4 then
+				local f = Vector3.new(sx, sy, sz)
+				if not handle:FindFirstChild("OriginalSize") then
+					local orig = Instance.new("Vector3Value")
+					orig.Name = "OriginalSize"
+					orig.Value = handle.Size
+					orig.Parent = handle
+				end
+				handle.Size = handle.Size * f
+				for _, child in handle:GetChildren() do
+					if child:IsA("Attachment") then
+						if not child:FindFirstChild("OriginalPosition") then
+							local op = Instance.new("Vector3Value")
+							op.Name = "OriginalPosition"
+							op.Value = child.CFrame.Position
+							op.Parent = child
+						end
+						local p = child.CFrame.Position * f
+						child.CFrame = CFrame.new(p) * (child.CFrame - child.CFrame.Position)
+					elseif child:IsA("DataModelMesh") then
+						child.Scale = child.Scale * f
+						child.Offset = child.Offset * f
+					end
+				end
+			end
+		end
 		for _, att in handle:GetChildren() do
 			if att:IsA("Attachment") then
 				for _, part in char:GetChildren() do
@@ -444,6 +474,22 @@ local function attach(char, acc, a)
 					end
 				end
 			end
+		end
+		-- Legacy AttachmentPoint hat (no Attachment child): weld directly to Head.
+		local head = char:FindFirstChild("Head")
+		if head and head:IsA("BasePart") then
+			local w = Instance.new("Weld")
+			w.Name = "AccessoryWeld"
+			w.Part0 = handle
+			w.Part1 = head
+			local offset = CFrame.new()
+			if a and not a.IsLayered then
+				offset = CFrame.new(a.Position) * CFrame.fromOrientation(math.rad(a.Rotation.X), math.rad(a.Rotation.Y), math.rad(a.Rotation.Z))
+			end
+			local ok_ap, ap = pcall(function() return acc.AttachmentPoint end)
+			w.C0 = (ok_ap and typeof(ap) == "CFrame") and ap or CFrame.new()
+			w.C1 = CFrame.new(0, 0.5, 0) * offset
+			w.Parent = handle
 		end
 	end
 	acc.Parent = char
@@ -558,6 +604,28 @@ local function apply(self, d, reset, name)
 			end
 			if m then
 				m:Destroy()
+			end
+		elseif not a.IsLayered then
+			-- Re-apply Accessory Adjustment (Position/Rotation) when updated on an already-worn accessory.
+			local handle = acc:FindFirstChild("Handle")
+			local w = handle and handle:FindFirstChild("AccessoryWeld")
+			if w and w:IsA("Weld") and w.Part1 then
+				local offset = CFrame.new(a.Position) * CFrame.fromOrientation(math.rad(a.Rotation.X), math.rad(a.Rotation.Y), math.rad(a.Rotation.Z))
+				local matched_body = nil
+				for _, att in handle:GetChildren() do
+					if att:IsA("Attachment") then
+						local b = w.Part1:FindFirstChild(att.Name)
+						if b and b:IsA("Attachment") then
+							matched_body = b
+							break
+						end
+					end
+				end
+				if matched_body then
+					w.C1 = matched_body.CFrame * offset
+				else
+					w.C1 = CFrame.new(0, 0.5, 0) * offset
+				end
 			end
 		end
 		made[a.AssetId] = acc

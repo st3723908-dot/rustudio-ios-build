@@ -328,6 +328,15 @@ impl Editor {
                     self.select(refs.clone());
                     refs
                 } else {
+                    // Solve character rig joints (Motor6D / AccessoryWeld) for
+                    // all inserted roots — including non-Workspace targets
+                    // (ReplicatedStorage, ServerStorage, StarterPack, etc.) —
+                    // before routing and AABB + MoveTo so R15/R6/custom rigs
+                    // with stale limb CFrames snap together instead of piling
+                    // at origin.
+                    if !roots.is_empty() {
+                        insert::pose_rigs(&mut dom, &roots);
+                    }
                     let lighting = self.game.doc.find_child(self.game.doc.dom.root_ref(), "Lighting");
                     let material = self.game.doc.find_child(self.game.doc.dom.root_ref(), "MaterialService");
                     let terrain = self.game.doc.workspace().and_then(|w| {
@@ -469,17 +478,13 @@ impl Editor {
             self.warn("Sign in to install plugins.");
             return;
         }
-        let Some(owned) = self.toolbox.owned.get(&asset.id).copied() else {
-            self.toolbox.want_owned(asset.id);
-            self.info(format!("Checking whether you already own plugin {}…", asset.name));
+        let owned = self.toolbox.owned.get(&asset.id).copied().unwrap_or(false);
+        if !owned && !asset.price.is_free() && asset.price != super::model::Price::Unknown {
+            self.toolbox.ask = Some(Ask::Paid { asset });
             return;
-        };
+        }
         if !owned {
-            match asset.price {
-                super::model::Price::Cents(_) => self.toolbox.ask = Some(Ask::Paid { asset }),
-                super::model::Price::Free | super::model::Price::Unknown => self.toolbox.ask = Some(Ask::GetPlugin { asset }),
-                super::model::Price::OffSale => self.warn("This plugin is not currently available in the Creator Store."),
-            }
+            self.toolbox.ask = Some(Ask::GetPlugin { asset });
             return;
         }
         let client = self.game.account.shared_client();
@@ -496,6 +501,7 @@ impl Editor {
         if let Some(a) = &a {
             let kind = Kind::from_asset_type(a.type_id);
             if kind == Some(Kind::Plugin) {
+                self.toolbox.want_owned(id);
                 self.toolbox_install_plugin(a.clone());
                 return None;
             }

@@ -774,6 +774,7 @@ local function run_builtin_command(cmd_name, raw_text)
 				end
 			else
 				pending_whisper = { name = cname, body = body or "" }
+				if R.mark_dirty then R.mark_dirty() end
 				table.insert(__rs_pc_outbox, {
 					kind = "whisper_open",
 					channel = nil,
@@ -1312,7 +1313,9 @@ local last_local_team = nil
 local function client_setup(dt)
 	local ui = ensure_ui()
 	if ui then ui.step(dt) end
-	if not tcs_enabled() then return end
+	if not tcs_enabled() then
+		return ui ~= nil or svc.Players.LocalPlayer == nil
+	end
 
 	local bar = svc.TextChatService:FindFirstChildOfClass("ChatInputBarConfiguration")
 	local tc = svc.TextChatService:FindFirstChild("TextChannels")
@@ -1365,6 +1368,10 @@ local function client_setup(dt)
 			end
 		end
 	end
+
+	-- Keep ticking every frame only while fallback UI animates, a whisper is
+	-- waiting for replication, or initial ExpChat/channel sync hasn't settled.
+	return ui ~= nil or pending_whisper ~= nil or not client_ready or (not ui and not expchat_target_synced)
 end
 
 -- The engine queues this after constructing an avatar. Assigning
@@ -1393,10 +1400,12 @@ function __rs_pc_step(dt)
 	if s ~= "Client" then
 		server_setup()
 		server_sources()
+		return false
 	end
 	if s == "Client" then
-		client_setup(dt)
+		return client_setup(dt)
 	end
+	return false
 end
 
 local core_layout = {

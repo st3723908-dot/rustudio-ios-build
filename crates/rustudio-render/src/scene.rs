@@ -1578,8 +1578,56 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
     let light_transparency = f32_of(doc.prop(r, "Transparency")).unwrap_or(0.0);
     // Reflectance mixes in the sky's reflection (fs_part, round 26).
     let reflectance = f32_of(doc.prop(r, "Reflectance")).unwrap_or(0.0).clamp(0.0, 1.0);
-    let material_id = enum_u32(doc.prop(r, "Material")).unwrap_or(256);
+    let raw_material_id = enum_u32(doc.prop(r, "Material")).unwrap_or(256);
     let class = inst.class.as_str();
+    // When a Part has a SpecialMesh with MeshType == FileMesh (5) and empty
+    // TextureId, or MeshType == Head (0), force SmoothPlastic (272) and skip
+    // MaterialVariant and textured material packs (Grass, Wood, etc.), while
+    // keeping Neon/Glass/ForceField intact.
+    let special_mesh_smooth_plastic = class != "MeshPart"
+        && inst.children().iter().any(|c| {
+            let Some(ch) = doc.dom.get_by_ref(*c) else {
+                return false;
+            };
+            if ch.class != "SpecialMesh" {
+                return false;
+            }
+            let mesh_type = enum_u32(doc.prop(*c, "MeshType")).unwrap_or(5);
+            if mesh_type == 0 {
+                return true;
+            }
+            if mesh_type == 5 {
+                let has_tex = content_string(doc.prop(*c, "TextureId"))
+                    .or_else(|| content_string(doc.prop(*c, "TextureContent")))
+                    .is_some();
+                return !has_tex;
+            }
+            false
+        });
+    // Mesh textures cover the part outright, except on characters, where
+    // transparent texels show the body Color (skin). Humanoid character body
+    // parts with default Plastic (256) also render smooth (SmoothPlastic 272)
+    // in Roblox rather than showing the 2022 Plastic stipple normal map.
+    let in_humanoid = doc.dom.get_by_ref(inst.parent()).is_some_and(|m| {
+        m.children()
+            .iter()
+            .any(|c| doc.class_of(*c).is_some_and(|k| k == "Humanoid"))
+    });
+    let character_part = rustudio_core::assets::clothing_role(&inst.name).is_some()
+        || (inst.name == "Head" && in_humanoid)
+        || (class == "MeshPart"
+            && inst
+                .children()
+                .iter()
+                .any(|c| doc.class_of(*c).is_some_and(|k| k == "FaceControls")));
+    let material_id =
+        if (special_mesh_smooth_plastic && !matches!(raw_material_id, 288 | 1568 | 1584))
+            || (character_part && in_humanoid && raw_material_id == 256)
+        {
+            272
+        } else {
+            raw_material_id
+        };
     let mut mesh = match class {
         "WedgePart" => MeshKind::Wedge,
         "CornerWedgePart" => MeshKind::CornerWedge,
@@ -1637,20 +1685,6 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
             _ => 0.0,
         }
     };
-    // Mesh textures cover the part outright, except on characters, where
-    // transparent texels show the body Color (skin).
-    let character_part = rustudio_core::assets::clothing_role(&inst.name).is_some()
-        || (inst.name == "Head"
-            && doc.dom.get_by_ref(inst.parent()).is_some_and(|m| {
-                m.children()
-                    .iter()
-                    .any(|c| doc.class_of(*c).is_some_and(|k| k == "Humanoid"))
-            }))
-        || (class == "MeshPart"
-            && inst
-                .children()
-                .iter()
-                .any(|c| doc.class_of(*c).is_some_and(|k| k == "FaceControls")));
     let mesh_kind = if character_part {
         crate::render::TexMode::Over
     } else {
@@ -1668,7 +1702,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
     }
     // A MaterialVariant's ColorMap covers every face, tiled every StudsPerTile,
     // except when a SurfaceAppearance or MeshPart TextureID owns the surface.
-    let variant = if has_active_sa || texture_id.is_some() {
+    let variant = if has_active_sa || texture_id.is_some() || special_mesh_smooth_plastic {
         None
     } else {
         material_variant(doc, r, material_id)
@@ -1725,13 +1759,13 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
         // GeometryService unions keep the main part's CFrame: their geometry
         // sits off-centre in the Size box (mesh_bvh::union_offset).
         if let Some(a) = &mesh_asset {
-            draw_offset = rustudio_core::mesh_bvh::union_offset(&a.id) * size;
+            draw_offset = rustudio_core::mesh_bvh::union_offset_for_initial(&a.id, crate::skin::initial_size_of(doc, r), true) * size;
         }
     }
     // GeometryService's MeshParts (fragments) are off-centre the same way.
     if class == "MeshPart" {
         if let Some(a) = &mesh_asset {
-            draw_offset = rustudio_core::mesh_bvh::union_offset(&a.id) * size;
+            draw_offset = rustudio_core::mesh_bvh::union_offset_for_initial(&a.id, crate::skin::initial_size_of(doc, r), false) * size;
         }
     }
     // CharacterMesh (R6 package bodies): the model's CharacterMesh for this

@@ -298,8 +298,15 @@ impl TexturesDelta {
     ///
     /// If this [`TexturesDelta`] already contains this [`TextureId`], and this is a `whole` delta,
     /// the previous deltas for this id are discarded.
-    pub fn push(&mut self, id: TextureId, delta: ImageDelta) {
+    pub fn push(&mut self, id: TextureId, mut delta: ImageDelta) {
         if delta.is_whole() {
+            // If earlier partial/whole deltas for `id` have not reached the GPU yet
+            // (e.g. a multi-pass frame where pass 0 rasterized glyphs and pass 1 grew
+            // the atlas), `grown`'s GPU copy would copy stale pre-pass-0 rows and drop
+            // pass 0's glyphs. Clear `grown` so the full CPU image is uploaded.
+            if self.set.contains_key(&id) {
+                delta.grown = None;
+            }
             // It replaces the whole texture, fine to overwrite any previous deltas
             self.set.insert(id, smallvec![delta]);
         } else {

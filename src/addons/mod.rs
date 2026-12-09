@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use egui::Color32;
@@ -26,11 +26,12 @@ use rustudio_addons::MemoryAddonPackage;
 #[cfg(not(target_arch = "wasm32"))]
 use rustudio_addons::validate_relative_path;
 use rustudio_addons::{
-    AddonManifest, AddonRegistry, AddonSource, Appearance, DEFAULT_UI_THEME_ID, Diagnostic,
-    DiagnosticLevel, DiscoveryConfig, FontPack, ForceFieldStyleSpec, IconPack, LoadedAddon,
-    RegisteredFontPack, RegisteredIconPack, RegisteredKeymap, RegisteredScriptTheme,
-    RegisteredSnippetPack, RegisteredUiTheme, Rgba, STUDIO_SETTINGS_SCRIPT_THEME_ID, ScriptTheme,
-    StudioIconSource, UiTheme, env_disables_addons, extract_rsaddon_zip,
+    AddonManifest, AddonRegistry, AddonSource, Appearance, ColorPickerStyleSpec,
+    DEFAULT_UI_THEME_ID, Diagnostic, DiagnosticLevel, DiscoveryConfig, FontPack,
+    ForceFieldStyleSpec, IconPack, LoadedAddon, RegisteredFontPack, RegisteredIconPack,
+    RegisteredKeymap, RegisteredScriptTheme, RegisteredSnippetPack, RegisteredUiTheme, Rgba,
+    STUDIO_SETTINGS_SCRIPT_THEME_ID, ScriptTheme, StudioIconSource, UiTheme, env_disables_addons,
+    extract_rsaddon_zip,
 };
 use rustudio_core::rustudio_settings as rs;
 use rustudio_engine::theme::{self, Appearance as EngineAppearance, UiThemePalette};
@@ -92,6 +93,7 @@ static FONT_CONFIG_REV: AtomicU64 = AtomicU64::new(0);
 static KEYMAP_REV: AtomicU64 = AtomicU64::new(0);
 static HOST_SYNC_REV: AtomicU64 = AtomicU64::new(1);
 static EXPLORER_DECOR_REV: AtomicU64 = AtomicU64::new(1);
+static MODERN_COLOR_PICKER: AtomicBool = AtomicBool::new(false);
 static INTERNED_STRINGS: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
 static PANEL_TITLES: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
 static PANEL_DOCKS: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
@@ -190,6 +192,10 @@ fn state() -> &'static RwLock<AddonsState> {
         let config = DiscoveryConfig::builtins_only();
         let registry = AddonRegistry::discover(&config);
         let enabled = compute_enabled_map(&registry);
+        MODERN_COLOR_PICKER.store(
+            resolve_color_picker_style(&registry, &enabled) == ColorPickerStyleSpec::Modern,
+            Ordering::Relaxed,
+        );
         RwLock::new(AddonsState {
             config,
             registry,
@@ -417,8 +423,41 @@ fn resolve_forcefield_style(
     resolved
 }
 
+fn resolve_color_picker_style(
+    registry: &AddonRegistry,
+    enabled: &BTreeMap<String, bool>,
+) -> ColorPickerStyleSpec {
+    // Built-ins appear before user/CLI/imported addons in `registry.addons()`,
+    // so iterating in registry order gives user-installed addons precedence
+    // over built-ins (last-wins), defaulting to the classic Studio dialog.
+    let mut resolved = ColorPickerStyleSpec::Classic;
+    for addon in registry.addons() {
+        if !is_enabled_in(enabled, &addon.manifest.id) {
+            continue;
+        }
+        if let Some(spec) = addon.manifest.contributes.visuals.parsed_color_picker_style() {
+            resolved = spec;
+        }
+    }
+    resolved
+}
+
 fn apply_active_visuals_from_state(s: &AddonsState) {
     forcefield::set_style(resolve_forcefield_style(&s.registry, &s.enabled));
+    MODERN_COLOR_PICKER.store(
+        resolve_color_picker_style(&s.registry, &s.enabled) == ColorPickerStyleSpec::Modern,
+        Ordering::Relaxed,
+    );
+}
+
+/// Returns `true` when the optional Modern Color Picker addon (or another
+/// enabled addon setting `color_picker_style = "modern"`) is active.
+#[inline]
+pub fn modern_color_picker_enabled() -> bool {
+    if STATE.get().is_none() {
+        let _ = state();
+    }
+    MODERN_COLOR_PICKER.load(Ordering::Relaxed)
 }
 
 /// Applies active declarative viewport visual overrides (such as
@@ -1391,6 +1430,7 @@ pub fn to_engine_palette(t: &UiTheme) -> UiThemePalette {
         error: rgba_to_color32(t.error),
         success: rgba_to_color32(t.success),
         selection_text: rgba_to_color32(t.selection_text),
+        on_accent: rgba_to_color32(t.on_accent),
         device_bar_bg: rgba_to_color32(t.device_bar_bg),
         device_pill_bg: rgba_to_color32(t.device_pill_bg),
         device_pill_open_bg: rgba_to_color32(t.device_pill_open_bg),
@@ -1698,5 +1738,39 @@ forcefield_style = "studio"
             ti::icon_pack_rev() > rev2,
             "returning to default icon pack must bump icon_pack_rev to invalidate cached panels"
         );
+    }
+
+    #[test]
+    fn modern_color_picker_addon_toggles_live_and_persists_across_reload() {
+        let _guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init(DiscoveryConfig::builtins_only());
+        // Ensure clean baseline even if user settings had an override on disk.
+        let _ = set_addon_enabled(rustudio_addons::MODERN_COLOR_PICKER_ADDON_ID, false);
+
+        assert!(!is_addon_enabled(
+            rustudio_addons::MODERN_COLOR_PICKER_ADDON_ID
+        ));
+        assert!(!modern_color_picker_enabled());
+
+        // Enabling Modern Color Picker flips the helper immediately.
+        assert!(set_addon_enabled(
+            rustudio_addons::MODERN_COLOR_PICKER_ADDON_ID,
+            true
+        ));
+        assert!(is_addon_enabled(
+            rustudio_addons::MODERN_COLOR_PICKER_ADDON_ID
+        ));
+        assert!(modern_color_picker_enabled());
+
+        // Reload preserves the enabled state.
+        reload();
+        assert!(modern_color_picker_enabled());
+
+        // Disabling reverts immediately to the classic Select Color dialog.
+        assert!(set_addon_enabled(
+            rustudio_addons::MODERN_COLOR_PICKER_ADDON_ID,
+            false
+        ));
+        assert!(!modern_color_picker_enabled());
     }
 }

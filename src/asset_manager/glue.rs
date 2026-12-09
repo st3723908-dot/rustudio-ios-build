@@ -121,6 +121,14 @@ impl Editor {
             .map(|c| c.place_id)
             .filter(|p| *p > 0)
             .or_else(|| self.live_team_create_ids().map(|(_, p)| p));
+        let root_place_id = self
+            .game
+            .doc
+            .cloud
+            .as_ref()
+            .map(|c| c.root_place_id)
+            .filter(|p| *p > 0)
+            .or_else(|| self.live_team_create_root_place_id());
 
         // Register visible entries into toolbox's asset map so ToolboxDrag works
         // seamlessly with the 3D Viewport and Explorer drop targets!
@@ -144,6 +152,7 @@ impl Editor {
             project_name: &project_name,
             universe_id,
             place_id,
+            root_place_id,
             instance_name: &name_fn,
         };
         self.asset_manager.show(ui, &dctx);
@@ -169,6 +178,16 @@ impl Editor {
                 }
                 Action::OpenPlace(pid) => {
                     self.asset_manager_open_place_window(pid);
+                }
+                Action::PlaceRenamed { place_id, name } => {
+                    if let Some(cloud) = self.game.doc.cloud.as_mut() {
+                        if cloud.place_id == place_id {
+                            if self.game.doc.title == cloud.name {
+                                self.game.doc.title = name.clone();
+                            }
+                            cloud.name = name;
+                        }
+                    }
                 }
                 Action::SelectInstances(refs) => {
                     let valid: Vec<_> = refs
@@ -251,8 +270,6 @@ impl Editor {
         }
     }
 
-    /// Creates a simple editable Model with a Part, optional color/shape,
-    /// and an optional front-face Decal, then parents it to Workspace.
     pub(crate) fn asset_manager_create_model(
         &mut self,
         name: &str,
@@ -354,8 +371,9 @@ impl Editor {
     }
 
     /// Opens a place of the experience in a new rustudio window on desktop, or
-    /// opens it in the active web session on `wasm32`. The place already open
-    /// here is not opened twice.
+    /// switches to it in the active session on mobile (`ios`/`android`) and
+    /// `wasm32` where spawning a second app process is not permitted. The place
+    /// already open here is not opened twice.
     fn asset_manager_open_place_window(&mut self, place: u64) {
         let current = self.live_team_create_place()
             .or_else(|| self.game.doc.cloud.as_ref().map(|o| o.place_id));
@@ -363,7 +381,7 @@ impl Editor {
             self.info(format!("Place {place} is already open in this window"));
             return;
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
             let exe = match std::env::current_exe() {
                 Ok(exe) => exe,
@@ -383,9 +401,43 @@ impl Editor {
                 Err(e) => self.error(format!("Can't open place {place} in a new window: {e}")),
             }
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         {
-            self.open_cloud(place, None, false);
+            if self.game.play.is_some() {
+                self.stop_play();
+            }
+            self.mobile_ui.open_drawer = None;
+            let universe_id = self
+                .game
+                .doc
+                .cloud
+                .as_ref()
+                .map(|c| c.universe_id)
+                .filter(|u| *u > 0)
+                .or_else(|| self.live_team_create_ids().map(|(u, _)| u))
+                .unwrap_or(self.asset_manager.places.universe_id);
+            let team_create = self
+                .game
+                .doc
+                .cloud
+                .as_ref()
+                .and_then(|c| c.team_create)
+                .or_else(|| self.live_team_create_ids().map(|_| true));
+            let name = self
+                .asset_manager
+                .places
+                .places
+                .iter()
+                .find(|p| p.id == place)
+                .map(|p| p.name.clone())
+                .unwrap_or_default();
+            let hint = (universe_id > 0).then_some(crate::start_page::CloudOpenHint {
+                place_id: place,
+                universe_id,
+                team_create,
+                name,
+            });
+            self.open_cloud_with_hint(place, None, false, hint);
         }
     }
 

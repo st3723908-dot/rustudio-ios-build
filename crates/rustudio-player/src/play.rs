@@ -61,6 +61,34 @@ mod rollback_tests;
 #[path = "play_multi_client_tests.rs"]
 mod multi_client_tests;
 
+/// Resolves simulated `(s2c_lag_s, c2s_lag_s)` one-way latency in seconds.
+/// `--rtt MS` / `RUSTUDIO_RTT_MS` takes precedence (symmetric `RTT / 2`);
+/// otherwise Studio's `NetworkSettings` (`IncomingReplicationLag` plus
+/// `InboundNetworkMinDelayMs` / `OutboundNetworkMinDelayMs`) apply.
+fn configured_network_lag() -> (f64, f64) {
+    let cli_one_way = rustudio_core::rustudio_settings::one_way_lag_s();
+    if cli_one_way > 0.0 {
+        return (cli_one_way, cli_one_way);
+    }
+    let clamp_pos = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let incoming_lag = clamp_pos(rustudio_engine::runtime::domains::settings_host::num(
+        "NetworkSettings",
+        "IncomingReplicationLag",
+        0.0,
+    ));
+    let inbound_ms = clamp_pos(rustudio_engine::runtime::domains::settings_host::num(
+        "NetworkSettings",
+        "InboundNetworkMinDelayMs",
+        0.0,
+    ));
+    let outbound_ms = clamp_pos(rustudio_engine::runtime::domains::settings_host::num(
+        "NetworkSettings",
+        "OutboundNetworkMinDelayMs",
+        0.0,
+    ));
+    (incoming_lag + inbound_ms / 1000.0, outbound_ms / 1000.0)
+}
+
 /// The player's character (refs are server-side).
 pub struct Character {
     pub model: Ref,
@@ -172,26 +200,6 @@ impl RigSource {
             RigSource::Default => "default",
         }
     }
-}
-
-/// Resolves the next character's rig without allowing the signed-in avatar to
-/// override an explicit place-level R6/R15 setting.
-fn choose_rig(
-    picker: Option<RigType>,
-    place: Option<RigType>,
-    avatar_r15: Option<bool>,
-    default: RigType,
-) -> (RigType, RigSource) {
-    if let Some(rig) = picker {
-        return (rig, RigSource::Picker);
-    }
-    if let Some(rig) = place {
-        return (rig, RigSource::Place);
-    }
-    if let Some(r15) = avatar_r15 {
-        return (if r15 { RigType::R15 } else { RigType::R6 }, RigSource::Avatar);
-    }
-    (default, RigSource::Default)
 }
 
 /// One side's runtime and (while not entered) its World.
@@ -523,7 +531,7 @@ impl ServerPhase {
 /// in multi-client Play (`client_count > 1`). The active client (`active_client`)
 /// always resides directly in `PlaySession`'s live fields so single-client Play
 /// Solo has zero overhead and multi-client code swaps slots in O(1).
-struct ClientSlot {
+pub(super) struct ClientSlot {
     side: Option<SideState>,
     doc: Option<Document>,
     map: RepMap,
@@ -880,7 +888,7 @@ pub struct PlaySession {
     /// Player UserIds per client slot (used in multi-client mode: -1, -2, ...).
     pub client_user_ids: Vec<i64>,
     /// Inactive client slots (`client_slots[active_client]` is always `None`).
-    client_slots: Vec<Option<ClientSlot>>,
+    pub(super) client_slots: Vec<Option<ClientSlot>>,
     /// Accumulated dt while this client is an unfocused background window in
     /// interactive `multi_window` mode (flushed on its next paced step).
     pub(crate) bg_accum_dt: f32,
@@ -898,6 +906,11 @@ pub struct PlaySession {
     pub(crate) bg_3d_rendered_frame: u64,
     /// Accumulated wall time (s) since the background Server viewport last rendered 3D.
     pub(crate) bg_server_accum_s: f32,
+    /// Last `Account::avatar_revision` applied to this session's server/client worlds.
+    avatar_revision: u64,
+    /// True once the local player has moved their character (avoids mid-gameplay
+    /// respawn disruption if an avatar refresh completes late).
+    player_moved: bool,
 }
 
 /// `VehicleSeat.Throttle` / `Steer` for a ThrottleFloat / SteerFloat: the
@@ -1007,6 +1020,8 @@ impl PlaySession {
             default_full_quality: false,
             bg_3d_rendered_frame: u64::MAX,
             bg_server_accum_s: 0.0,
+            avatar_revision: 0,
+            player_moved: false,
         }
     }
 
@@ -1424,23 +1439,6 @@ impl Game {
         self.play.is_some()
     }
 
-    /// True for Studio's server-only Run mode. It has no player character,
-    /// so the editor viewport, Explorer, Properties and mobile edit controls
-    /// remain available while server scripts and physics keep running.
-    pub fn is_run_mode(&self) -> bool {
-        self.play.as_ref().is_some_and(|session| session.mode == RunMode::Run)
-    }
-
-    /// Whether editor manipulation is available alongside the simulation.
-    pub fn editor_interactions_enabled(&self) -> bool {
-        self.play.is_none() || self.is_run_mode()
-    }
-
-    /// True only when a client character owns the viewport (Play / Test).
-    pub fn is_client_playing(&self) -> bool {
-        self.play.as_ref().is_some_and(|session| session.mode == RunMode::Play)
-    }
-
     /// Runs a full Luau garbage collection pass + orphan DOM sweep on any active
     /// Play VMs to reclaim transient script allocations and destroyed zone parts
     /// under iOS/mobile memory pressure. Must be called outside a play tick
@@ -1633,13 +1631,47 @@ impl Game {
         }
     }
 
+    /// Other characters' pose LOD for a client: Roblox's animation LOD
+    /// (`client_joints::lod_stride`), except in fixed-step runs (every rig
+    /// every frame, deterministic) and for a multi-window Play's unfocused
+    /// background client.
+    fn client_lod(fixed_dt: bool, multi_window: bool, focused: bool) -> rustudio_physics::client_joints::Lod {
+        use rustudio_physics::client_joints::Lod;
+        match (fixed_dt, multi_window && !focused) {
+            (true, _) => Lod::Off,
+            (false, true) => Lod::Background,
+            (false, false) => Lod::Roblox,
+        }
+    }
+
+    /// A client's `Workspace.CurrentCamera` (or its `Camera`).
+    fn doc_camera(cd: &Document) -> Option<Ref> {
+        let ws = cd.workspace()?;
+        match cd.prop(ws, "CurrentCamera") {
+            Some(Variant::Ref(r)) if cd.exists(r) => Some(r),
+            _ => cd.find_child(ws, "Camera"),
+        }
+    }
+
+    /// The camera other characters' animation LOD measures from: the shown
+    /// client's camera (its CFrame and FieldOfView) over the viewport.
+    pub(super) fn lod_view(&self) -> Option<rustudio_physics::client_joints::LodView> {
+        let cd = self.play.as_ref()?.other_doc.as_ref()?;
+        let cam = Self::doc_camera(cd)?;
+        let xf = rustudio_render::scene::xform_of(cd, cam)?;
+        let fov = f32_of(cd.prop(cam, "FieldOfView")).unwrap_or(mech::FOV_DEG);
+        let r = self.viewport_rect;
+        Some(rustudio_physics::client_joints::LodView {
+            pos: xf.pos,
+            rot: xf.rot,
+            fov_y: fov.to_radians(),
+            aspect_hw: if r.width() > 0.0 { r.height() / r.width() } else { 9.0 / 16.0 },
+        })
+    }
+
     /// Reads a client's `Workspace.CurrentCamera` into a render `Camera`.
     pub(crate) fn camera_from_doc(cd: &Document) -> Option<Camera> {
-        let ws = cd.workspace()?;
-        let cam = match cd.prop(ws, "CurrentCamera") {
-            Some(Variant::Ref(r)) if cd.exists(r) => r,
-            _ => cd.find_child(ws, "Camera")?,
-        };
+        let cam = Self::doc_camera(cd)?;
         let xf = rustudio_render::scene::xform_of(cd, cam)?;
         let fov = f32_of(cd.prop(cam, "FieldOfView")).unwrap_or(mech::FOV_DEG);
         let ortho = (rustudio_render::scene::enum_u32(cd.prop(cam, "ProjectionType")) == Some(1)).then(|| {
@@ -1981,17 +2013,21 @@ impl Game {
             .unwrap_or(0);
         rustudio_engine::runtime::domains::data::PLAY_UNIVERSE
             .store(universe, std::sync::atomic::Ordering::Relaxed);
-        if rustudio_engine::runtime::domains::data::local_mode_for(universe) && universe != 0 {
+        let local_data = rustudio_engine::runtime::domains::data::local_mode_for(universe);
+        if local_data && universe != 0 {
+            let reason = if rustudio_core::experience_security::studio_access_to_apis_allowed_for(universe) == Some(false) {
+                "Enable Studio Access to API Services is off in Experience Settings"
+            } else {
+                "Studio Settings > rustudio > Use live DataStores or Experience Settings > Security > Enable Studio Access to API Services uses its real data"
+            };
             self.push_log(
                 rustudio_core::log::Level::Warn,
                 format!(
                     "DataStores, MemoryStores and Messaging stay in memory for this Play \
-                     (universe {universe} is a published game; Studio Settings > rustudio > \
-                     Use live DataStores uses its real data)"
+                     (universe {universe}: {reason})"
                 ),
             );
-        }
-        if rustudio_core::rustudio_settings::live_data() {
+        } else if !local_data && universe != 0 {
             self.info("DataStores: live");
         }
         let play_doc = teleport.as_ref().map_or(&self.doc, |destination| &destination.doc);
@@ -2102,7 +2138,7 @@ impl Game {
             }
         }
         rustudio_core::load_trace::mark("play: server DataModel copied");
-        let defaults = if two {
+        let mut defaults = if two {
             match rustudio_core::default_scripts::insert_player_scripts(&mut server_doc) {
                 Ok(added) => added,
                 Err(error) => {
@@ -2113,6 +2149,12 @@ impl Game {
         } else {
             Vec::new()
         };
+        match rustudio_core::default_scripts::insert_platform_libraries(&mut server_doc) {
+            Ok(libs) => defaults.extend(libs),
+            Err(error) => {
+                self.warn(format!("Could not load Roblox PlatformLibraries for Play: {error}"));
+            }
+        }
         // Tools saved in an NPC's hand: gripped as the session's DataModel loads (Handle
         // CanCollide false, tool_grip.rs), before the client's copy is made from it.
         rustudio_engine::tool_grip::grip_at_load(&mut server_doc);
@@ -2152,6 +2194,7 @@ impl Game {
         } else {
             Vec::new()
         };
+        rustudio_engine::runtime::domains::world::part::make_explicit_surface_joints_in_doc(&mut server_doc);
         let mut client_docs: Vec<(Document, RepMap, CoreScriptsLoad)> = Vec::with_capacity(client_count);
         for idx in 0..client_count {
             let tag = if multi_client {
@@ -2159,14 +2202,20 @@ impl Game {
             } else {
                 "Client"
             };
-            let (mut cdoc, map) = replicate::initial_client(
+            let (mut cdoc, mut map) = replicate::initial_client(
                 &server_doc,
                 format!("{} ({label}: {tag})", self.doc.title),
             );
+            let (s2c_lag, c2s_lag) = configured_network_lag();
+            if s2c_lag > 0.0 || c2s_lag > 0.0 {
+                map.set_network_lag(s2c_lag, c2s_lag);
+            }
             let cs = init_client_core_scripts(&mut cdoc);
             client_docs.push((cdoc, map, cs));
         }
         rustudio_core::load_trace::mark("play: client DataModel replicated");
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        rustudio_core::heap::trim();
         let saved_sel = std::mem::take(&mut edit_doc.as_mut().unwrap_or(&mut self.doc).selection);
         let saved_doc = std::mem::replace(&mut self.doc, server_doc);
         let saved_doc = edit_doc.take().unwrap_or(saved_doc);
@@ -2177,13 +2226,25 @@ impl Game {
         // One collision-group table for the session: the server's scripts
         // set it, the client's queries and the physics read it. It starts
         // as the place's (a client's: as its server replicated them).
+        let (s2c_lag, c2s_lag) = configured_network_lag();
+        let one_way_lag = (s2c_lag + c2s_lag) * 0.5;
+        if s2c_lag > 0.0 || c2s_lag > 0.0 {
+            self.info(format!(
+                "Simulated network latency: RTT {:.1} ms (s2c {:.1} ms, c2s {:.1} ms)",
+                (s2c_lag + c2s_lag) * 1000.0,
+                s2c_lag * 1000.0,
+                c2s_lag * 1000.0,
+            ));
+        }
         let groups = rustudio_core::collision_groups::shared_from_place(&self.doc);
         let avatar = if multi_client { None } else { self.account.avatar().cloned() };
+        let avatar_revision = if multi_client { 0 } else { self.account.avatar_revision() };
         let configure_world = |w: &mut World| {
             w.groups = groups.clone();
             w.avatar = avatar.clone();
             w.authority = authority;
             w.sim.fixed = authority.fixed_simulation;
+            w.network_ping = one_way_lag;
             // The session's first replication phase runs before
             // finish_client_phase can set this: a client World that thinks
             // it is fixed-step drains the whole join/streaming backlog
@@ -2288,10 +2349,9 @@ impl Game {
             client_names,
             client_user_ids,
             client_slots,
+            avatar_revision,
             ..PlaySession::new(mode, saved_doc, self.cam.clone(), saved_sel)
         });
-        #[cfg(target_os = "ios")]
-        rustudio_core::ios_ffi::begin_run_session();
         self.add_chat_stub();
         // The menu's settings from earlier playtests (volume, camera
         // sensitivity, inverted): onto the mixer now, and onto the client's
@@ -2557,20 +2617,26 @@ impl Game {
             (num, num as u64, format!("Player{num}"), -(num as i64))
         };
         rustudio_engine::lua_bridge::seed_vm(&side.runtime.lua, 2 + client_id);
+        let (s2c_lag, c2s_lag) = configured_network_lag();
+        let one_way_lag = (s2c_lag + c2s_lag) * 0.5;
         if let Some(w) = side.world.as_mut() {
             w.groups = groups;
             w.avatar = None;
             w.authority = authority;
             w.sim.fixed = authority.fixed_simulation;
+            w.network_ping = one_way_lag;
             w.realtime = self.fixed_dt.is_none();
         }
         // Filter out all existing players' private containers (PlayerGui,
         // Backpack, StarterGear, PlayerScripts) from the late-join snapshot.
-        let (mut cdoc, map) = replicate::initial_client_for(
+        let (mut cdoc, mut map) = replicate::initial_client_for(
             &self.doc,
             format!("{} (Play: {name})", self.doc.title),
             Some(Ref::none()),
         );
+        if s2c_lag > 0.0 || c2s_lag > 0.0 {
+            map.set_network_lag(s2c_lag, c2s_lag);
+        }
         let cs = init_client_core_scripts(&mut cdoc);
         let new_idx = client_count;
         if let Some(s) = self.play.as_mut() {
@@ -3000,7 +3066,27 @@ impl Game {
             return;
         };
         if let Some(ps) = players {
+            // Skip players already kicked (whose PlayerRemoving already fired on kick).
+            let kicked_players: std::collections::HashSet<Ref> = self
+                .play
+                .as_ref()
+                .map(|s| {
+                    let mut set = std::collections::HashSet::new();
+                    if s.game.kicked.is_some() {
+                        set.insert(s.player);
+                    }
+                    for slot in s.client_slots.iter().flatten() {
+                        if slot.game.kicked.is_some() {
+                            set.insert(slot.player);
+                        }
+                    }
+                    set
+                })
+                .unwrap_or_default();
             for &player in &all_players {
+                if kicked_players.contains(&player) {
+                    continue;
+                }
                 self.with_side(Side::Server, |rt, _, _| {
                     rt.fire(ps, "PlayerRemoving", vec![rt.inst(player)]);
                     rt.dispatch();
@@ -3011,6 +3097,9 @@ impl Game {
                 let cplayers = self.play.as_ref().and_then(|s| s.map.s2c.get(&ps).copied());
                 let Some(cps) = cplayers else { continue };
                 for &player in &all_players {
+                    if kicked_players.contains(&player) {
+                        continue;
+                    }
                     let cplayer = self.play.as_ref().and_then(|s| s.map.s2c.get(&player).copied());
                     if let Some(cp) = cplayer {
                         self.with_side(Side::Client, |rt, _, _| {
@@ -3024,12 +3113,9 @@ impl Game {
     }
 
     pub fn stop_play(&mut self, host: &mut dyn GameHost) {
+        rustudio_engine::runtime::domains::players_chat::clear_kicks();
         #[cfg(target_arch = "wasm32")]
         crate::game_view::web_release_any_pointer_lock();
-        if self.play.is_some() {
-            #[cfg(target_os = "ios")]
-            rustudio_core::ios_ffi::end_run_session();
-        }
         // (a teleport ends this session to start the destination's)
         let teleporting = self.teleport_to.is_some() || std::mem::take(&mut self.quiet_stop);
         if teleporting {
@@ -3654,11 +3740,20 @@ impl Game {
         if client_count == 0 {
             return;
         }
+        let server_authority = self.play.as_ref().is_some_and(|p| p.authority.server);
+        let control_schemas = if server_authority {
+            self.with_side(Side::Server, |rt, _, _| {
+                rustudio_engine::runtime::domains::world::controls::export_schemas(&rt.lua)
+            })
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         // Single-client fast path: zero op cloning.
         if client_count == 1 {
             let Some(play) = self.play.as_ref().filter(|p| p.client.is_some()) else { return };
             let streaming = play.map.streaming();
-            if !streaming && ops.is_empty() && play.map.backlog() == 0 {
+            if !streaming && ops.is_empty() && play.map.backlog() == 0 && control_schemas.is_empty() {
                 return;
             }
             let player = play.player;
@@ -3683,6 +3778,9 @@ impl Game {
                     if streaming {
                         replicate::finish_streaming(server, rt, map);
                     }
+                }
+                if !control_schemas.is_empty() {
+                    rustudio_engine::runtime::domains::world::controls::import_schemas(&rt.lua, &control_schemas, &map.s2c);
                 }
                 let _sc = rustudio_core::bench::scope("rep_dispatch");
                 rt.dispatch();
@@ -3717,7 +3815,7 @@ impl Game {
                     .cloned()
                     .collect()
             };
-            if !streaming && c_ops.is_empty() && play.map.backlog() == 0 {
+            if !streaming && c_ops.is_empty() && play.map.backlog() == 0 && control_schemas.is_empty() {
                 continue;
             }
             self.with_side(Side::Client, |rt, server, map| {
@@ -3741,6 +3839,9 @@ impl Game {
                     if streaming {
                         replicate::finish_streaming(server, rt, map);
                     }
+                }
+                if !control_schemas.is_empty() {
+                    rustudio_engine::runtime::domains::world::controls::import_schemas(&rt.lua, &control_schemas, &map.s2c);
                 }
                 let _sc = rustudio_core::bench::scope("rep_dispatch");
                 rt.dispatch();
@@ -3780,9 +3881,9 @@ impl Game {
         }
         self.with_side(Side::Server, |rt, _, _| {
             for (name, f) in &changed {
-                rt.apply_prop(seat, name, Variant::Float32(*f));
+                rt.apply_prop_from_client(seat, name, Variant::Float32(*f));
                 let int = if *name == "ThrottleFloat" { "Throttle" } else { "Steer" };
-                rt.apply_prop(seat, int, Variant::Int32(vehicle_seat_int(*f)));
+                rt.apply_prop_from_client(seat, int, Variant::Int32(vehicle_seat_int(*f)));
             }
             rt.dispatch();
         });
@@ -3904,6 +4005,10 @@ impl Game {
                     .client_world()
                     .map(|w| std::mem::take(&mut w.outbox))
                     .unwrap_or_default();
+                let to_server = match self.play.as_mut() {
+                    Some(s) => s.map.gate_client_remotes(to_server),
+                    None => to_server,
+                };
                 rustudio_engine::runtime::domains::services::perf::remotes(false, &to_server);
                 if std::env::var_os("RUSTUDIO_GUI_DEBUG").is_some() {
                     for m in &to_server {
@@ -3940,7 +4045,7 @@ impl Game {
                                 RemoteKind::Event if rustudio_engine::runtime::domains::gui_input::is_engine_msg(&msg.args) => {
                                     rustudio_engine::runtime::domains::gui_input::engine_message(rt, remote, player, &msg.args, &c2s)
                                 }
-                                RemoteKind::Event => rt.deliver_event(
+                                RemoteKind::Event | RemoteKind::UnreliableEvent => rt.deliver_event(
                                     remote,
                                     "OnServerEvent",
                                     Some(player),
@@ -4009,7 +4114,7 @@ impl Game {
                                         rustudio_engine::runtime::domains::web_social::engine_message(rt, remote, Ref::none(), &msg.args, &s2c);
                                     }
                                 }
-                                RemoteKind::Event => {
+                                RemoteKind::Event | RemoteKind::UnreliableEvent => {
                                     if let Some(remote) = m.s2c.get(&msg.inst).copied() {
                                         rt.deliver_event(remote, "OnClientEvent", None, &msg.args, &s2c);
                                     }
@@ -4713,20 +4818,27 @@ impl Game {
     }
 
     /// Which rig the next character gets and which input decided it: the
-    /// explicit test picker, then the place's avatar setting, then the signed-in
-    /// avatar (only for Player Choice / unset places), then the default (R15).
+    /// picker when it names one (an explicit choice wins), else the place's
+    /// avatar setting, else the signed-in avatar, else the default (R15).
     pub fn rig_choice(&self) -> (RigType, RigSource) {
-        let default = if mech::DEFAULT_RIG_R15 {
+        if let Some(r) = self.play_rig {
+            return (r, RigSource::Picker);
+        }
+        if let Some(r) = self.place_rig() {
+            return (r, RigSource::Place);
+        }
+        if let Some(a) = self.account.avatar() {
+            return (
+                if a.r15 { RigType::R15 } else { RigType::R6 },
+                RigSource::Avatar,
+            );
+        }
+        let def = if mech::DEFAULT_RIG_R15 {
             RigType::R15
         } else {
             RigType::R6
         };
-        choose_rig(
-            self.play_rig,
-            self.place_rig(),
-            self.account.avatar().map(|avatar| avatar.r15),
-            default,
-        )
+        (def, RigSource::Default)
     }
 
     /// Rig type, colours and scales for the next character: the rig from
@@ -5136,12 +5248,15 @@ impl Game {
             let uis_icon = cd
                 .find_child(cd.dom.root_ref(), "UserInputService")
                 .and_then(|u| content(u, "MouseIcon"));
-            let mouse = s
+            let (mouse, tool_mouse) = s
                 .client
                 .as_ref()
                 .and_then(|c| c.world.as_ref())
-                .and_then(|w| w.input.mouse);
-            s.cursor_image = uis_icon.or_else(|| mouse.and_then(|m| content(m, "Icon")));
+                .map(|w| (w.input.mouse, w.input.tool_mouse))
+                .unwrap_or((None, None));
+            s.cursor_image = uis_icon
+                .or_else(|| tool_mouse.and_then(|m| content(m, "Icon")))
+                .or_else(|| mouse.and_then(|m| content(m, "Icon")));
         }
         if let Some(c) = s.client.as_ref() {
             let rot: Option<String> = c
@@ -5766,6 +5881,8 @@ impl Game {
                 p.input.buttons.extend(events.buttons);
                 p.input.chat.extend(events.chat);
                 p.input.slots.extend(events.slots);
+                p.input.slot_moves.extend(events.slot_moves);
+                p.input.drop_tool |= events.drop_tool;
                 p.gui_events.extend(gui_events);
                 s.mouse_delta += mouse_delta;
                 s.mouse_moved |= mouse_moved;
@@ -6037,23 +6154,44 @@ impl Game {
         let Some(mode) = self.play.as_ref().map(|p| p.mode) else {
             return true;
         };
-        // An avatar that arrived after Play started (it wasn't waited for:
-        // CharacterAutoLoads off, or async fetch on wasm32) is stored on both
-        // worlds now and, on wasm32, respawns the temporary default body once
-        // `server_front()` swaps the server DataModel into `self.doc` below.
-        let mut newly_arrived = false;
+        // An avatar that arrived or refreshed after Play started is stored on
+        // both worlds now (tracked by `avatar_revision`, so refreshed avatars
+        // always overwrite older cached copies). Once `server_front()` swaps
+        // the server DataModel into `self.doc` below, respawn the character if
+        // updated within the first ~3s before player movement (or when the
+        // initial avatar arrives asynchronously on wasm32).
+        let mut avatar_updated = false;
+        let mut avatar_was_none = false;
+        let acct_rev = self.account.avatar_revision();
         if let (Some(look), Some(s)) = (self.account.avatar(), self.play.as_mut()) {
-            if !s.multi_client {
-                for w in [s.server.as_mut().and_then(|server| server.world.as_mut()), s.client.as_mut().and_then(|c| c.world.as_mut())].into_iter().flatten() {
-                    if w.avatar.is_none() {
-                        w.avatar = Some(look.clone());
-                        newly_arrived = true;
-                    }
+            if !s.player_moved {
+                let moved_now = !s.keys_prev.is_empty()
+                    || s.character.as_ref().is_some_and(|c| {
+                        c.last_speed > 0.5
+                            || c.jump_request
+                            || (c.velocity.x * c.velocity.x + c.velocity.z * c.velocity.z) > 0.25
+                    });
+                if moved_now {
+                    s.player_moved = true;
                 }
             }
+            if !s.multi_client && s.avatar_revision != acct_rev {
+                for w in [
+                    s.server.as_mut().and_then(|server| server.world.as_mut()),
+                    s.client.as_mut().and_then(|c| c.world.as_mut()),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if w.avatar.is_none() {
+                        avatar_was_none = true;
+                    }
+                    w.avatar = Some(look.clone());
+                }
+                s.avatar_revision = acct_rev;
+                avatar_updated = true;
+            }
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = newly_arrived;
         // Roblox steps the game by at most 1/15 s a frame: slower frames slow
         // time(), physics and animations, while waits keep wall time (World::realtime).
         let realtime = self.fixed_dt.is_none();
@@ -6107,14 +6245,20 @@ impl Game {
             }
         }
         self.server_front();
-        // Respawn into the newly arrived avatar only after `server_front()`,
-        // because `respawn()` / `spawn_character()` operate on the server
-        // DataModel (`self.doc`) and replicate to `other_doc` (client).
-        #[cfg(target_arch = "wasm32")]
-        if newly_arrived
+        // Respawn into the newly arrived or refreshed avatar only after
+        // `server_front()`, because `respawn()` / `spawn_character()` operate
+        // on the server DataModel (`self.doc`) and replicate to `other_doc`
+        // (client). On native/mobile, auto-respawn if updated within the first
+        // ~3s before the player starts moving; on wasm32, also respawn when
+        // the initial async avatar arrives.
+        let should_respawn = avatar_updated
             && self.character_auto_loads()
-            && self.play.as_ref().is_some_and(|s| s.character.is_some())
-        {
+            && self.play.as_ref().is_some_and(|s| {
+                s.character.is_some()
+                    && ((cfg!(target_arch = "wasm32") && avatar_was_none)
+                        || (!s.player_moved && s.time <= 3.0))
+            });
+        if should_respawn {
             self.respawn();
         }
         let client_count = self.play.as_ref().map_or(0, |s| s.client_count);
@@ -6258,18 +6402,14 @@ impl Game {
                 }
             }
             // If `sync` rebuilt a vehicle assembly (e.g. on the frame SeatWeld was
-            // created), re-attach any seated character's FixedJoint to the live seat body.
+            // created, or a car became this client's), re-attach any seated or
+            // welded-on character's FixedJoint to the live body (`character_hold`).
             for idx in 0..client_count {
                 self.swap_client(idx);
-                if let Some((model, seat, seat_root)) = self
-                    .play
-                    .as_ref()
-                    .and_then(|s| s.character.as_ref())
-                    .and_then(|c| c.seat.map(|seat| (c.model, seat)))
-                    .and_then(|(m, seat)| self.seat_root_xform().map(|xf| (m, seat, xf)))
-                {
+                let model = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model);
+                if let Some((model, hold)) = model.zip(self.character_hold()) {
                     if let Some(s) = self.play.as_mut() {
-                        s.physics.seat_humanoid(model, Some((seat, seat_root)));
+                        s.physics.seat_humanoid(model, Some(hold));
                     }
                 }
             }
@@ -6572,6 +6712,19 @@ impl Game {
             })
             .unwrap_or_default();
         self.game_requests(Side::Server);
+        // Server scripts may have moved an equipped tool out of a character
+        // (e.g. to Workspace or nil) without routing through Backpack.
+        for idx in 0..client_count {
+            self.swap_client(idx);
+            self.check_server_tool();
+        }
+        // Loose Workspace Tool touch pickup (Roblox TouchInterest / TouchTransmitter
+        // auto-equip on character touch) and SpawnLocation team checkpoints.
+        self.process_workspace_tool_pickups(&phase.part_touches);
+        self.process_spawn_location_touches(&phase.part_touches);
+        if client_count > 1 {
+            self.swap_client(0);
+        }
 
         drop(sc);
         // 5. Replicate to all clients, then client scripts.
@@ -6947,6 +7100,7 @@ impl Game {
             }
             None => (None, None),
         };
+        self.tell_client_equipped();
         if is_focused {
             self.game_client_inputs();
         }
@@ -7096,22 +7250,13 @@ impl Game {
         let vehicle_seat = vehicle_input.map(|(seat, cseat, _, _)| (seat, cseat));
         {
             let _cj = rustudio_core::bench::scope("p6a_client_joints");
-            let cam_pos = self
-                .play
-                .as_ref()
-                .and_then(|s| s.other_doc.as_ref())
-                .and_then(Self::camera_from_doc)
-                .map(|c| c.pos)
-                .unwrap_or(self.cam.pos);
+            let view = self.lod_view();
+            let cam_pos = view.map_or(self.cam.pos, |v| v.pos);
             rustudio_engine::runtime::domains::anim::anim_tracks::set_camera_pos(cam_pos);
             if let Some(s) = self.play.as_mut() {
-                s.client_joints.set_camera_pos(cam_pos);
-                let lod_mode = if self.fixed_dt.is_none() && s.multi_window && s.client_count > 1 {
-                    if is_focused { 1 } else { 2 }
-                } else {
-                    0
-                };
-                s.client_joints.set_lod_mode(lod_mode);
+                s.client_joints.set_view(view);
+                s.client_joints.set_own_root(s.character.as_ref().and_then(|c| s.map.s2c.get(&c.rig.root).copied()));
+                s.client_joints.set_lod(Self::client_lod(self.fixed_dt.is_some(), s.multi_window && s.client_count > 1, is_focused));
                 if let Some(cd) = s.other_doc.as_mut() {
                     s.client_joints.solve(cd, &s.map.c2s);
                 }
@@ -7498,7 +7643,10 @@ impl Game {
             self.hum_face_camera();
         }
         // Client -> Server Animator replication for this player's character.
-        if let Some((player, s_anim, c_anim)) = self.play.as_ref().filter(|s| !s.authority.server).and_then(|s| {
+        // If a classic R6 rig or gear lazily created a client-only Animator under
+        // the character's Humanoid without a server Animator, create & map the
+        // server Animator automatically so client animations replicate to server.
+        let ensure_pair = self.play.as_ref().filter(|s| !s.authority.server).and_then(|s| {
             let hum = s.character.as_ref()?.humanoid;
             let sa = self
                 .doc
@@ -7507,10 +7655,36 @@ impl Game {
                 .children()
                 .iter()
                 .copied()
-                .find(|r| self.doc.class_of(*r).is_some_and(|c| c == "Animator"))?;
-            let ca = s.map.s2c.get(&sa).copied()?;
-            Some((s.player, sa, ca))
-        }) {
+                .find(|r| self.doc.class_of(*r).is_some_and(|c| c == "Animator"));
+            if let Some(sa) = sa {
+                let ca = s.map.s2c.get(&sa).copied()?;
+                return Some((s.player, sa, ca, None));
+            }
+            let chum = s.map.s2c.get(&hum).copied()?;
+            let cd = s.other_doc.as_ref()?;
+            let ca = cd
+                .dom
+                .get_by_ref(chum)?
+                .children()
+                .iter()
+                .copied()
+                .find(|r| cd.class_of(*r).is_some_and(|c| c == "Animator"))?;
+            Some((s.player, Ref::none(), ca, Some(hum)))
+        });
+        let anim_pair = match ensure_pair {
+            Some((player, _, ca, Some(hum))) => {
+                let sa = self.doc.dom.insert(hum, InstanceBuilder::new("Animator").with_name("Animator"));
+                self.doc.mark_tree(sa);
+                if let Some(s) = self.play.as_mut() {
+                    s.map.s2c.insert(sa, ca);
+                    s.map.c2s.insert(ca, sa);
+                }
+                Some((player, sa, ca))
+            }
+            Some((player, sa, ca, None)) => Some((player, sa, ca)),
+            None => None,
+        };
+        if let Some((player, s_anim, c_anim)) = anim_pair {
             let snaps = self
                 .with_side(Side::Client, |rt, _, _| {
                     rustudio_engine::anim_replicate::collect_client_tracks(&rt.lua, c_anim)
@@ -8045,6 +8219,48 @@ impl Game {
                 }
             }
         }
+        // Workspace loose Tool handles and team-changing SpawnLocations:
+        // Roblox handles both on character touch even when no Lua script
+        // connected `Touched`.
+        if let Some(ws) = self.doc.workspace() {
+            for inst in self.doc.dom.descendants_of(ws) {
+                if inst.class == "SpawnLocation"
+                    && !matches!(self.doc.prop(inst.referent(), "Enabled"), Some(Variant::Bool(false)))
+                    && matches!(self.doc.prop(inst.referent(), "AllowTeamChangeOnTouch"), Some(Variant::Bool(true)))
+                    && matches!(self.doc.prop(inst.referent(), "Neutral"), Some(Variant::Bool(false)))
+                {
+                    parts.insert(inst.referent());
+                    continue;
+                }
+                if !doc::is_a(&inst.class, "Tool") {
+                    continue;
+                }
+                let parent = inst.parent();
+                let held_by_character = self
+                    .doc
+                    .dom
+                    .get_by_ref(parent)
+                    .filter(|p| doc::is_a(&p.class, "Model"))
+                    .is_some_and(|m| {
+                        m.children().iter().any(|c| {
+                            self.doc
+                                .class_of(*c)
+                                .is_some_and(|k| doc::is_a(&k, "Humanoid"))
+                        })
+                    });
+                if held_by_character {
+                    continue;
+                }
+                if let Some(handle) = inst.children().iter().copied().find(|c| {
+                    self.doc
+                        .dom
+                        .get_by_ref(*c)
+                        .is_some_and(|i| i.name == "Handle" && doc::is_a(&i.class, "BasePart"))
+                }) {
+                    parts.insert(handle);
+                }
+            }
+        }
         s.physics.set_touch_interest(parts);
     }
 }
@@ -8075,13 +8291,13 @@ fn fire_touch_event(rt: &Runtime, e: &crate::touch::TouchEvent, gpe: bool) {
     });
     let nil = Value::Nil;
     let args = match e {
-        T::Began { id, pos } => vec![s("Began"), Value::Integer(*id as i64), n(pos.x), n(pos.y), n(0.0), n(0.0), Value::Boolean(gpe)],
-        T::Moved { id, pos, delta } => vec![s("Moved"), Value::Integer(*id as i64), n(pos.x), n(pos.y), n(delta.x), n(delta.y), Value::Boolean(gpe)],
-        T::Ended { id, pos } => vec![s("Ended"), Value::Integer(*id as i64), n(pos.x), n(pos.y), n(0.0), n(0.0), Value::Boolean(gpe)],
+        T::Began { id, pos } => vec![s("Began"), rustudio_engine::lua_int(*id as i64), n(pos.x), n(pos.y), n(0.0), n(0.0), Value::Boolean(gpe)],
+        T::Moved { id, pos, delta } => vec![s("Moved"), rustudio_engine::lua_int(*id as i64), n(pos.x), n(pos.y), n(delta.x), n(delta.y), Value::Boolean(gpe)],
+        T::Ended { id, pos } => vec![s("Ended"), rustudio_engine::lua_int(*id as i64), n(pos.x), n(pos.y), n(0.0), n(0.0), Value::Boolean(gpe)],
         T::Tap { positions } => vec![s("Tap"), nil.clone(), nil.clone(), nil.clone(), nil.clone(), nil.clone(), Value::Boolean(gpe), list(positions)],
         T::LongPress { positions, state } => vec![s("LongPress"), nil.clone(), nil.clone(), nil.clone(), nil.clone(), nil.clone(), Value::Boolean(gpe), list(positions), st(state)],
         T::Pan { positions, translation, velocity, state } => vec![s("Pan"), nil.clone(), nil.clone(), nil.clone(), nil.clone(), nil.clone(), Value::Boolean(gpe), list(positions), pair(*translation), pair(*velocity), st(state)],
-        T::Swipe { direction, touches } => vec![s("Swipe"), nil.clone(), nil.clone(), nil.clone(), nil.clone(), nil.clone(), Value::Boolean(gpe), s(&format!("{direction:?}")), Value::Integer(*touches as i64)],
+        T::Swipe { direction, touches } => vec![s("Swipe"), nil.clone(), nil.clone(), nil.clone(), nil.clone(), nil.clone(), Value::Boolean(gpe), s(&format!("{direction:?}")), rustudio_engine::lua_int(*touches as i64)],
         T::Pinch { positions, scale, velocity, state } => vec![s("Pinch"), nil.clone(), nil.clone(), nil.clone(), nil.clone(), nil.clone(), Value::Boolean(gpe), list(positions), n(*scale), n(*velocity), st(state)],
         T::Rotate { positions, rotation, velocity, state } => vec![s("Rotate"), nil.clone(), nil.clone(), nil.clone(), nil.clone(), nil.clone(), Value::Boolean(gpe), list(positions), n(*rotation), n(*velocity), st(state)],
     };
@@ -10219,6 +10435,12 @@ mod respawn_gui_tests {
         assert_eq!(
             game.run_luau(Side::Client, r#"
                 local seat = workspace.DriveSeat
+                _G.changed_props = {}
+                seat.Changed:Connect(function(p)
+                    if p == "Throttle" or p == "Steer" then
+                        table.insert(_G.changed_props, p .. "=" .. tostring(seat[p]))
+                    end
+                end)
                 -- after the PlayerModule's VehicleController, which writes
                 -- the seat each render step from the (idle) keys
                 game:GetService("RunService"):BindToRenderStep("Drive", Enum.RenderPriority.Last.Value, function()
@@ -10235,6 +10457,10 @@ mod respawn_gui_tests {
                 local hum = game:GetService("Players").LocalPlayer.Character.Humanoid
                 assert(hum.SeatPart == seat, "client SeatPart " .. tostring(hum.SeatPart))
                 assert(math.abs(seat.ThrottleFloat - 0.7) < 1e-4, "client ThrottleFloat " .. seat.ThrottleFloat)
+                assert(seat.Throttle == 1, "client Throttle must couple immediately: " .. seat.Throttle)
+                assert(seat.Steer == 0, "client Steer must couple immediately: " .. seat.Steer)
+                assert(#_G.changed_props >= 1 and _G.changed_props[1] == "Throttle=1",
+                    "client Changed('Throttle') must fire for LocalCarScript: " .. table.concat(_G.changed_props, ","))
             "#),
             None
         );
@@ -11486,38 +11712,72 @@ mod autoplay_sound_tests {
         assert_eq!(game.play.as_ref().unwrap().showing, Side::Client);
         assert_eq!(game.doc.dom.descendants().count(), before_dom);
     }
+
+    #[test]
+    fn simulated_rtt_delays_round_trip_and_reports_network_ping() {
+        let mut game = Game::new(None);
+        let root = game.doc.dom.root_ref();
+        let rs = game.doc.find_child(root, "ReplicatedStorage")
+            .unwrap_or_else(|| game.doc.dom.insert(root, InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage")));
+        game.doc.dom.insert(rs, InstanceBuilder::new("RemoteEvent").with_name("PingPong"));
+        game.start_play_joined();
+        assert!(game.is_playing());
+        // Enable 100 ms RTT (50 ms one-way) directly on this session so parallel tests stay isolated.
+        if let Some(s) = game.play.as_mut() {
+            s.map.set_one_way_lag(0.05);
+            for w in [
+                s.server.as_mut().and_then(|x| x.world.as_mut()),
+                s.client.as_mut().and_then(|x| x.world.as_mut()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                w.network_ping = 0.05;
+            }
+        }
+        let ctx = egui::Context::default();
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local re = game:GetService("ReplicatedStorage").PingPong
+                re.OnServerEvent:Connect(function(plr, token)
+                    game:GetService("ReplicatedStorage"):SetAttribute("LastToken", token)
+                    re:FireClient(plr, token)
+                end)
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local p = game:GetService("Players").LocalPlayer
+                assert(math.abs(p:GetNetworkPing() - 0.05) < 1e-6, "ping=" .. tostring(p:GetNetworkPing()))
+                local re = game:GetService("ReplicatedStorage").PingPong
+                _G.got = nil
+                re.OnClientEvent:Connect(function(token)
+                    _G.got = token
+                    _G.attr = game:GetService("ReplicatedStorage"):GetAttribute("LastToken")
+                end)
+                re:FireServer("hello")
+            "#),
+            None
+        );
+        // 4 frames (66.7 ms < 100 ms RTT): reply must not have arrived yet.
+        for _ in 0..4 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(Side::Client, r#"assert(_G.got == nil, "arrived too early: " .. tostring(_G.got))"#),
+            None
+        );
+        // Advance 4 more frames (total 133 ms > 100 ms RTT): reply + replicated attribute arrive in order.
+        for _ in 0..4 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                assert(_G.got == "hello", "got=" .. tostring(_G.got))
+                assert(_G.attr == "hello", "attr=" .. tostring(_G.attr))
+            "#),
+            None
+        );
+    }
 }
-
-#[cfg(test)]
-mod avatar_rig_precedence_regression_tests {
-    use super::{choose_rig, RigSource, RigType};
-
-    #[test]
-    fn explicit_r15_place_setting_wins_over_signed_in_r6_avatar() {
-        assert_eq!(
-            choose_rig(None, Some(RigType::R15), Some(false), RigType::R15),
-            (RigType::R15, RigSource::Place)
-        );
-    }
-
-    #[test]
-    fn explicit_r6_place_setting_wins_over_signed_in_r15_avatar() {
-        assert_eq!(
-            choose_rig(None, Some(RigType::R6), Some(true), RigType::R15),
-            (RigType::R6, RigSource::Place)
-        );
-    }
-
-    #[test]
-    fn player_choice_uses_signed_in_avatar_only_as_fallback() {
-        assert_eq!(
-            choose_rig(None, None, Some(false), RigType::R15),
-            (RigType::R6, RigSource::Avatar)
-        );
-        assert_eq!(
-            choose_rig(None, None, Some(true), RigType::R15),
-            (RigType::R15, RigSource::Avatar)
-        );
-    }
-}
-

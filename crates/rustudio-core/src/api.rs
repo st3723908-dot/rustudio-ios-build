@@ -54,6 +54,9 @@ pub struct Member {
     /// For Class-typed (`Variant::Ref`) properties, the expected Roblox class
     /// (e.g. "Attachment", "BasePart", "Instance").
     pub value_class: Option<String>,
+    /// Raw `(Category, Name)` from `ValueType` in the API dump
+    /// (e.g. `("DataType", "Color3")`, `("Primitive", "bool")`, `("Enum", "Material")`).
+    pub value_type: Option<(String, String)>,
     /// `"SimulationAccess": true`: usable inside BindToSimulation /
     /// BindToAnimation callbacks under Server Authority.
     pub simulation_access: bool,
@@ -217,6 +220,11 @@ pub fn parse(text: &str) -> Option<Api> {
                         .and_then(|vt| vt.get("Name"))
                         .and_then(|n| n.as_str())
                         .map(str::to_string),
+                    value_type: m.get("ValueType").and_then(|vt| {
+                        let cat = vt.get("Category").and_then(|c| c.as_str())?;
+                        let name = vt.get("Name").and_then(|n| n.as_str())?;
+                        Some((cat.to_string(), name.to_string()))
+                    }),
                     simulation_access: m.get("SimulationAccess").and_then(|b| b.as_bool()).unwrap_or(false),
                     thread_safety: match m.get("ThreadSafety").and_then(|t| t.as_str()) {
                         Some("Safe") => ThreadSafety::Safe,

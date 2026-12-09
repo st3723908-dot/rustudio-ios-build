@@ -13,6 +13,7 @@ use crate::app::Editor;
 
 pub mod analysis;
 mod autocomplete;
+pub mod code_assist;
 pub mod color_swatches;
 pub mod decor;
 pub mod edit_ops;
@@ -364,38 +365,344 @@ fn tokenize(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
     out
 }
 
+/// Lexical multiline state at a line boundary (`--[=*[` block comment or `[=*[` long string).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum MultilineState {
+    Normal,
+    LongComment(usize),
+    LongString(usize),
+}
+
+const HIGHLIGHT_CHUNK_LINES: usize = 64;
+const HIGHLIGHT_OVERSCAN_LINES: usize = 100;
+
+/// If `b[at..]` starts with `[=*[`, returns `Some((level, content_start))`.
+fn long_bracket_open(b: &[u8], at: usize) -> Option<(usize, usize)> {
+    if b.get(at) != Some(&b'[') {
+        return None;
+    }
+    let mut j = at + 1;
+    let mut level = 0;
+    while b.get(j) == Some(&b'=') {
+        level += 1;
+        j += 1;
+    }
+    if b.get(j) == Some(&b'[') {
+        Some((level, j + 1))
+    } else {
+        None
+    }
+}
+
+/// If `b[at..]` starts with `]=*]` matching `level`, returns `Some(after_close)`.
+fn long_bracket_close_at(b: &[u8], at: usize, level: usize) -> Option<usize> {
+    if b.get(at) != Some(&b']') {
+        return None;
+    }
+    let close_bracket = at + 1 + level;
+    if close_bracket >= b.len() || b[close_bracket] != b']' {
+        return None;
+    }
+    if b[at + 1..close_bracket].iter().all(|&c| c == b'=') {
+        Some(close_bracket + 1)
+    } else {
+        None
+    }
+}
+
+/// Finds the byte offset immediately after `]=*]` matching `level` within `src[from..end]`.
+fn find_long_close(src: &str, from: usize, end: usize, level: usize) -> Option<usize> {
+    let slice = &src[from..end];
+    match level {
+        0 => slice.find("]]").map(|p| from + p + 2),
+        1 => slice.find("]=]").map(|p| from + p + 3),
+        _ => {
+            let close = format!("]{}]", "=".repeat(level));
+            slice.find(&close).map(|p| from + p + close.len())
+        }
+    }
+}
+
+fn scan_backtick_for_multiline(b: &[u8], mut i: usize, interp_depths: &mut Vec<usize>) -> usize {
+    while i < b.len() && b[i] != b'\n' {
+        if b[i] == b'`' {
+            return i + 1;
+        } else if b[i] == b'\\' && i + 1 < b.len() && b[i + 1] != b'\n' {
+            i += 2;
+        } else if b[i] == b'{' {
+            interp_depths.push(0);
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+/// Fast single-pass scan of `slice` returning the resulting [`MultilineState`] at the end.
+fn advance_multiline_state(slice: &str, mut state: MultilineState) -> MultilineState {
+    let b = slice.as_bytes();
+    let mut interp_depths: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        match state {
+            MultilineState::LongComment(level) | MultilineState::LongString(level) => {
+                if let Some(after) = long_bracket_close_at(b, i, level) {
+                    i = after;
+                    state = MultilineState::Normal;
+                } else {
+                    i += 1;
+                }
+            }
+            MultilineState::Normal => {
+                let c = b[i];
+                if c == b'-' && b.get(i + 1) == Some(&b'-') {
+                    if let Some((level, next_i)) = long_bracket_open(b, i + 2) {
+                        i = next_i;
+                        state = MultilineState::LongComment(level);
+                    } else {
+                        i += 2;
+                        while i < b.len() && b[i] != b'\n' {
+                            i += 1;
+                        }
+                    }
+                } else if c == b'[' {
+                    if let Some((level, next_i)) = long_bracket_open(b, i) {
+                        i = next_i;
+                        state = MultilineState::LongString(level);
+                    } else {
+                        i += 1;
+                    }
+                } else if c == b'"' || c == b'\'' {
+                    i += 1;
+                    while i < b.len() && b[i] != c && b[i] != b'\n' {
+                        if b[i] == b'\\' && i + 1 < b.len() && b[i + 1] != b'\n' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if i < b.len() && b[i] == c {
+                        i += 1;
+                    }
+                } else if c == b'`' {
+                    i = scan_backtick_for_multiline(b, i + 1, &mut interp_depths);
+                } else if c == b'{' {
+                    if let Some(d) = interp_depths.last_mut() {
+                        *d += 1;
+                    }
+                    i += 1;
+                } else if c == b'}' {
+                    i += 1;
+                    if let Some(d) = interp_depths.last_mut() {
+                        if *d > 0 {
+                            *d -= 1;
+                        } else {
+                            interp_depths.pop();
+                            i = scan_backtick_for_multiline(b, i, &mut interp_depths);
+                        }
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    state
+}
+
+/// Cached line-start offsets and [`MultilineState`] at every
+/// `HIGHLIGHT_CHUNK_LINES`-line boundary for fast viewport-windowed highlighting
+/// of large scripts.
+#[derive(Debug, Clone)]
+struct MultilineIndex {
+    text_len: usize,
+    text_hash: u64,
+    line_starts: Vec<usize>,
+    chunk_states: Vec<MultilineState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct HighlightWindow {
+    start_line: usize,
+    end_line: usize,
+    start_byte: usize,
+    end_byte: usize,
+    init_state: MultilineState,
+}
+
+impl MultilineIndex {
+    fn build(src: &str, text_hash: u64) -> Self {
+        let b = src.as_bytes();
+        let mut line_starts = Vec::with_capacity((b.len() / 32).max(16));
+        line_starts.push(0);
+        let mut chunk_states =
+            Vec::with_capacity((b.len() / (32 * HIGHLIGHT_CHUNK_LINES)).max(4));
+        chunk_states.push(MultilineState::Normal);
+
+        let mut line_idx = 0usize;
+        let mut state = MultilineState::Normal;
+        let mut interp_depths: Vec<usize> = Vec::new();
+        let mut i = 0usize;
+
+        while i < b.len() {
+            match state {
+                MultilineState::LongComment(level) | MultilineState::LongString(level) => {
+                    if b[i] == b'\n' {
+                        i += 1;
+                        line_idx += 1;
+                        line_starts.push(i);
+                        if line_idx % HIGHLIGHT_CHUNK_LINES == 0 {
+                            chunk_states.push(state);
+                        }
+                    } else if let Some(after) = long_bracket_close_at(b, i, level) {
+                        i = after;
+                        state = MultilineState::Normal;
+                    } else {
+                        i += 1;
+                    }
+                }
+                MultilineState::Normal => {
+                    let c = b[i];
+                    if c == b'\n' {
+                        i += 1;
+                        line_idx += 1;
+                        line_starts.push(i);
+                        if line_idx % HIGHLIGHT_CHUNK_LINES == 0 {
+                            chunk_states.push(state);
+                        }
+                    } else if c == b'-' && b.get(i + 1) == Some(&b'-') {
+                        if let Some((level, next_i)) = long_bracket_open(b, i + 2) {
+                            i = next_i;
+                            state = MultilineState::LongComment(level);
+                        } else {
+                            i += 2;
+                            while i < b.len() && b[i] != b'\n' {
+                                i += 1;
+                            }
+                        }
+                    } else if c == b'[' {
+                        if let Some((level, next_i)) = long_bracket_open(b, i) {
+                            i = next_i;
+                            state = MultilineState::LongString(level);
+                        } else {
+                            i += 1;
+                        }
+                    } else if c == b'"' || c == b'\'' {
+                        i += 1;
+                        while i < b.len() && b[i] != c && b[i] != b'\n' {
+                            if b[i] == b'\\' && i + 1 < b.len() && b[i + 1] != b'\n' {
+                                i += 2;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        if i < b.len() && b[i] == c {
+                            i += 1;
+                        }
+                    } else if c == b'`' {
+                        i = scan_backtick_for_multiline(b, i + 1, &mut interp_depths);
+                    } else if c == b'{' {
+                        if let Some(d) = interp_depths.last_mut() {
+                            *d += 1;
+                        }
+                        i += 1;
+                    } else if c == b'}' {
+                        i += 1;
+                        if let Some(d) = interp_depths.last_mut() {
+                            if *d > 0 {
+                                *d -= 1;
+                            } else {
+                                interp_depths.pop();
+                                i = scan_backtick_for_multiline(b, i, &mut interp_depths);
+                            }
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+
+        Self {
+            text_len: src.len(),
+            text_hash,
+            line_starts,
+            chunk_states,
+        }
+    }
+
+    fn window_for_viewport(
+        &self,
+        src_len: usize,
+        scroll_y: f32,
+        viewport_h: f32,
+        row_h: f32,
+    ) -> HighlightWindow {
+        let total_lines = self.line_starts.len().max(1);
+        let eff_row_h = row_h.max(1.0);
+        let first_vis = (scroll_y.max(0.0) / eff_row_h).floor() as usize;
+        let vis_lines = ((viewport_h.max(eff_row_h) / eff_row_h).ceil() as usize).max(1);
+        let raw_start = first_vis.saturating_sub(HIGHLIGHT_OVERSCAN_LINES);
+        let raw_end = (first_vis + vis_lines + HIGHLIGHT_OVERSCAN_LINES).min(total_lines);
+        let start_line = ((raw_start / HIGHLIGHT_CHUNK_LINES) * HIGHLIGHT_CHUNK_LINES)
+            .min(total_lines.saturating_sub(1));
+        let end_line = raw_end
+            .div_ceil(HIGHLIGHT_CHUNK_LINES)
+            .saturating_mul(HIGHLIGHT_CHUNK_LINES)
+            .min(total_lines)
+            .max(start_line + 1)
+            .min(total_lines);
+        let start_byte = self.line_starts.get(start_line).copied().unwrap_or(src_len);
+        let end_byte = if end_line >= total_lines {
+            src_len
+        } else {
+            self.line_starts.get(end_line).copied().unwrap_or(src_len)
+        };
+        let init_state = self
+            .chunk_states
+            .get(start_line / HIGHLIGHT_CHUNK_LINES)
+            .copied()
+            .unwrap_or(MultilineState::Normal);
+        HighlightWindow {
+            start_line,
+            end_line,
+            start_byte,
+            end_byte,
+            init_state,
+        }
+    }
+}
+
 /// Fine-grained Luau syntax highlighting tokenizer emitting all 16 [`Tok`] kinds
 /// (including `BoolNil`, `TypeKeyword`, `FunctionCall`, `MethodCall`, `Property`,
 /// `SelfVar`, `StringEscape`, `Bracket`, and `TypeAnnotation`).
 fn tokenize_highlight(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
-    let b = src.as_bytes();
+    tokenize_highlight_window(src, 0, src.len(), MultilineState::Normal)
+}
+
+/// Tokenizes `src[win_start..win_end]` starting in `init_state`, emitting byte
+/// ranges in `src` coordinates. Individual lines longer than
+/// `MAX_HIGHLIGHT_LINE_BYTES` are emitted as a single `Tok::Plain` span while
+/// preserving multiline `--[=*[` / `[=*[` state transitions across them.
+fn tokenize_highlight_window(
+    src: &str,
+    win_start: usize,
+    win_end: usize,
+    init_state: MultilineState,
+) -> Vec<(std::ops::Range<usize>, Tok)> {
+    let win_src = &src[..win_end];
+    let b = win_src.as_bytes();
     let mut out = Vec::new();
-    let mut i = 0;
+    let mut i = win_start;
     let mut interp_depths: Vec<usize> = Vec::new();
-    // `[[ ... ]]` / `[==[ ... ]==]` long brackets; returns the end index.
+    // `[[ ... ]]` / `[==[ ... ]==]` long brackets; returns the end index clamped to `win_end`.
     let long_bracket = |at: usize| -> Option<usize> {
-        if b.get(at) != Some(&b'[') {
-            return None;
-        }
-        let mut j = at + 1;
-        let mut level = 0;
-        while b.get(j) == Some(&b'=') {
-            level += 1;
-            j += 1;
-        }
-        if b.get(j) != Some(&b'[') {
-            return None;
-        }
-        let close: String = format!("]{}]", "=".repeat(level));
-        Some(
-            src[j + 1..]
-                .find(&close)
-                .map(|p| j + 1 + p + close.len())
-                .unwrap_or(src.len()),
-        )
+        let (level, content_start) = long_bracket_open(b, at)?;
+        Some(find_long_close(win_src, content_start, win_end, level).unwrap_or(win_end))
     };
     let next_non_ws = |mut at: usize| -> Option<u8> {
-        while at < b.len() && (b[at] == b' ' || b[at] == b'\t') {
+        while at < win_end && (b[at] == b' ' || b[at] == b'\t') {
             at += 1;
         }
         b.get(at).copied()
@@ -407,15 +714,67 @@ fn tokenize_highlight(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
         (at > 0).then(|| at - 1)
     };
 
-    while i < b.len() {
+    // Continue any multiline comment or long string that was already open at `win_start`.
+    match init_state {
+        MultilineState::Normal => {}
+        MultilineState::LongComment(level) | MultilineState::LongString(level) => {
+            let tok = if matches!(init_state, MultilineState::LongComment(_)) {
+                Tok::Comment
+            } else {
+                Tok::Str
+            };
+            let end = find_long_close(win_src, i, win_end, level).unwrap_or(win_end);
+            if end > i {
+                out.push((i..end, tok));
+            }
+            i = end;
+        }
+    }
+
+    let mut cur_line_end = i;
+
+    while i < win_end {
+        if i >= cur_line_end {
+            cur_line_end = win_src[i..win_end]
+                .find('\n')
+                .map_or(win_end, |p| i + p + 1);
+            let line_bytes = if cur_line_end > i && b[cur_line_end - 1] == b'\n' {
+                cur_line_end - 1 - i
+            } else {
+                cur_line_end - i
+            };
+            if line_bytes > MAX_HIGHLIGHT_LINE_BYTES {
+                out.push((i..cur_line_end, Tok::Plain));
+                let next_state =
+                    advance_multiline_state(&win_src[i..cur_line_end], MultilineState::Normal);
+                i = cur_line_end;
+                if let MultilineState::LongComment(level) | MultilineState::LongString(level) =
+                    next_state
+                {
+                    let tok = if matches!(next_state, MultilineState::LongComment(_)) {
+                        Tok::Comment
+                    } else {
+                        Tok::Str
+                    };
+                    let end = find_long_close(win_src, i, win_end, level).unwrap_or(win_end);
+                    if end > i {
+                        out.push((i..end, tok));
+                    }
+                    i = end;
+                    cur_line_end = i;
+                }
+                continue;
+            }
+        }
+
         let c = b[i];
         let start = i;
         if c == b'-' && b.get(i + 1) == Some(&b'-') {
             i = long_bracket(i + 2)
-                .unwrap_or_else(|| src[i..].find('\n').map(|p| i + p).unwrap_or(src.len()));
+                .unwrap_or_else(|| win_src[i..].find('\n').map(|p| i + p).unwrap_or(win_end));
             out.push((start..i, Tok::Comment));
         } else if c == b'`' {
-            i = scan_backtick_highlight(src, i + 1, start, &mut out, &mut interp_depths);
+            i = scan_backtick_highlight(win_src, i + 1, start, &mut out, &mut interp_depths);
         } else if c == b'"' || c == b'\'' {
             let quote = c;
             let mut seg_start = i;
@@ -428,7 +787,7 @@ fn tokenize_highlight(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
                     let esc_start = i;
                     let esc_end = match b[i + 1] {
                         b'x' => (i + 4).min(b.len()),
-                        b'u' if b.get(i + 2) == Some(&b'{') => src[i + 3..]
+                        b'u' if b.get(i + 2) == Some(&b'{') => win_src[i + 3..]
                             .find('}')
                             .map(|p| (i + 3 + p + 1).min(b.len()))
                             .unwrap_or((i + 2).min(b.len())),
@@ -441,7 +800,7 @@ fn tokenize_highlight(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
                         }
                         _ => (i + 2).min(b.len()),
                     };
-                    let esc_end = snap_char_boundary(src, esc_end);
+                    let esc_end = snap_char_boundary(win_src, esc_end);
                     out.push((esc_start..esc_end, Tok::StringEscape));
                     i = esc_end;
                     seg_start = i;
@@ -469,7 +828,7 @@ fn tokenize_highlight(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                 i += 1;
             }
-            let word = &src[start..i];
+            let word = &win_src[start..i];
             let prev_byte = if start > 0 { Some(b[start - 1]) } else { None };
             let after_dot = prev_byte == Some(b'.');
             let after_colon_direct = prev_byte == Some(b':');
@@ -485,7 +844,7 @@ fn tokenize_highlight(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
 
             let t = if after_at {
                 Tok::TypeKeyword
-            } else if word == "const" && !after_dot_or_colon && is_const_keyword(src, &out, i) {
+            } else if word == "const" && !after_dot_or_colon && is_const_keyword(win_src, &out, i) {
                 Tok::Keyword
             } else if KEYWORDS.contains(&word) && !(word == "continue" && after_dot_or_colon) {
                 Tok::Keyword
@@ -527,7 +886,7 @@ fn tokenize_highlight(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
                     *d -= 1;
                 } else {
                     interp_depths.pop();
-                    i = scan_backtick_highlight(src, i, i, &mut out, &mut interp_depths);
+                    i = scan_backtick_highlight(win_src, i, i, &mut out, &mut interp_depths);
                 }
             }
         } else if matches!(c, b'(' | b')' | b'[' | b']') {
@@ -536,10 +895,17 @@ fn tokenize_highlight(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
         } else if c.is_ascii_punctuation() {
             i += 1;
             out.push((start..i, Tok::Op));
-        } else {
-            // Whitespace and anything else (including multi-byte UTF-8).
+        } else if matches!(c, b' ' | b'\t' | b'\r' | b'\n') {
+            // Coalesce contiguous whitespace within the current line into a single token.
             i += 1;
-            while i < b.len() && !src.is_char_boundary(i) {
+            while i < cur_line_end && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+                i += 1;
+            }
+            out.push((start..i, Tok::Plain));
+        } else {
+            // Non-ASCII UTF-8 and control characters.
+            i += 1;
+            while i < b.len() && !win_src.is_char_boundary(i) {
                 i += 1;
             }
             out.push((start..i, Tok::Plain));
@@ -813,21 +1179,43 @@ pub fn highlight_with_theme(
     )
 }
 
-/// Scripts larger than this (or with a single line longer than
-/// `MAX_HIGHLIGHT_LINE_BYTES`, typical of minified/obfuscated Luau) bypass
-/// per-token `LayoutSection` splitting and render as a single plain-text
-/// section so opening them on mobile/WebAssembly does not blow up layout
-/// memory or stall the UI thread.
+/// Scripts larger than this use viewport-windowed syntax highlighting (plain
+/// sections outside the visible chunked window, full syntax highlighting inside
+/// it). Individual lines longer than `MAX_HIGHLIGHT_LINE_BYTES` (e.g. minified
+/// or embedded data lines) are emitted as plain text without disabling syntax
+/// highlighting for the rest of the file.
 const LARGE_SCRIPT_HIGHLIGHT_BYTES: usize = 64 * 1024;
 const MAX_HIGHLIGHT_LINE_BYTES: usize = 4 * 1024;
 
-fn should_plain_highlight(src: &str) -> bool {
-    if src.len() > LARGE_SCRIPT_HIGHLIGHT_BYTES {
-        return true;
-    }
-    src.as_bytes()
-        .split(|&b| b == b'\n')
-        .any(|line| line.len() > MAX_HIGHLIGHT_LINE_BYTES)
+/// Fast O(1) pre-check before calling `decor::matching_pair`: returns `true`
+/// only when the byte before or at `cursor_byte` belongs to a bracket (`()[]{}`)
+/// or a Luau block-matching keyword (`function`/`then`/`do`/`repeat`/`end`/`until`).
+fn cursor_could_match_pair(src: &str, cursor_byte: usize) -> bool {
+    let b = src.as_bytes();
+    let check_at = |pos: usize| -> bool {
+        let Some(&ch) = b.get(pos) else {
+            return false;
+        };
+        if matches!(ch, b'(' | b')' | b'{' | b'}' | b'[' | b']') {
+            return true;
+        }
+        if ch.is_ascii_alphanumeric() || ch == b'_' {
+            let mut s = pos;
+            while s > 0 && (b[s - 1].is_ascii_alphanumeric() || b[s - 1] == b'_') {
+                s -= 1;
+            }
+            let mut e = pos + 1;
+            while e < b.len() && (b[e].is_ascii_alphanumeric() || b[e] == b'_') {
+                e += 1;
+            }
+            return matches!(
+                &src[s..e],
+                "function" | "then" | "do" | "repeat" | "end" | "until"
+            );
+        }
+        false
+    };
+    (cursor_byte > 0 && check_at(cursor_byte - 1)) || check_at(cursor_byte)
 }
 
 fn hash_str_u64(s: &str) -> u64 {
@@ -911,29 +1299,164 @@ fn highlight_with_theme_and_swatches(
     font: FontId,
     st: &ResolvedScriptTheme,
 ) -> LayoutJob {
-    let mut job = LayoutJob::default();
-    if should_plain_highlight(src) {
-        let plain = st.style_for(Tok::Plain);
-        job.append(
-            src,
-            0.0,
-            TextFormat {
-                font_id: font,
-                color: plain.color,
-                ..Default::default()
-            },
-        );
-        return job;
+    highlight_with_theme_and_swatches_windowed(
+        src,
+        diags,
+        bracket_pair,
+        search_matches,
+        active_match,
+        swatch_starts,
+        swatch_slot_w,
+        font,
+        st,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn highlight_with_theme_and_swatches_windowed(
+    src: &str,
+    diags: &[runtime::ScriptDiag],
+    bracket_pair: Option<&(std::ops::Range<usize>, std::ops::Range<usize>)>,
+    search_matches: &[std::ops::Range<usize>],
+    active_match: Option<usize>,
+    swatch_starts: &[usize],
+    swatch_slot_w: f32,
+    font: FontId,
+    st: &ResolvedScriptTheme,
+    window: Option<HighlightWindow>,
+    pre_line_starts: Option<&[usize]>,
+) -> LayoutJob {
+    struct RunCoalescer<'a> {
+        src: &'a str,
+        job: LayoutJob,
+        pending: Option<(usize, usize, f32, TextFormat)>,
     }
-    let starts = if diags.is_empty() { Vec::new() } else { line_starts(src) };
-    let spans: Vec<(std::ops::Range<usize>, runtime::DiagSeverity)> = diags
+    impl<'a> RunCoalescer<'a> {
+        fn new(src: &'a str) -> Self {
+            let mut job = LayoutJob::default();
+            job.text.reserve(src.len());
+            Self {
+                src,
+                job,
+                pending: None,
+            }
+        }
+        fn push(&mut self, start: usize, end: usize, leading_space: f32, fmt: TextFormat) {
+            if start >= end {
+                return;
+            }
+            if leading_space == 0.0 {
+                if let Some((_, ref mut p_end, _, ref p_fmt)) = self.pending {
+                    if *p_end == start && *p_fmt == fmt {
+                        *p_end = end;
+                        return;
+                    }
+                }
+            }
+            self.flush();
+            self.pending = Some((start, end, leading_space, fmt));
+        }
+        fn flush(&mut self) {
+            if let Some((s, e, ls, fmt)) = self.pending.take() {
+                self.job.append(&self.src[s..e], ls, fmt);
+            }
+        }
+        fn finish(mut self) -> LayoutJob {
+            self.flush();
+            self.job
+        }
+    }
+
+    let plain_style = st.style_for(Tok::Plain);
+    let plain_fmt = TextFormat {
+        font_id: font.clone(),
+        color: plain_style.color,
+        italics: plain_style.italic,
+        underline: if plain_style.underline {
+            Stroke::new(1.0, plain_style.color)
+        } else {
+            Stroke::NONE
+        },
+        background: Color32::TRANSPARENT,
+        ..Default::default()
+    };
+
+    let eff_window = if let Some(w) = window {
+        HighlightWindow {
+            start_byte: w.start_byte.min(src.len()),
+            end_byte: w.end_byte.min(src.len()),
+            ..w
+        }
+    } else if src.len() > LARGE_SCRIPT_HIGHLIGHT_BYTES {
+        // Default top-of-file viewport window when caller does not supply scroll info.
+        let max_lines = HIGHLIGHT_CHUNK_LINES * 4;
+        let mut end_byte = src.len();
+        let mut lines_seen = 0usize;
+        for (idx, &byte) in src.as_bytes().iter().enumerate() {
+            if byte == b'\n' {
+                lines_seen += 1;
+                if lines_seen >= max_lines {
+                    end_byte = idx + 1;
+                    break;
+                }
+            }
+        }
+        HighlightWindow {
+            start_line: 0,
+            end_line: lines_seen.max(1),
+            start_byte: 0,
+            end_byte,
+            init_state: MultilineState::Normal,
+        }
+    } else {
+        HighlightWindow {
+            start_line: 0,
+            end_line: usize::MAX,
+            start_byte: 0,
+            end_byte: src.len(),
+            init_state: MultilineState::Normal,
+        }
+    };
+
+    let win_start = eff_window.start_byte;
+    let win_end = eff_window.end_byte.max(win_start);
+    let mut coalescer = RunCoalescer::new(src);
+
+    if win_start > 0 {
+        coalescer.push(0, win_start, 0.0, plain_fmt.clone());
+    }
+
+    let spans: Vec<(std::ops::Range<usize>, runtime::DiagSeverity)> = if diags.is_empty() {
+        Vec::new()
+    } else {
+        let starts_owned;
+        let starts: &[usize] = if let Some(ls) = pre_line_starts {
+            ls
+        } else {
+            starts_owned = line_starts(src);
+            &starts_owned
+        };
+        diags
+            .iter()
+            .filter_map(|d| diag_span(src, starts, d).map(|r| (r, d.severity)))
+            .filter(|(r, _)| r.end > win_start && r.start < win_end)
+            .collect()
+    };
+    let win_bracket = bracket_pair.filter(|(b1, b2)| {
+        (b1.end > win_start && b1.start < win_end) || (b2.end > win_start && b2.start < win_end)
+    });
+    let win_matches: Vec<(usize, std::ops::Range<usize>)> = search_matches
         .iter()
-        .filter_map(|d| diag_span(src, &starts, d).map(|r| (r, d.severity)))
+        .enumerate()
+        .filter(|(_, m)| m.end > win_start && m.start < win_end)
+        .map(|(mi, m)| (mi, m.clone()))
         .collect();
     let bold_font = FontId::new(font.size, egui::FontFamily::Name("mono-bold".into()));
-    let has_overlays = !spans.is_empty() || bracket_pair.is_some() || !search_matches.is_empty();
+    let has_overlays = !spans.is_empty() || win_bracket.is_some() || !win_matches.is_empty();
 
-    for (range, tok) in tokenize_highlight(src) {
+    for (range, tok) in tokenize_highlight_window(src, win_start, win_end, eff_window.init_state) {
         let style = st.style_for(tok);
         if !has_overlays {
             if range.start == range.end {
@@ -952,12 +1475,13 @@ fn highlight_with_theme_and_swatches(
                 background: Color32::TRANSPARENT,
                 ..Default::default()
             };
-            let leading_space = if swatch_slot_w > 0.0 && swatch_starts.binary_search(&range.start).is_ok() {
-                swatch_slot_w
-            } else {
-                0.0
-            };
-            job.append(&src[range.start..range.end], leading_space, fmt);
+            let leading_space =
+                if swatch_slot_w > 0.0 && swatch_starts.binary_search(&range.start).is_ok() {
+                    swatch_slot_w
+                } else {
+                    0.0
+                };
+            coalescer.push(range.start, range.end, leading_space, fmt);
             continue;
         }
         let mut cuts = vec![range.start, range.end];
@@ -971,7 +1495,7 @@ fn highlight_with_theme_and_swatches(
                 }
             }
         }
-        if let Some((b1, b2)) = bracket_pair {
+        if let Some((b1, b2)) = win_bracket {
             for b in [b1, b2] {
                 for p in [b.start, b.end] {
                     if p > range.start && p < range.end {
@@ -980,7 +1504,7 @@ fn highlight_with_theme_and_swatches(
                 }
             }
         }
-        for m in search_matches {
+        for (_, m) in &win_matches {
             if m.end <= range.start || m.start >= range.end {
                 continue;
             }
@@ -1001,20 +1525,25 @@ fn highlight_with_theme_and_swatches(
             for (e, s) in &spans {
                 if a >= e.start && z <= e.end && e.start != e.end {
                     sev = match (sev, *s) {
-                        (Some(runtime::DiagSeverity::Error), _) | (_, runtime::DiagSeverity::Error) => {
+                        (Some(runtime::DiagSeverity::Error), _)
+                        | (_, runtime::DiagSeverity::Error) => {
                             Some(runtime::DiagSeverity::Error)
                         }
                         _ => Some(runtime::DiagSeverity::Warning),
                     };
                 }
             }
-            let in_bracket = bracket_pair.is_some_and(|(b1, b2)| {
+            let in_bracket = win_bracket.is_some_and(|(b1, b2)| {
                 (a >= b1.start && z <= b1.end) || (a >= b2.start && z <= b2.end)
             });
             let mut match_kind: u8 = 0; // 1 = other match, 2 = active match
-            for (mi, m) in search_matches.iter().enumerate() {
+            for (mi, m) in &win_matches {
                 if a >= m.start && z <= m.end && m.start != m.end {
-                    match_kind = if active_match == Some(mi) { 2 } else { match_kind.max(1) };
+                    match_kind = if active_match == Some(*mi) {
+                        2
+                    } else {
+                        match_kind.max(1)
+                    };
                 }
             }
 
@@ -1050,10 +1579,15 @@ fn highlight_with_theme_and_swatches(
             } else {
                 0.0
             };
-            job.append(&src[a..z], leading_space, fmt);
+            coalescer.push(a, z, leading_space, fmt);
         }
     }
-    job
+
+    if win_end < src.len() {
+        coalescer.push(win_end, src.len(), 0.0, plain_fmt);
+    }
+
+    coalescer.finish()
 }
 
 /// A highlighted layout job with diagnostics, matching bracket/block highlights,
@@ -1112,6 +1646,7 @@ pub struct ScriptBuf {
     addon_checked: Option<(String, u64)>,
     completions: Vec<(String, String)>,
     autocomplete: autocomplete::State,
+    pub code_assist: code_assist::BufferState,
     active_snippet: Option<snippets::SnippetSession>,
     pub find: edit_ops::FindState,
     pub goto_line: edit_ops::GotoLineState,
@@ -1128,11 +1663,32 @@ pub struct ScriptBuf {
     pending_scroll_y: Option<f32>,
     cached_galley: Option<(u64, Arc<egui::Galley>)>,
     cached_gutter: Option<(u64, Arc<egui::Galley>)>,
+    /// Cached line-start offsets & 64-line chunk multiline lexical states for large scripts.
+    multiline_index: Option<MultilineIndex>,
+    /// Cached bracket/block match pair keyed by `(text_len, text_hash, cursor_byte)`.
+    cached_bracket_pair: Option<(
+        usize,
+        u64,
+        Option<usize>,
+        Option<(std::ops::Range<usize>, std::ops::Range<usize>)>,
+    )>,
+    /// Cached signature help keyed by `(text_len, text_hash, cursor_byte, symbols_len)`.
+    cached_sig_help: Option<(usize, u64, usize, usize, Option<analysis::SignatureHelp>)>,
+    /// Active touch long-press state `(started_at, press_origin, fired)` for word selection.
+    touch_long_press: Option<(Instant, egui::Pos2, bool)>,
+    /// Word range selected by a touch long-press, preserved across finger lift so
+    /// `TextEdit`'s `clicked()` handler does not collapse it back to a caret.
+    touch_long_press_range: Option<egui::text::CCursorRange>,
+    /// Last frame's bounding rect of the floating touch clipboard pill (for focus retention).
+    touch_clipboard_rect: Option<egui::Rect>,
+    /// Last frame's bounding rect of the top-right overlay pill (for focus retention).
+    top_right_pill_rect: Option<egui::Rect>,
 }
 
 #[derive(Default)]
 pub struct ScriptTabs {
     pub bufs: HashMap<Ref, ScriptBuf>,
+    pub code_assist: code_assist::CodeAssistManager,
     /// Lines (1-based) to put the cursor on and scroll to once the tab
     /// draws (the profiler's "Open script at line N").
     pub goto: HashMap<Ref, usize>,
@@ -1140,6 +1696,68 @@ pub struct ScriptTabs {
     pub close_requested: Option<Ref>,
     pub next_tab_requested: bool,
     pub split_requested: Option<Ref>,
+    /// Script editor that most recently held focus (used by `Edit` menu Cut/Copy/Paste/Select All
+    /// since opening the menu bar steals egui focus from the `TextEdit`).
+    pub last_focused: Option<Ref>,
+    /// Most recently rendered `(script_ref, cumulative_frame_nr)`.
+    pub last_drawn: Option<(Ref, u64)>,
+}
+
+/// Reads plain-text clipboard contents across Wayland, Android, iOS, Web, and
+/// in-app clipboard fallbacks.
+pub(crate) fn read_text_clipboard() -> Option<String> {
+    crate::wayland_dnd::read_selection_text().or_else(crate::android_bridge::clipboard_get)
+}
+
+/// Returns the character-index `CCursorRange` covering the word/token at `char_idx`,
+/// matching `egui`'s word selection rules (`alphanumeric | '_'`).
+pub(crate) fn word_char_range_at(text: &str, char_idx: usize) -> egui::text::CCursorRange {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return egui::text::CCursorRange::one(egui::text::CCursor::new(0));
+    }
+    let class = |c: char| -> u8 {
+        if c.is_alphanumeric() || c == '_' {
+            0
+        } else if c == '\n' {
+            3
+        } else if c.is_whitespace() {
+            1
+        } else {
+            2
+        }
+    };
+    let mut at = char_idx.min(chars.len() - 1);
+    if class(chars[at]) == 3 && at > 0 && class(chars[at - 1]) != 3 {
+        at -= 1;
+    }
+    let k = class(chars[at]);
+    if k >= 2 {
+        return egui::text::CCursorRange::two(
+            egui::text::CCursor::new(at),
+            egui::text::CCursor::new(at + 1),
+        );
+    }
+    let mut a = at;
+    while a > 0 && class(chars[a - 1]) == k {
+        a -= 1;
+    }
+    let mut b = at + 1;
+    while b < chars.len() && class(chars[b]) == k {
+        b += 1;
+    }
+    egui::text::CCursorRange::two(egui::text::CCursor::new(a), egui::text::CCursor::new(b))
+}
+
+#[derive(Clone, Copy)]
+enum ScriptToolbarAction {
+    Undo,
+    Redo,
+    SelectAll,
+    Copy,
+    Cut,
+    Paste,
+    FormatDocument,
 }
 
 #[derive(Clone, Copy)]
@@ -1156,6 +1774,95 @@ pub enum ScriptMobileAction<'a> {
 }
 
 impl Editor {
+    /// Returns the script that should handle top-level `Edit` menu commands
+    /// (`Cut` / `Copy` / `Paste` / `Select All` / `Undo` / `Redo`) when a script
+    /// editor is visible on screen and was the last focused surface.
+    pub fn active_script_for_edit(&self, ctx: &egui::Context) -> Option<Ref> {
+        let frame_nr = ctx.cumulative_frame_nr();
+        let (drawn_r, drawn_frame) = self.scripts.last_drawn?;
+        if frame_nr.saturating_sub(drawn_frame) > 2 {
+            return None;
+        }
+        self.game.doc.dom.get_by_ref(drawn_r)?;
+        if let Some(focused_id) = ctx.memory(|m| m.focused()) {
+            return (focused_id == egui::Id::new(("script_text", drawn_r))).then_some(drawn_r);
+        }
+        (self.scripts.last_focused == Some(drawn_r)).then_some(drawn_r)
+    }
+
+    /// Lightweight check for `action_state` (no `egui::Context` needed).
+    pub fn has_active_edit_script(&self) -> bool {
+        let Some(r) = self.scripts.last_focused else {
+            return false;
+        };
+        self.scripts.last_drawn.is_some_and(|(dr, _)| dr == r)
+            && self.game.doc.dom.get_by_ref(r).is_some()
+    }
+
+    /// Executes a clipboard / selection / local-undo action on script `r`.
+    /// Returns `true` if handled on the script editor.
+    pub fn exec_script_edit_action(&mut self, ctx: &egui::Context, r: Ref, action: &str) -> bool {
+        let touch = rustudio_core::rustudio_settings::touch_device()
+            || rustudio_core::rustudio_settings::mobile_ui();
+        match action {
+            "copy" => {
+                if let Some(txt) = self.script_mobile_action(ctx, r, ScriptMobileAction::Copy) {
+                    if touch {
+                        crate::android_bridge::haptic(crate::android_bridge::HapticKind::Click);
+                    }
+                    crate::android_bridge::clipboard_set(&txt);
+                    ctx.copy_text(txt);
+                }
+                true
+            }
+            "cut" => {
+                if let Some(txt) = self.script_mobile_action(ctx, r, ScriptMobileAction::Cut) {
+                    if touch {
+                        crate::android_bridge::haptic(crate::android_bridge::HapticKind::Click);
+                    }
+                    crate::android_bridge::clipboard_set(&txt);
+                    ctx.copy_text(txt);
+                }
+                true
+            }
+            "paste" => {
+                if let Some(clip) = read_text_clipboard() {
+                    if !clip.is_empty() {
+                        if touch {
+                            crate::android_bridge::haptic(crate::android_bridge::HapticKind::Click);
+                        }
+                        self.script_mobile_action(ctx, r, ScriptMobileAction::Insert(&clip));
+                    }
+                }
+                true
+            }
+            "select_all" => {
+                if touch {
+                    crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
+                }
+                self.script_mobile_action(ctx, r, ScriptMobileAction::SelectAll);
+                true
+            }
+            "undo" => {
+                if self.script_undo_redo_state(ctx, r).0 {
+                    self.script_mobile_action(ctx, r, ScriptMobileAction::Undo);
+                    true
+                } else {
+                    false
+                }
+            }
+            "redo" => {
+                if self.script_undo_redo_state(ctx, r).1 {
+                    self.script_mobile_action(ctx, r, ScriptMobileAction::Redo);
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// Returns `(can_undo, can_redo)` for the given script's local text undo stack
     /// (completely isolated from the global scene/document undo stack).
     pub fn script_undo_redo_state(&self, ctx: &egui::Context, r: Ref) -> (bool, bool) {
@@ -1204,6 +1911,7 @@ impl Editor {
             addon_checked: None,
             completions: Vec::new(),
             autocomplete: autocomplete::State::default(),
+            code_assist: code_assist::BufferState::default(),
             active_snippet: None,
             find: edit_ops::FindState::default(),
             goto_line: edit_ops::GotoLineState::default(),
@@ -1220,6 +1928,13 @@ impl Editor {
             pending_scroll_y: None,
             cached_galley: None,
             cached_gutter: None,
+            multiline_index: None,
+            cached_bracket_pair: None,
+            cached_sig_help: None,
+            touch_long_press: None,
+            touch_long_press_range: None,
+            touch_clipboard_rect: None,
+            top_right_pill_rect: None,
         });
         let chars: Vec<char> = buf.text.chars().collect();
         let len = chars.len();
@@ -1245,22 +1960,27 @@ impl Editor {
                     undoer.redo(&current).cloned()
                 };
                 if let Some((next_range, next_text)) = next_state {
-                    buf.text = next_text.clone();
-                    buf.edited = Instant::now();
-                    buf.checked = None;
-                    buf.autocomplete.dismiss();
-                    st.cursor.set_char_range(Some(next_range));
-                    st.set_undoer(undoer);
-                    st.store(ctx, editor_id);
-                    ctx.memory_mut(|m| m.request_focus(editor_id));
-                    if let Some(c) = crate::plugin_host::script_docs::diff(&before, &next_text) {
-                        crate::plugin_host::script_docs::changed(r, vec![c]);
+                    if next_text != before {
+                        buf.text = next_text.clone();
+                        buf.edited = Instant::now();
+                        buf.checked = None;
+                        buf.autocomplete.dismiss();
+                        buf.code_assist.clear_all();
+                        st.cursor.set_char_range(Some(next_range));
+                        st.set_undoer(undoer);
+                        st.store(ctx, editor_id);
+                        ctx.memory_mut(|m| m.request_focus(editor_id));
+                        if let Some(c) = crate::plugin_host::script_docs::diff(&before, &next_text) {
+                            crate::plugin_host::script_docs::changed(r, vec![c]);
+                        }
+                        self.game.doc.set_props(
+                            "Edit script",
+                            vec![(r, rbx_dom_weak::ustr("Source"), Variant::String(next_text))],
+                            Some(format!("source:{r:?}")),
+                        );
+                    } else {
+                        ctx.memory_mut(|m| m.request_focus(editor_id));
                     }
-                    self.game.doc.set_props(
-                        "Edit script",
-                        vec![(r, rbx_dom_weak::ustr("Source"), Variant::String(next_text))],
-                        Some(format!("source:{r:?}")),
-                    );
                 } else {
                     ctx.memory_mut(|m| m.request_focus(editor_id));
                 }
@@ -1378,6 +2098,18 @@ impl Editor {
         let follow_live_source = self.live_script_has_draft(r) == Some(false);
         let base_source = self.live_script_base_source(r);
         let dom_rev = self.game.doc.journal_end() as u64;
+        let ca_cfg = code_assist::Cfg::from_settings();
+        self.scripts.code_assist.ensure_worker(
+            self.game.account.active_id(),
+            self.game.account.shared_client(),
+            ca_cfg.enabled,
+            ui.ctx(),
+        );
+        let ca_logs = self.scripts.code_assist.poll_events(&mut self.scripts.bufs);
+        for msg in ca_logs {
+            self.warn(msg);
+        }
+        let ca_signed_in = self.scripts.code_assist.is_signed_in();
         // A tab on screen is an open ScriptEditorService document.
         if !crate::plugin_host::script_docs::is_open(r) {
             crate::plugin_host::script_docs::open(r, None, true);
@@ -1398,6 +2130,7 @@ impl Editor {
             addon_checked: None,
             completions: Vec::new(),
             autocomplete: autocomplete::State::default(),
+            code_assist: code_assist::BufferState::default(),
             active_snippet: None,
             find: edit_ops::FindState::default(),
             goto_line: edit_ops::GotoLineState::default(),
@@ -1414,6 +2147,13 @@ impl Editor {
             pending_scroll_y: None,
             cached_galley: None,
             cached_gutter: None,
+            multiline_index: None,
+            cached_bracket_pair: None,
+            cached_sig_help: None,
+            touch_long_press: None,
+            touch_long_press_range: None,
+            touch_clipboard_rect: None,
+            top_right_pill_rect: None,
         });
         let editor_id = egui::Id::new(("script_text", r));
         let mut goto = self.scripts.goto.get(&r).copied();
@@ -1425,6 +2165,7 @@ impl Editor {
             buf.text = source.clone();
             buf.checked = None;
             buf.autocomplete.dismiss();
+            buf.code_assist.clear_all();
             buf.active_snippet = None;
             buf.color_picker = None;
         }
@@ -1876,6 +2617,8 @@ impl Editor {
                 .or_insert(d.severity);
         }
         let mut changed = addon_key_changed;
+        let pre_ca_text = buf.text.clone();
+        let mut ca_footer_trigger = false;
 
         // Normalize mobile OS smart punctuation (iOS curly quotes “” / ‘’ and
         // double-hyphen em-dash —) into plain ASCII Luau punctuation before
@@ -1929,6 +2672,27 @@ impl Editor {
             false
         };
 
+        // 1.6 Roblox Studio Code Assist shortcuts (`Alt+\` invoke, `Tab` accept, `Esc` dismiss).
+        // Runs after standard autocomplete & snippets so autocomplete retains Tab priority when open.
+        let ca_action = if focused && !snippet_navigated {
+            code_assist::handle_keys(
+                ui.ctx(),
+                editor_id,
+                &mut buf.text,
+                &mut buf.code_assist,
+                &ca_cfg,
+                buf.autocomplete.open,
+                buf.active_snippet.is_some(),
+            )
+        } else {
+            code_assist::KeyAction::None
+        };
+        if ca_action == code_assist::KeyAction::Accepted {
+            changed = true;
+            buf.edited = Instant::now();
+            buf.autocomplete.dismiss();
+        }
+
         // 2. Daily editing shortcuts (matched dynamically against shortcuts.script_editor_bindings())
         let shortcut = if focused {
             edit_ops::handle_shortcuts(ui.ctx(), editor_id, &mut buf.text, file_indent, &script_bindings)
@@ -1968,7 +2732,7 @@ impl Editor {
             buf.goto_line.input.clear();
         }
         let f12_goto = shortcut.goto_definition;
-        let req_format_document = shortcut.format_document;
+        let mut req_format_document = shortcut.format_document;
         let req_close_tab = shortcut.close_tab;
         let req_next_tab = shortcut.next_tab;
 
@@ -1993,6 +2757,8 @@ impl Editor {
         } else {
             Some(buf.find.current % search_matches.len())
         };
+        let pre_text_len = buf.text.len();
+        let pre_text_hash = hash_str_u64(&buf.text);
         let pre_cursor_byte = egui::TextEdit::load_state(ui.ctx(), editor_id)
             .and_then(|st| st.cursor.char_range())
             .map(|cr| {
@@ -2001,12 +2767,48 @@ impl Editor {
                     .nth(cr.primary.index.0)
                     .map_or(buf.text.len(), |(idx, _)| idx)
             });
-        let bracket_pair = pre_cursor_byte.and_then(|cb| decor::matching_pair(&buf.text, cb));
+        let bracket_pair = if let Some((len, hash, cb, ref cached)) = buf.cached_bracket_pair {
+            if len == pre_text_len && hash == pre_text_hash && cb == pre_cursor_byte {
+                cached.clone()
+            } else {
+                let computed = pre_cursor_byte.and_then(|pos| {
+                    cursor_could_match_pair(&buf.text, pos)
+                        .then(|| decor::matching_pair(&buf.text, pos))
+                        .flatten()
+                });
+                buf.cached_bracket_pair =
+                    Some((pre_text_len, pre_text_hash, pre_cursor_byte, computed.clone()));
+                computed
+            }
+        } else {
+            let computed = pre_cursor_byte.and_then(|pos| {
+                cursor_could_match_pair(&buf.text, pos)
+                    .then(|| decor::matching_pair(&buf.text, pos))
+                    .flatten()
+            });
+            buf.cached_bracket_pair =
+                Some((pre_text_len, pre_text_hash, pre_cursor_byte, computed.clone()));
+            computed
+        };
 
         // ----------------------------------------- Code Canvas + Overview Ruler + Bottom Problems Drawer + Status Footer
         let mobile = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
-        let touch_scroll_mode = mobile && !self.mobile_ui.script_touch_select;
-        let full_avail = ui.available_rect_before_wrap();
+        let touch_editor = mobile || rustudio_core::rustudio_settings::touch_device();
+        let touch_scroll_mode = touch_editor && !self.mobile_ui.script_touch_select;
+        let desktop_touch_chrome = touch_editor && !rustudio_core::rustudio_settings::mobile_ui();
+        let zoom = ui.ctx().zoom_factor().max(0.5);
+        let ime_h_raw = crate::android_bridge::ime_height_dp(ui.ctx().pixels_per_point());
+        let ime_h = ime_h_raw / zoom;
+        let screen_rect = ui.ctx().content_rect();
+        let ime_visible_bottom = if ime_h > 0.0 {
+            (screen_rect.bottom() - ime_h - 4.0).max(screen_rect.top() + 56.0)
+        } else {
+            screen_rect.bottom()
+        };
+        let mut full_avail = ui.available_rect_before_wrap();
+        if ime_h > 0.0 {
+            full_avail.max.y = full_avail.max.y.min(ime_visible_bottom).max(full_avail.min.y + 40.0);
+        }
         let compact_mobile = mobile && full_avail.height() < 180.0;
         let footer_h = if compact_mobile { 0.0 } else { 22.0 };
         let problems_h = if !compact_mobile && buf.show_diags && !all_diags.is_empty() {
@@ -2049,13 +2851,30 @@ impl Editor {
         }
 
         let mut caret_rect: Option<egui::Rect> = None;
+        let mut galley_pos: Option<egui::Pos2> = None;
         let mut scroll_clip: Option<egui::Rect> = None;
+        let mut sel_bounds: Option<egui::Rect> = None;
+        let mut has_selection = false;
+        let mut script_had_focus = focused;
+        let mut pending_toolbar_action: Option<ScriptToolbarAction> = None;
         let mut hover_card_data: Option<(egui::Pos2, Option<analysis::HoverInfo>, Vec<runtime::ScriptDiag>)> = None;
         let mut addon_hover_query: Option<(egui::Pos2, usize, usize, usize, String)> = None;
         let mut clicked_color_swatch: Option<(usize, egui::Rect)> = None;
         let swatch_size = color_swatches::swatch_size_for_row(row_h);
         let swatch_slot_w = color_swatches::swatch_slot_width(swatch_size);
         let frame_nr = ui.ctx().cumulative_frame_nr();
+        let (local_can_undo, local_can_redo) = egui::TextEdit::load_state(ui.ctx(), editor_id)
+            .map(|st| {
+                let len = buf.text.chars().count();
+                let cr = st
+                    .cursor
+                    .char_range()
+                    .unwrap_or_else(|| egui::text::CCursorRange::one(egui::text::CCursor::new(len)));
+                let cur = (cr, buf.text.clone());
+                let u = st.undoer();
+                (u.has_undo(&cur), u.has_redo(&cur))
+            })
+            .unwrap_or((false, false));
 
         let mut code_ui = ui.new_child(egui::UiBuilder::new().max_rect(code_rect));
         // Hide ScrollArea's duplicate native vertical bar; the unified right-edge
@@ -2066,9 +2885,10 @@ impl Editor {
             .id_salt(("script_scroll", r));
         if touch_scroll_mode {
             scroll_area = scroll_area.scroll_source(egui::scroll_area::ScrollSource::ALL);
-        } else if mobile {
+        } else if touch_editor {
             scroll_area = scroll_area.scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR);
         }
+        let active_scroll_y = buf.pending_scroll_y.unwrap_or(buf.last_scroll_y);
         if let Some(sy) = buf.pending_scroll_y.take() {
             scroll_area = scroll_area.vertical_scroll_offset(sy);
         }
@@ -2169,16 +2989,24 @@ impl Editor {
                         }
                     }
 
-                    let plain_large = should_plain_highlight(&buf.text);
-                    if plain_large {
+                    let is_large_script = buf.text.len() > LARGE_SCRIPT_HIGHLIGHT_BYTES;
+                    if is_large_script {
                         buf.color_swatches.clear();
                         buf.color_swatches_for = None;
-                    } else if buf.color_swatches_for.as_deref() != Some(buf.text.as_str()) {
-                        buf.color_swatches = color_swatches::find_swatches(&buf.text);
-                        buf.color_swatches_for = Some(buf.text.clone());
+                        let needs_index = buf.multiline_index.as_ref().is_none_or(|idx| {
+                            idx.text_len != pre_text_len || idx.text_hash != pre_text_hash
+                        });
+                        if needs_index {
+                            buf.multiline_index =
+                                Some(MultilineIndex::build(&buf.text, pre_text_hash));
+                        }
+                    } else {
+                        buf.multiline_index = None;
+                        if buf.color_swatches_for.as_deref() != Some(buf.text.as_str()) {
+                            buf.color_swatches = color_swatches::find_swatches(&buf.text);
+                            buf.color_swatches_for = Some(buf.text.clone());
+                        }
                     }
-                    let pre_text_len = buf.text.len();
-                    let pre_text_hash = hash_str_u64(&buf.text);
                     let pre_swatch_starts: Vec<usize> =
                         buf.color_swatches.iter().map(|s| s.range.start).collect();
                     let pre_edit_text = if buf.active_snippet.is_some() {
@@ -2219,6 +3047,8 @@ impl Editor {
                         h.finish()
                     };
                     let mut cached_galley = buf.cached_galley.take();
+                    let mut multiline_index = buf.multiline_index.take();
+                    let viewport_h_for_window = code_rect.height();
                     let mut layouter = |ui: &egui::Ui,
                                         text: &dyn egui::TextBuffer,
                                         wrap_w: f32|
@@ -2226,14 +3056,34 @@ impl Editor {
                         let s = text.as_str();
                         let s_hash = hash_str_u64(s);
                         let same_as_pre = s.len() == pre_text_len && s_hash == pre_text_hash;
+                        let s_large = s.len() > LARGE_SCRIPT_HIGHLIGHT_BYTES;
                         let dynamic_starts;
-                        let starts: &[usize] = if same_as_pre {
-                            &pre_swatch_starts
-                        } else if should_plain_highlight(s) {
+                        let starts: &[usize] = if s_large {
                             &[]
+                        } else if same_as_pre {
+                            &pre_swatch_starts
                         } else {
                             dynamic_starts = color_swatches::find_swatch_starts(s);
                             &dynamic_starts
+                        };
+                        let win_opt: Option<HighlightWindow> = if s_large {
+                            let idx = match multiline_index.as_ref() {
+                                Some(idx) if idx.text_len == s.len() && idx.text_hash == s_hash => {
+                                    idx
+                                }
+                                _ => {
+                                    multiline_index = Some(MultilineIndex::build(s, s_hash));
+                                    multiline_index.as_ref().unwrap()
+                                }
+                            };
+                            Some(idx.window_for_viewport(
+                                s.len(),
+                                active_scroll_y,
+                                viewport_h_for_window,
+                                row_h,
+                            ))
+                        } else {
+                            None
                         };
                         let key = {
                             use std::hash::{Hash, Hasher};
@@ -2244,6 +3094,9 @@ impl Editor {
                             if wrap {
                                 wrap_w.to_bits().hash(&mut h);
                             }
+                            if let Some(w) = win_opt {
+                                (w.start_line, w.end_line).hash(&mut h);
+                            }
                             starts.hash(&mut h);
                             h.finish()
                         };
@@ -2252,7 +3105,12 @@ impl Editor {
                                 return Arc::clone(g);
                             }
                         }
-                        let mut job = highlight_with_theme_and_swatches(
+                        let pre_starts_slice = if s_large {
+                            multiline_index.as_ref().map(|idx| idx.line_starts.as_slice())
+                        } else {
+                            None
+                        };
+                        let mut job = highlight_with_theme_and_swatches_windowed(
                             s,
                             &all_diags,
                             bracket_pair.as_ref(),
@@ -2262,6 +3120,8 @@ impl Editor {
                             swatch_slot_w,
                             font.clone(),
                             &script_theme,
+                            win_opt,
+                            pre_starts_slice,
                         );
                         if wrap {
                             job.wrap.max_width = wrap_w;
@@ -2277,16 +3137,160 @@ impl Editor {
                         .desired_width(f32::INFINITY)
                         .desired_rows(lines.max(24))
                         .lock_focus(true)
-                        .drag_to_select(if mobile { Some(self.mobile_ui.script_touch_select) } else { None })
+                        .drag_to_select(if touch_editor { Some(self.mobile_ui.script_touch_select) } else { None })
                         .layouter(&mut layouter)
                         .show(ui);
                     buf.cached_galley = cached_galley;
+                    buf.multiline_index = multiline_index;
                     let resp = out.response.response;
-                    // While mobile Text Select mode is active, suppress IME output so
-                    // dragging to highlight code never pops up the soft keyboard mid-selection.
-                    if mobile && self.mobile_ui.script_touch_select {
+                    let mut effective_cursor_range = out.cursor_range;
+                    if resp.has_focus() || resp.clicked() || resp.secondary_clicked() {
+                        script_had_focus = true;
+                    }
+
+                    // Touch long-press word select in scroll mode: holding stationary for
+                    // 0.42s selects the word under the finger (and preserves that selection
+                    // on finger lift) so Android/iOS users can highlight & copy without even
+                    // switching to Text Select mode first.
+                    let mut long_press_suppress_ime = false;
+                    if touch_scroll_mode && buf.color_picker.is_none() && !buf.autocomplete.open {
+                        let (primary_down, press_origin, cur_pos) = ui.input(|i| {
+                            (
+                                i.pointer.primary_down(),
+                                i.pointer.press_origin(),
+                                i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+                            )
+                        });
+                        let on_overlay = |p: egui::Pos2| {
+                            buf.touch_clipboard_rect.is_some_and(|r| r.contains(p))
+                                || buf.top_right_pill_rect.is_some_and(|r| r.contains(p))
+                        };
+                        let in_code = primary_down
+                            && press_origin.is_some_and(|o| {
+                                code_rect.contains(o)
+                                    && !on_overlay(o)
+                                    && ui.ctx().layer_id_at(o) == Some(ui.layer_id())
+                            });
+                        if in_code {
+                            match buf.touch_long_press {
+                                Some((started, origin, false)) => {
+                                    if cur_pos.is_some_and(|p| p.distance(origin) > 10.0) {
+                                        buf.touch_long_press = None;
+                                    } else if started.elapsed().as_secs_f32() >= 0.42 {
+                                        let ccursor = out.galley.cursor_from_pos(origin - out.galley_pos);
+                                        let word_range = word_char_range_at(&buf.text, ccursor.index.0);
+                                        if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), editor_id) {
+                                            st.cursor.set_char_range(Some(word_range));
+                                            st.store(ui.ctx(), editor_id);
+                                        }
+                                        effective_cursor_range = Some(word_range);
+                                        buf.touch_long_press = Some((started, origin, true));
+                                        buf.touch_long_press_range = Some(word_range);
+                                        ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                                        script_had_focus = true;
+                                        long_press_suppress_ime = true;
+                                        crate::android_bridge::haptic(crate::android_bridge::HapticKind::Click);
+                                        ui.ctx().request_repaint();
+                                    } else {
+                                        ui.ctx().request_repaint_after(Duration::from_millis(40));
+                                    }
+                                }
+                                Some((_, _, true)) => {
+                                    if let Some(keep) = buf.touch_long_press_range {
+                                        if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), editor_id) {
+                                            st.cursor.set_char_range(Some(keep));
+                                            st.store(ui.ctx(), editor_id);
+                                        }
+                                        effective_cursor_range = Some(keep);
+                                    }
+                                    long_press_suppress_ime = true;
+                                }
+                                None => {
+                                    if let Some(origin) = press_origin {
+                                        buf.touch_long_press = Some((Instant::now(), origin, false));
+                                        ui.ctx().request_repaint_after(Duration::from_millis(45));
+                                    }
+                                }
+                            }
+                        } else {
+                            buf.touch_long_press = None;
+                            if let Some(keep) = buf.touch_long_press_range.take() {
+                                // Restore the long-pressed word selection after `TextEdit`'s
+                                // release `clicked()` collapses it back to a single caret.
+                                if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), editor_id) {
+                                    st.cursor.set_char_range(Some(keep));
+                                    st.store(ui.ctx(), editor_id);
+                                }
+                                effective_cursor_range = Some(keep);
+                                ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                                script_had_focus = true;
+                                long_press_suppress_ime = true;
+                            }
+                        }
+                    } else {
+                        buf.touch_long_press = None;
+                        buf.touch_long_press_range = None;
+                    }
+
+                    // While touch Text Select mode or a touch long-press selection is active,
+                    // suppress IME output so highlighting code never pops up the soft keyboard.
+                    if (touch_editor && self.mobile_ui.script_touch_select) || long_press_suppress_ime {
                         ui.ctx().output_mut(|o| o.ime = None);
                     }
+
+                    if let Some(cr) = effective_cursor_range {
+                        let lo = cr.primary.index.0.min(cr.secondary.index.0);
+                        let hi = cr.primary.index.0.max(cr.secondary.index.0);
+                        if lo < hi {
+                            has_selection = true;
+                            let p_lo = out
+                                .galley
+                                .pos_from_cursor(egui::text::CCursor::new(lo))
+                                .translate(out.galley_pos.to_vec2());
+                            let p_hi = out
+                                .galley
+                                .pos_from_cursor(egui::text::CCursor::new(hi))
+                                .translate(out.galley_pos.to_vec2());
+                            sel_bounds = Some(p_lo.union(p_hi));
+                        }
+                    }
+
+                    // Desktop / mouse right-click context menu for Cut / Copy / Paste / Select All.
+                    resp.context_menu(|ui| {
+                        ui.set_min_width(150.0);
+                        let can_paste = read_text_clipboard().is_some();
+                        if ui.add_enabled(has_selection, egui::Button::new("Cut")).clicked() {
+                            pending_toolbar_action = Some(ScriptToolbarAction::Cut);
+                            ui.close();
+                        }
+                        if ui.add_enabled(has_selection, egui::Button::new("Copy")).clicked() {
+                            pending_toolbar_action = Some(ScriptToolbarAction::Copy);
+                            ui.close();
+                        }
+                        if ui.add_enabled(can_paste, egui::Button::new("Paste")).clicked() {
+                            pending_toolbar_action = Some(ScriptToolbarAction::Paste);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Select All").clicked() {
+                            pending_toolbar_action = Some(ScriptToolbarAction::SelectAll);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.add_enabled(local_can_undo, egui::Button::new("Undo")).clicked() {
+                            pending_toolbar_action = Some(ScriptToolbarAction::Undo);
+                            ui.close();
+                        }
+                        if ui.add_enabled(local_can_redo, egui::Button::new("Redo")).clicked() {
+                            pending_toolbar_action = Some(ScriptToolbarAction::Redo);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Format Document").clicked() {
+                            pending_toolbar_action = Some(ScriptToolbarAction::FormatDocument);
+                            ui.close();
+                        }
+                    });
 
                     // Paint subtle active-line tint + vertical indent guides aligned to exact galley metrics.
                     let guide_rect = egui::Rect::from_min_max(
@@ -2419,7 +3423,10 @@ impl Editor {
                     }
 
                     // Inline clickable Color3 swatches aligned directly inside each call's galley slot.
-                    if buf.color_swatches_for.as_deref() != Some(buf.text.as_str()) {
+                    if buf.text.len() > LARGE_SCRIPT_HIGHLIGHT_BYTES {
+                        buf.color_swatches.clear();
+                        buf.color_swatches_for = None;
+                    } else if buf.color_swatches_for.as_deref() != Some(buf.text.as_str()) {
                         buf.color_swatches = color_swatches::find_swatches(&buf.text);
                         buf.color_swatches_for = Some(buf.text.clone());
                     }
@@ -2552,6 +3559,7 @@ impl Editor {
                     if let Some(c) = out.cursor_range {
                         let at = out.galley.pos_from_cursor(c.primary).translate(out.galley_pos.to_vec2());
                         caret_rect = Some(at);
+                        galley_pos = Some(out.galley_pos);
                         let keep_caret_visible = resp.changed()
                             || resp.gained_focus()
                             || indented
@@ -2559,10 +3567,11 @@ impl Editor {
                             || addon_key_changed
                             || addon_key_moved_cursor
                             || ac_action == autocomplete::KeyAction::Accepted
+                            || ca_action == code_assist::KeyAction::Accepted
                             || viewport_resized;
                         if keep_caret_visible {
                             let pad = egui::vec2(28.0, row_h * 0.75);
-                            let align = if viewport_resized || (mobile && resp.gained_focus()) {
+                            let align = if viewport_resized {
                                 Some(egui::Align::Center)
                             } else {
                                 None
@@ -2675,11 +3684,12 @@ impl Editor {
             }
         }
 
-        // Floating Top-Right Overlay Pill (diagnostic counts + search + global find, NO duplicate title!)
+        // Floating Top-Right Overlay Pill (diagnostic counts + search + global find + touch select toggle)
         // Hide while typing in a tiny landscape mobile viewport so code stays completely unobstructed.
+        buf.top_right_pill_rect = None;
         if !(compact_mobile && code_rect.height() < 120.0) {
         let overlay_anchor = egui::pos2((code_rect.max.x - 18.0).max(code_rect.min.x + 80.0), code_rect.min.y + 8.0);
-        egui::Area::new(egui::Id::new(("script_top_right_overlay", r)))
+        let pill_out = egui::Area::new(egui::Id::new(("script_top_right_overlay", r)))
             .order(egui::Order::Foreground)
             .pivot(egui::Align2::RIGHT_TOP)
             .fixed_pos(overlay_anchor)
@@ -2750,20 +3760,127 @@ impl Editor {
                                 Stroke::new(1.0, theme::divider()),
                             );
 
-                            let find_tip = if mobile { "Find & Replace" } else { "Find & Replace (Ctrl+F / Ctrl+H)" };
+                            if desktop_touch_chrome {
+                                let sel_tip = if self.mobile_ui.script_touch_select {
+                                    "Text Select Mode (On — drag to highlight)"
+                                } else {
+                                    "Text Select Mode (Off — tap to drag-select text)"
+                                };
+                                if decor::crisp_icon_btn(ui, "cursor-text", self.mobile_ui.script_touch_select, sel_tip) {
+                                    crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
+                                    self.mobile_ui.script_touch_select = !self.mobile_ui.script_touch_select;
+                                    if self.mobile_ui.script_touch_select {
+                                        crate::android_bridge::hide_keyboard_now();
+                                        ui.ctx().output_mut(|o| o.ime = None);
+                                    }
+                                    ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                                    script_had_focus = true;
+                                }
+                            }
+
+                            let find_tip = if touch_editor { "Find & Replace" } else { "Find & Replace (Ctrl+F / Ctrl+H)" };
                             if decor::crisp_icon_btn(ui, "search", buf.find.open, find_tip) {
                                 buf.find.open = !buf.find.open;
                                 if buf.find.open {
                                     buf.find.focus_query = true;
                                 }
                             }
-                            let gfind_tip = if mobile { "Find in All Scripts" } else { "Find in All Scripts (Ctrl+Shift+F)" };
+                            let gfind_tip = if touch_editor { "Find in All Scripts" } else { "Find in All Scripts (Ctrl+Shift+F)" };
                             if decor::crisp_icon_btn(ui, "file-search", false, gfind_tip) {
                                 open_global_find = true;
                             }
                         });
                     });
             });
+        buf.top_right_pill_rect = Some(pill_out.response.rect);
+        }
+
+        // Floating Touch Selection & Clipboard Bar in Desktop UI on touch devices
+        // (tablets / desktop-mode phones don't have the Mobile Drawer script toolbar).
+        buf.touch_clipboard_rect = None;
+        let show_touch_clipboard = desktop_touch_chrome
+            && (has_selection || self.mobile_ui.script_touch_select)
+            && buf.color_picker.is_none()
+            && !buf.autocomplete.open
+            && code_rect.height() >= 72.0;
+        if show_touch_clipboard {
+            let (bar_pos, bar_pivot) = if let Some(sb) = sel_bounds {
+                let cx = sb.center().x.clamp(code_rect.min.x + 110.0, (code_rect.max.x - 110.0).max(code_rect.min.x + 110.0));
+                if sb.min.y - 38.0 >= code_rect.min.y + 34.0 {
+                    (egui::pos2(cx, (sb.min.y - 8.0).min(code_rect.max.y - 10.0)), egui::Align2::CENTER_BOTTOM)
+                } else {
+                    (egui::pos2(cx, (sb.max.y + 8.0).clamp(code_rect.min.y + 38.0, code_rect.max.y - 38.0)), egui::Align2::CENTER_TOP)
+                }
+            } else {
+                (egui::pos2(code_rect.center().x, code_rect.max.y - 10.0), egui::Align2::CENTER_BOTTOM)
+            };
+            let bar_out = egui::Area::new(egui::Id::new(("script_touch_clipboard_bar", r)))
+                .order(egui::Order::Foreground)
+                .pivot(bar_pivot)
+                .fixed_pos(bar_pos)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(
+                            theme::panel().r(),
+                            theme::panel().g(),
+                            theme::panel().b(),
+                            244,
+                        ))
+                        .stroke(Stroke::new(1.0, theme::divider()))
+                        .corner_radius(8.0)
+                        .shadow(egui::epaint::Shadow {
+                            offset: [0, 4],
+                            blur: 14,
+                            spread: 0,
+                            color: Color32::from_black_alpha(120),
+                        })
+                        .inner_margin(egui::Margin::symmetric(6, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let mut pill_btn = |ui: &mut egui::Ui, label: &str, primary: bool| -> bool {
+                                    let fill = if primary {
+                                        theme::accent()
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 18)
+                                    };
+                                    let fg = if primary { Color32::WHITE } else { theme::text() };
+                                    let resp = ui.add(
+                                        egui::Button::new(RichText::new(label).size(12.0).color(fg).strong())
+                                            .fill(fill)
+                                            .corner_radius(5.0)
+                                            .min_size(egui::vec2(0.0, 24.0)),
+                                    );
+                                    if resp.is_pointer_button_down_on() || resp.clicked() {
+                                        ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                                        script_had_focus = true;
+                                    }
+                                    resp.clicked()
+                                };
+                                if has_selection {
+                                    if pill_btn(ui, "Copy", true) {
+                                        pending_toolbar_action = Some(ScriptToolbarAction::Copy);
+                                    }
+                                    if pill_btn(ui, "Cut", false) {
+                                        pending_toolbar_action = Some(ScriptToolbarAction::Cut);
+                                    }
+                                }
+                                if pill_btn(ui, "Paste", false) {
+                                    pending_toolbar_action = Some(ScriptToolbarAction::Paste);
+                                }
+                                if pill_btn(ui, "All", false) {
+                                    pending_toolbar_action = Some(ScriptToolbarAction::SelectAll);
+                                }
+                                if self.mobile_ui.script_touch_select {
+                                    if pill_btn(ui, "Done", false) {
+                                        crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
+                                        self.mobile_ui.script_touch_select = false;
+                                    }
+                                }
+                            });
+                        });
+                });
+            buf.touch_clipboard_rect = Some(bar_out.response.rect);
         }
 
         // Collapsible Bottom Problems Drawer (above status footer — never shifts the top of code!)
@@ -2919,6 +4036,40 @@ impl Editor {
                         .size(11.0)
                         .color(theme::text_dim()),
                     );
+                    if ca_cfg.enabled && footer_rect.width() >= 360.0 {
+                        ui.label(RichText::new("·").size(11.0).color(theme::text_dim()));
+                        let (ca_label, ca_color) = if buf.code_assist.in_flight.is_some() {
+                            ("Code Assist…".to_string(), theme::select())
+                        } else if buf.code_assist.has_ghost_text() {
+                            ("Code Assist (Tab)".to_string(), theme::select())
+                        } else if let Some((msg, at)) = &buf.code_assist.last_status_msg {
+                            if at.elapsed() < Duration::from_secs(4) {
+                                (format!("Code Assist: {msg}"), theme::text_dim())
+                            } else {
+                                ("Code Assist".to_string(), theme::text_dim())
+                            }
+                        } else if ca_signed_in {
+                            ("Code Assist".to_string(), theme::text_dim())
+                        } else {
+                            ("Code Assist (Sign in)".to_string(), theme::text_dim().gamma_multiply(0.65))
+                        };
+                        let hover = if ca_signed_in {
+                            "Roblox Code Assist — click or press Alt+\\ to request an inline suggestion (Tab to accept)"
+                        } else {
+                            "Sign in to Roblox to enable Code Assist inline suggestions"
+                        };
+                        let ca_btn = ui
+                            .add(
+                                egui::Button::new(RichText::new(ca_label).size(11.0).color(ca_color))
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(3.0),
+                            )
+                            .on_hover_text(hover);
+                        if ca_btn.clicked() && ca_signed_in {
+                            ca_footer_trigger = true;
+                        }
+                    }
                 });
             });
         }
@@ -3085,8 +4236,30 @@ impl Editor {
         // Skip on tiny compact mobile typing viewports so it never covers the visible code lines.
         if focused && !buf.autocomplete.open && !(compact_mobile && code_rect.height() < 120.0) {
             if let (Some(cb), Some(cr)) = (cursor_byte, caret_rect) {
-                if let Some(sig) = analysis::signature_help_at(&buf.text, cb, &buf.analysis) {
-                    decor::paint_signature_popup(ui.ctx(), cr, &sig);
+                let text_len = buf.text.len();
+                let text_hash = hash_str_u64(&buf.text);
+                let syms_len = buf.analysis.symbols.len();
+                let sig = match buf.cached_sig_help.as_ref() {
+                    Some((l, h, c, s, cached))
+                        if *l == text_len && *h == text_hash && *c == cb && *s == syms_len =>
+                    {
+                        cached.clone()
+                    }
+                    _ => {
+                        let computed = analysis::signature_help_at(&buf.text, cb, &buf.analysis);
+                        buf.cached_sig_help =
+                            Some((text_len, text_hash, cb, syms_len, computed.clone()));
+                        computed
+                    }
+                };
+                if let Some(sig) = sig {
+                    let mut sig_cr = cr;
+                    if ime_h > 0.0 && sig_cr.min.y > ime_visible_bottom - 4.0 {
+                        let h = sig_cr.height();
+                        sig_cr.min.y = (ime_visible_bottom - 4.0).max(screen_rect.top() + 34.0);
+                        sig_cr.max.y = sig_cr.min.y + h;
+                    }
+                    decor::paint_signature_popup(ui.ctx(), sig_cr, &sig);
                 }
             }
         }
@@ -3119,7 +4292,62 @@ impl Editor {
             st.store(ui.ctx(), editor_id);
         }
 
+        let clip_rect_for_focus = buf.touch_clipboard_rect;
+        let top_pill_rect_for_focus = buf.top_right_pill_rect;
+        let ca_tooltip_rect_for_focus = buf.code_assist.tooltip_rect;
         let manual_trigger = ac_action == autocomplete::KeyAction::ManualTrigger;
+
+        // Track active script editor for `Edit` menu routing & preserve focus when
+        // interacting with the floating touch clipboard bar or top-right overlay pill.
+        self.scripts.last_drawn = Some((r, frame_nr));
+        if script_had_focus {
+            self.scripts.last_focused = Some(r);
+        }
+        if !ui.ctx().memory(|m| m.has_focus(editor_id)) {
+            let ptr_in_script_overlay = ui.ctx().input(|i| {
+                i.pointer.interact_pos().is_some_and(|p| {
+                    clip_rect_for_focus.is_some_and(|cr| cr.contains(p))
+                        || top_pill_rect_for_focus.is_some_and(|pr| pr.contains(p))
+                        || ca_tooltip_rect_for_focus.is_some_and(|tr| tr.contains(p))
+                })
+            });
+            if ptr_in_script_overlay {
+                ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                self.scripts.last_focused = Some(r);
+                if self.mobile_ui.script_touch_select || has_selection {
+                    ui.ctx().output_mut(|o| o.ime = None);
+                }
+            }
+        }
+
+        if let Some(act) = pending_toolbar_action {
+            match act {
+                ScriptToolbarAction::Copy => {
+                    self.exec_script_edit_action(ui.ctx(), r, "copy");
+                }
+                ScriptToolbarAction::Cut => {
+                    self.exec_script_edit_action(ui.ctx(), r, "cut");
+                }
+                ScriptToolbarAction::Paste => {
+                    self.exec_script_edit_action(ui.ctx(), r, "paste");
+                }
+                ScriptToolbarAction::SelectAll => {
+                    self.exec_script_edit_action(ui.ctx(), r, "select_all");
+                }
+                ScriptToolbarAction::Undo => {
+                    self.exec_script_edit_action(ui.ctx(), r, "undo");
+                }
+                ScriptToolbarAction::Redo => {
+                    self.exec_script_edit_action(ui.ctx(), r, "redo");
+                }
+                ScriptToolbarAction::FormatDocument => {
+                    req_format_document = true;
+                }
+            }
+            if touch_editor && (self.mobile_ui.script_touch_select || matches!(act, ScriptToolbarAction::Copy | ScriptToolbarAction::SelectAll)) {
+                ui.ctx().output_mut(|o| o.ime = None);
+            }
+        }
 
         // Paint addon-provided hover card (`rustudio.editor.on_hover`) when no built-in hover matched.
         if hover_card_data.is_none() {
@@ -3324,9 +4552,12 @@ impl Editor {
                 }
             }
 
-            // Render floating completion popup anchored at the caret.
+            // Render floating completion popup anchored at the caret (clamped above mobile IME).
+            let popup_caret = caret_rect.map(|cr| {
+                clamp_autocomplete_anchor(cr, screen_rect, ime_h_raw, zoom, b.autocomplete.items.len())
+            });
             let clicked = if ac_cfg.enabled {
-                autocomplete::show_popup(ui.ctx(), editor_id, caret_rect, &mut b.autocomplete, &font, &ac_colors)
+                autocomplete::show_popup(ui.ctx(), editor_id, popup_caret, &mut b.autocomplete, &font, &ac_colors)
             } else {
                 None
             };
@@ -3405,8 +4636,253 @@ impl Editor {
             }
         }
 
-        if buf_needs_repaint(self.scripts.bufs.get(&r)) {
-            ui.ctx().request_repaint_after(Duration::from_millis(300));
+        // Update Roblox Studio Code Assist (inline AI suggestions): typing-through cache,
+        // debounce scheduling, background HTTP + SignalR streaming dispatch, ghost rendering & tooltip.
+        let mut ca_should_fire: Option<(code_assist::TriggerReason, code_assist::LangContextType, usize)> = None;
+        let mut ca_tooltip_accepted = false;
+        let now_focused_ca = ui.ctx().memory(|m| m.has_focus(editor_id));
+        if let Some(b) = self.scripts.bufs.get_mut(&r) {
+            if !ca_cfg.enabled {
+                b.code_assist.clear_all();
+            } else {
+                let manual_ca = ca_action == code_assist::KeyAction::ManualInvoke || ca_footer_trigger;
+                let ca_accepted_now = ca_action == code_assist::KeyAction::Accepted;
+                if manual_ca {
+                    if let Some(at) = cursor_byte {
+                        let ctx_type = code_assist::classify_lang_context(&b.text, at);
+                        b.code_assist.clear_all();
+                        b.code_assist.debounce = Some(code_assist::PendingDebounce {
+                            fire_at: Instant::now(),
+                            reason: code_assist::TriggerReason::Manual,
+                            ctx_type,
+                            cursor_byte: at,
+                            text_len: b.text.len(),
+                        });
+                        ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                    }
+                } else if ca_accepted_now {
+                    // If SignalR streaming already populated a continuation chunk, it is now
+                    // active in `b.code_assist.cache`; otherwise schedule follow-up on commit.
+                    if !b.code_assist.has_ghost_text() && ca_cfg.auto_trigger && ca_signed_in {
+                        if let Some(at) = cursor_byte {
+                            let ctx_type = code_assist::classify_lang_context(&b.text, at);
+                            b.code_assist.debounce = Some(code_assist::PendingDebounce {
+                                fire_at: Instant::now() + Duration::from_millis(299),
+                                reason: code_assist::TriggerReason::OnCommit,
+                                ctx_type,
+                                cursor_byte: at,
+                                text_len: b.text.len(),
+                            });
+                        }
+                    }
+                } else if changed {
+                    let mut cache_kept = false;
+                    if let Some(cache) = b.code_assist.cache.as_mut() {
+                        if let Some((start, removed, inserted)) =
+                            code_assist::single_span_diff(&pre_ca_text, &b.text)
+                        {
+                            let ok = if removed.is_empty() && !inserted.is_empty() {
+                                cache.update_by_inserting(start, inserted)
+                            } else if inserted.is_empty() && !removed.is_empty() {
+                                cache.update_by_removing(start, removed)
+                            } else {
+                                false
+                            };
+                            if ok && !cache.effective().is_empty() {
+                                cache_kept = true;
+                            }
+                        }
+                    }
+                    if !cache_kept {
+                        b.code_assist.clear_all();
+                        if ca_cfg.auto_trigger
+                            && ca_signed_in
+                            && !color_picker_changed
+                            && !b.text.trim().is_empty()
+                        {
+                            if let Some(at) = cursor_byte {
+                                let ctx_type = code_assist::classify_lang_context(&b.text, at);
+                                let reason = if b.autocomplete.open {
+                                    code_assist::TriggerReason::WithAutocomplete
+                                } else {
+                                    code_assist::TriggerReason::OnType
+                                };
+                                let delay_ms = reason.debounce_ms(ctx_type);
+                                b.code_assist.debounce = Some(code_assist::PendingDebounce {
+                                    fire_at: Instant::now() + Duration::from_millis(delay_ms),
+                                    reason,
+                                    ctx_type,
+                                    cursor_byte: at,
+                                    text_len: b.text.len(),
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    let cursor_moved = cursor_byte != b.code_assist.last_cursor_byte;
+                    let ptr_in_tooltip = b.code_assist.tooltip_rect.is_some_and(|tr| {
+                        ui.ctx()
+                            .input(|i| i.pointer.interact_pos().is_some_and(|p| tr.contains(p)))
+                    });
+                    if cursor_moved || (!now_focused_ca && !ptr_in_tooltip && !ca_footer_trigger) {
+                        b.code_assist.clear_all();
+                    }
+                }
+
+                b.code_assist.last_text = Some(b.text.clone());
+                b.code_assist.last_cursor_byte = cursor_byte;
+
+                // Check if pending debounce is ready to dispatch.
+                if let Some(pending) = b.code_assist.debounce.as_ref() {
+                    if Instant::now() >= pending.fire_at {
+                        let p = b.code_assist.debounce.take().unwrap();
+                        if b.text.len() == p.text_len && cursor_byte == Some(p.cursor_byte) {
+                            ca_should_fire = Some((p.reason, p.ctx_type, p.cursor_byte));
+                        }
+                    }
+                }
+
+                // Paint inline AI ghost text & floating Studio action tooltip.
+                // Yield EOL inline slot when standard autocomplete is actively painting an EOL preview.
+                let ac_eol_ghost = ac_cfg.enabled
+                    && b.autocomplete.open
+                    && b.autocomplete.selected_item().is_some()
+                    && cursor_byte.is_some_and(|cb| !code_assist::is_inline_request(&b.text, cb));
+                if !ac_eol_ghost {
+                    if let (Some(cr), Some(clip), Some(cb)) = (caret_rect, scroll_clip, cursor_byte) {
+                        let gpos = galley_pos.unwrap_or_else(|| egui::pos2(code_rect.min.x + 48.0, cr.min.y));
+                        let tip_act = code_assist::paint_ghost_and_tooltip(
+                            ui.ctx(),
+                            ui.painter(),
+                            clip,
+                            editor_id,
+                            &b.text,
+                            cb,
+                            cr,
+                            gpos,
+                            row_h,
+                            &font,
+                            bg,
+                            script_theme.comment.color,
+                            b.autocomplete.open,
+                            &mut b.code_assist,
+                        );
+                        match tip_act {
+                            code_assist::TooltipAction::Accept => {
+                                let before = b.text.clone();
+                                if code_assist::commit_ghost_text(
+                                    ui.ctx(),
+                                    editor_id,
+                                    &mut b.text,
+                                    &mut b.code_assist,
+                                ) {
+                                    b.edited = Instant::now();
+                                    b.autocomplete.dismiss();
+                                    let after = b.text.clone();
+                                    if let Some(c) = crate::plugin_host::script_docs::diff(&before, &after) {
+                                        crate::plugin_host::script_docs::changed(r, vec![c]);
+                                    }
+                                    ca_tooltip_accepted = true;
+                                }
+                            }
+                            code_assist::TooltipAction::Dismiss => {
+                                b.code_assist.clear_all();
+                                ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                            }
+                            code_assist::TooltipAction::None => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        if ca_tooltip_accepted {
+            if let Some(after) = self.scripts.bufs.get(&r).map(|b| b.text.clone()) {
+                self.game.doc.set_props(
+                    "Edit script",
+                    vec![(r, rbx_dom_weak::ustr("Source"), Variant::String(after))],
+                    Some(format!("source:{r:?}")),
+                );
+            }
+        }
+
+        // Dispatch ready Code Assist request to the background worker (HTTP + SignalR streaming).
+        if let Some((reason, ctx_type, at)) = ca_should_fire {
+            if !self.scripts.code_assist.is_signed_in() {
+                if reason.is_manual() {
+                    if let Some(b) = self.scripts.bufs.get_mut(&r) {
+                        b.code_assist.last_status_msg = Some((
+                            "Sign in to Roblox to use Code Assist".into(),
+                            Instant::now(),
+                        ));
+                    }
+                }
+            } else {
+                let (cur_text, related_owned, live_sources) = {
+                    let cur = self
+                        .scripts
+                        .bufs
+                        .get(&r)
+                        .map(|b| b.text.clone())
+                        .unwrap_or_default();
+                    let rel: Vec<(Ref, String, usize, Instant)> = self
+                        .scripts
+                        .bufs
+                        .iter()
+                        .filter(|(&other_ref, _)| other_ref != r)
+                        .map(|(&other_ref, ob)| {
+                            let oc = ob.code_assist.last_cursor_byte.unwrap_or(ob.text.len());
+                            (other_ref, ob.text.clone(), oc, ob.edited)
+                        })
+                        .collect();
+                    let live: HashMap<Ref, String> = self
+                        .scripts
+                        .bufs
+                        .iter()
+                        .map(|(&sr, sb)| (sr, sb.text.clone()))
+                        .collect();
+                    (cur, rel, live)
+                };
+                let related_refs: Vec<code_assist::RelatedTabSnapshot<'_>> = related_owned
+                    .iter()
+                    .map(|(sr, txt, cb, ed)| code_assist::RelatedTabSnapshot {
+                        script_ref: *sr,
+                        text: txt.as_str(),
+                        cursor_byte: *cb,
+                        last_edited: *ed,
+                    })
+                    .collect();
+                let req = code_assist::build_request(
+                    &self.game.doc.dom,
+                    r,
+                    &cur_text,
+                    at,
+                    ctx_type,
+                    &related_refs,
+                    &live_sources,
+                );
+                let req_id = req.request_id.clone();
+                if self.scripts.code_assist.send_request(r, req, reason.is_manual()) {
+                    if let Some(b) = self.scripts.bufs.get_mut(&r) {
+                        b.code_assist.in_flight = Some(code_assist::InFlightRequest {
+                            request_id: req_id,
+                            anchor_byte: at,
+                            started_at: Instant::now(),
+                            manual: reason.is_manual(),
+                            got_stream_first: false,
+                            text_snapshot_len: cur_text.len(),
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(b) = self.scripts.bufs.get(&r) {
+            if b.code_assist.needs_repaint() {
+                ui.ctx().request_repaint_after(Duration::from_millis(50));
+            } else if buf_needs_repaint(Some(b)) {
+                ui.ctx().request_repaint_after(Duration::from_millis(300));
+            }
         }
     }
 
@@ -3630,6 +5106,49 @@ fn word_at_byte(text: &str, byte: usize) -> String {
         e += 1;
     }
     text.get(s..e).unwrap_or("").to_string()
+}
+
+fn clamp_autocomplete_anchor(
+    caret: egui::Rect,
+    screen: egui::Rect,
+    ime_h_raw: f32,
+    zoom: f32,
+    item_count: usize,
+) -> egui::Rect {
+    if ime_h_raw <= 0.0 || item_count == 0 {
+        return caret;
+    }
+    const ROW_H: f32 = 22.0;
+    const MAX_ROWS: usize = 10;
+    const POPUP_W: f32 = 340.0;
+    let ime_h = ime_h_raw / zoom.max(0.5);
+    let visible_bottom = (screen.bottom() - ime_h - 4.0).max(screen.top() + 56.0);
+    let raw_bottom = (screen.bottom() - ime_h_raw - 4.0).max(screen.top() + 56.0);
+    let raw_avail_h = (raw_bottom - screen.top() - 8.0).max(ROW_H + 6.0);
+    let raw_max_rows = ((raw_avail_h - 6.0) / ROW_H).floor().max(1.0) as usize;
+    let visible_rows = item_count.min(MAX_ROWS).min(raw_max_rows);
+    let popup_h = visible_rows as f32 * ROW_H + 6.0;
+    let popup_w = POPUP_W.min((screen.width() - 16.0).max(160.0));
+
+    if caret.bottom() + 2.0 + popup_h <= visible_bottom {
+        return caret;
+    }
+    let desired_top = if caret.top() - popup_h - 2.0 >= screen.top() + 4.0 {
+        (caret.top() - popup_h - 2.0).min((visible_bottom - popup_h).max(screen.top() + 4.0))
+    } else {
+        (visible_bottom - popup_h).max(screen.top() + 4.0)
+    };
+    let mut x = caret.left();
+    if desired_top + popup_h > caret.top() && desired_top < caret.bottom() {
+        if caret.right() + 12.0 + popup_w <= screen.right() - 4.0 {
+            x = caret.right() + 12.0;
+        }
+    }
+    let anchor_bottom = desired_top - 2.0;
+    egui::Rect::from_min_max(
+        egui::pos2(x, anchor_bottom - caret.height()),
+        egui::pos2(x + caret.width(), anchor_bottom),
+    )
 }
 
 #[cfg(test)]
@@ -3979,12 +5498,103 @@ mod tests {
     }
 
     #[test]
-    fn large_and_minified_scripts_collapse_to_single_plain_section() {
-        let normal = "local x = 1\nprint(x)\n";
-        assert!(!should_plain_highlight(normal));
-        let st = ResolvedScriptTheme::active();
-        let job_normal = highlight_with_theme_and_swatches(
-            normal,
+    fn cursor_movement_does_not_create_phantom_undo_or_clear_redo() {
+        use egui::text::{CCursor, CCursorRange};
+
+        let mut st = egui::text_edit::TextEditState::default();
+        let mut undoer = st.undoer();
+
+        let c0 = CCursorRange::one(CCursor::new(0));
+        let c5 = CCursorRange::one(CCursor::new(5));
+        let c11 = CCursorRange::one(CCursor::new(11));
+        let c2 = CCursorRange::one(CCursor::new(2));
+
+        // Initial state at t=0.0
+        undoer.feed_state(0.0, &(c0, "hello".to_string()));
+        assert!(!undoer.has_undo(&(c0, "hello".to_string())));
+
+        // Moving the cursor and waiting past stable_time (1s) must NOT create an undo entry.
+        undoer.feed_state(0.5, &(c5, "hello".to_string()));
+        undoer.feed_state(2.5, &(c5, "hello".to_string()));
+        assert!(!undoer.has_undo(&(c5, "hello".to_string())));
+        assert!(undoer.undo(&(c5, "hello".to_string())).is_none());
+
+        // Edit text -> wait past stable_time so it becomes a committed undo point.
+        undoer.feed_state(3.0, &(c11, "hello world".to_string()));
+        undoer.feed_state(4.5, &(c11, "hello world".to_string()));
+        assert!(undoer.has_undo(&(c11, "hello world".to_string())));
+
+        // Move the cursor around WITHOUT editing and wait past stable_time.
+        undoer.feed_state(5.0, &(c2, "hello world".to_string()));
+        undoer.feed_state(7.0, &(c0, "hello world".to_string()));
+
+        // Pressing Undo once must immediately revert the text in 1 step (no phantom cursor-only undo).
+        let undone = undoer
+            .undo(&(c0, "hello world".to_string()))
+            .cloned()
+            .expect("single undo should revert text");
+        assert_eq!(undone.1, "hello");
+        assert!(!undoer.has_undo(&undone));
+        assert!(undoer.has_redo(&undone));
+
+        // Moving the cursor around after Undo must NOT clear the redo stack.
+        undoer.feed_state(7.5, &(c2, "hello".to_string()));
+        undoer.feed_state(9.5, &(c5, "hello".to_string()));
+        assert!(undoer.has_redo(&(c5, "hello".to_string())));
+
+        // Redo restores the edited text immediately.
+        let redone = undoer
+            .redo(&(c5, "hello".to_string()))
+            .cloned()
+            .expect("redo should survive cursor movement");
+        assert_eq!(redone.1, "hello world");
+
+        // Undo again, then push a brand-new edit via add_undo -> redos must be cleared.
+        let undone2 = undoer.undo(&redone).cloned().expect("second undo");
+        assert!(undoer.has_redo(&undone2));
+        undoer.add_undo(&(c5, "hello!".to_string()));
+        assert!(!undoer.has_redo(&(c5, "hello!".to_string())));
+
+        st.set_undoer(undoer);
+    }
+
+    #[test]
+    fn large_script_retains_viewport_highlighting_and_multiline_comment_state() {
+        let st = ResolvedScriptTheme::from_addon(&rustudio_addons::ScriptTheme::base_dark());
+        let kw_color = st.style_for(Tok::Keyword).color;
+        let cmt_color = st.style_for(Tok::Comment).color;
+
+        // Build a >100 KiB script with a multiline `--[[ ... ]]` comment crossing
+        // 64-line chunk boundaries (opens on line 90, closes on line 220).
+        let mut src = String::with_capacity(120 * 1024);
+        for line in 0..4000usize {
+            if line == 90 {
+                src.push_str("--[[ start of long block comment across chunks\n");
+            } else if line > 90 && line < 220 {
+                src.push_str("local inside_comment = 12345 -- still inside block comment\n");
+            } else if line == 220 {
+                src.push_str("end of block comment ]]\n");
+            } else {
+                src.push_str("local value_item = math.max(1, 2) -- normal code line\n");
+            }
+        }
+        assert!(src.len() > 100 * 1024, "expected >100 KiB script, got {}", src.len());
+
+        let idx = MultilineIndex::build(&src, hash_str_u64(&src));
+        assert_eq!(idx.chunk_states[0], MultilineState::Normal);
+        // Chunk 2 starts at line 128, which is inside the `--[[` opened on line 90.
+        assert_eq!(idx.chunk_states[2], MultilineState::LongComment(0));
+
+        // Scroll viewport so the visible window starts at chunk 2 (line 128) and spans past line 220.
+        let row_h = 18.0_f32;
+        let scroll_y = 240.0 * row_h; // raw_start = 140 -> snapped to 128
+        let viewport_h = 30.0 * row_h;
+        let win = idx.window_for_viewport(src.len(), scroll_y, viewport_h, row_h);
+        assert_eq!(win.start_line, 128);
+        assert_eq!(win.init_state, MultilineState::LongComment(0));
+
+        let job = highlight_with_theme_and_swatches_windowed(
+            &src,
             &[],
             None,
             &[],
@@ -3993,12 +5603,46 @@ mod tests {
             0.0,
             FontId::monospace(13.0),
             &st,
+            Some(win),
+            Some(&idx.line_starts),
         );
-        assert!(job_normal.sections.len() > 1);
+        assert_eq!(job.text, src);
+        assert!(job.sections.len() > 3, "expected highlighted sections in viewport");
 
-        // Single huge line (minified/obfuscated Luau) collapses to 1 LayoutSection.
+        // Line 150 (inside the comment, after chunk boundary 128) must be colored as Comment.
+        let line150_byte = idx.line_starts[150];
+        let sec_150 = job
+            .sections
+            .iter()
+            .find(|s| s.byte_range.start.0 <= line150_byte && line150_byte < s.byte_range.end.0)
+            .expect("section covering line 150");
+        assert_eq!(
+            sec_150.format.color, cmt_color,
+            "line 150 inside multiline comment across chunk boundary must use comment color"
+        );
+
+        // Line 230 (after `]]` on line 220, inside the visible window) must highlight `local` as Keyword.
+        let line230_byte = idx.line_starts[230];
+        let sec_230 = job
+            .sections
+            .iter()
+            .find(|s| s.byte_range.start.0 <= line230_byte && line230_byte < s.byte_range.end.0)
+            .expect("section covering line 230");
+        assert_eq!(
+            sec_230.format.color, kw_color,
+            "line 230 after closing `]]` must restore keyword highlighting"
+        );
+    }
+
+    #[test]
+    fn long_data_line_stays_plain_without_killing_surrounding_highlighting() {
+        let st = ResolvedScriptTheme::from_addon(&rustudio_addons::ScriptTheme::base_dark());
+        let kw_color = st.style_for(Tok::Keyword).color;
+        let plain_color = st.style_for(Tok::Plain).color;
+
+        // Single minified >4 KiB line still collapses to 1 plain LayoutSection.
         let minified = format!("local t = {{{}}}", "1,".repeat(3000));
-        assert!(should_plain_highlight(&minified));
+        assert!(minified.len() > MAX_HIGHLIGHT_LINE_BYTES);
         let job_min = highlight_with_theme_and_swatches(
             &minified,
             &[],
@@ -4013,12 +5657,12 @@ mod tests {
         assert_eq!(job_min.sections.len(), 1);
         assert_eq!(job_min.text, minified);
 
-        // Total size > 64 KiB collapses to 1 LayoutSection.
-        let huge = "local a = 1\n".repeat(6000);
-        assert!(huge.len() > LARGE_SCRIPT_HIGHLIGHT_BYTES);
-        assert!(should_plain_highlight(&huge));
-        let job_huge = highlight_with_theme_and_swatches(
-            &huge,
+        // A >5 KiB data line sandwiched between normal lines: normal lines above and below stay highlighted!
+        let giant_line = format!("local blob = \"{}\"\n", "A".repeat(5200));
+        assert!(giant_line.len() > 5 * 1024);
+        let src = format!("local above = 1\n{giant_line}local below = 2\n");
+        let job = highlight_with_theme_and_swatches(
+            &src,
             &[],
             None,
             &[],
@@ -4028,7 +5672,32 @@ mod tests {
             FontId::monospace(13.0),
             &st,
         );
-        assert_eq!(job_huge.sections.len(), 1);
+        assert_eq!(job.text, src);
+
+        let above_sec = job
+            .sections
+            .iter()
+            .find(|s| s.byte_range.start.0 == 0)
+            .expect("section for `local` above");
+        assert_eq!(&job.text[above_sec.byte_range.start.0..above_sec.byte_range.end.0], "local");
+        assert_eq!(above_sec.format.color, kw_color);
+
+        let giant_start = "local above = 1\n".len();
+        let giant_sec = job
+            .sections
+            .iter()
+            .find(|s| s.byte_range.start.0 <= giant_start && giant_start < s.byte_range.end.0)
+            .expect("section covering giant line");
+        assert_eq!(giant_sec.format.color, plain_color);
+
+        let below_start = giant_start + giant_line.len();
+        let below_sec = job
+            .sections
+            .iter()
+            .find(|s| s.byte_range.start.0 == below_start)
+            .expect("section for `local` below");
+        assert_eq!(&job.text[below_sec.byte_range.start.0..below_sec.byte_range.end.0], "local");
+        assert_eq!(below_sec.format.color, kw_color);
     }
 
     #[test]
@@ -4150,5 +5819,22 @@ mod tests {
             !Arc::ptr_eq(&gutter_1, &gutter_3),
             "rebuilding the font atlas must replace cached_gutter with freshly laid-out UVs"
         );
+    }
+
+    #[test]
+    fn word_char_range_selects_identifier_for_touch_long_press() {
+        let src = "local mybaseplate = game.workspace.baseplate\n";
+        let r = word_char_range_at(src, 10); // inside `mybaseplate`
+        let lo = r.primary.index.0.min(r.secondary.index.0);
+        let hi = r.primary.index.0.max(r.secondary.index.0);
+        let picked: String = src.chars().skip(lo).take(hi - lo).collect();
+        assert_eq!(picked, "mybaseplate");
+
+        // End of line selects the word just before the newline.
+        let eol = word_char_range_at(src, src.chars().count() - 1);
+        let lo2 = eol.primary.index.0.min(eol.secondary.index.0);
+        let hi2 = eol.primary.index.0.max(eol.secondary.index.0);
+        let picked2: String = src.chars().skip(lo2).take(hi2 - lo2).collect();
+        assert_eq!(picked2, "baseplate");
     }
 }

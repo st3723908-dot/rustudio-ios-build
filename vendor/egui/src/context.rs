@@ -268,6 +268,8 @@ pub struct UiSnapshot {
     layer: LayerId,
     shapes: Vec<ClippedShape>,
     widgets: Vec<WidgetRect>,
+    atlas_size: [usize; 2],
+    atlas_gen: u64,
 }
 
 /// What called [`Context::request_repaint`] or [`Context::request_discard`]?
@@ -1099,6 +1101,8 @@ impl Context {
                 layer: start.layer,
                 shapes: vp.graphics.get(start.layer)?.all_entries().skip(start.shapes).cloned().collect(),
                 widgets: vp.this_pass.widgets.get_layer(start.layer).skip(start.widgets).copied().collect(),
+                atlas_size: [0, 0],
+                atlas_gen: 0,
             })
         })?;
         let shapes = std::mem::take(&mut snapshot.shapes);
@@ -1109,6 +1113,9 @@ impl Context {
             };
             ClippedShape { clip_rect: primitive.clip_rect, shape }
         }).collect();
+        let (atlas_size, atlas_gen) = self.fonts(|f| (f.font_image_size(), f.font_atlas_generation()));
+        snapshot.atlas_size = atlas_size;
+        snapshot.atlas_gen = atlas_gen;
         Some(snapshot)
     }
 
@@ -1118,8 +1125,19 @@ impl Context {
         self.write(|ctx| {
             let vp = ctx.viewport();
             let list = vp.graphics.entry(snapshot.layer);
+            let start = list.all_entries().len();
             for shape in &snapshot.shapes {
                 list.add(shape.clip_rect, shape.shape.clone());
+            }
+            let end = list.all_entries().len();
+            if end > start && snapshot.atlas_size[1] > 0 {
+                vp.this_pass.replayed_snapshots.push((
+                    snapshot.layer,
+                    start,
+                    end,
+                    snapshot.atlas_size,
+                    snapshot.atlas_gen,
+                ));
             }
             for &w in &snapshot.widgets {
                 vp.this_pass.widgets.insert(w.layer_id, w, crate::InteractOptions::default());
@@ -1640,7 +1658,12 @@ impl Context {
                 SurrenderFocusOn::Never => false,
             };
 
-            let pointer_clicked_elsewhere = should_surrender_focus && !res.hovered();
+            // rustudio patch: never surrender focus when the click/interaction
+            // itself targeted this widget (`is_interacted_with`), even if mobile
+            // keyboard layout / `scroll_to_rect` shifted the widget out from
+            // under the finger between press and release.
+            let pointer_clicked_elsewhere =
+                should_surrender_focus && !res.hovered() && !is_interacted_with;
             if pointer_clicked_elsewhere && memory.has_focus(id) {
                 memory.surrender_focus(id);
             }
@@ -2822,11 +2845,55 @@ impl ContextImpl {
             }
         }
 
+        let mut repaint_needed = false;
+
+        // If any UI snapshot (e.g. a cached docked panel) was replayed before another
+        // panel grew the font atlas later in this same pass, rescale its pre-tessellated
+        // font-atlas mesh UVs to match the final atlas height (or drop & repaint on reset).
+        if !viewport.this_pass.replayed_snapshots.is_empty()
+            && let Some(fonts) = self.fonts.as_ref()
+        {
+            let final_size = fonts.font_image_size();
+            let final_gen = fonts.font_atlas_generation();
+            for (layer, start, end, snap_size, snap_gen) in
+                core::mem::take(&mut viewport.this_pass.replayed_snapshots)
+            {
+                if snap_size == final_size && snap_gen == final_gen {
+                    continue;
+                }
+                let Some(list) = viewport.graphics.get_mut(layer) else { continue };
+                let entries = list.entries_mut();
+                let end = end.min(entries.len());
+                if start >= end {
+                    continue;
+                }
+                if snap_gen == final_gen
+                    && snap_size[0] == final_size[0]
+                    && final_size[1] > snap_size[1]
+                    && snap_size[1] > 0
+                {
+                    let scale_y = snap_size[1] as f32 / final_size[1] as f32;
+                    for cs in &mut entries[start..end] {
+                        if let epaint::Shape::Mesh(m) = &mut cs.shape
+                            && m.texture_id == TextureId::default()
+                        {
+                            for v in &mut std::sync::Arc::make_mut(m).vertices {
+                                v.uv.y *= scale_y;
+                            }
+                        }
+                    }
+                } else {
+                    for cs in &mut entries[start..end] {
+                        cs.shape = epaint::Shape::Noop;
+                    }
+                    repaint_needed = true;
+                }
+            }
+        }
+
         let shapes = viewport
             .graphics
             .drain(self.memory.areas().order(), &self.memory.to_global);
-
-        let mut repaint_needed = false;
 
         if self.memory.options.repaint_on_widget_change {
             profiling::scope!("compare-widget-rects");
@@ -3216,6 +3283,11 @@ impl Context {
     /// [`crate::Area`]s and [`crate::Window`]s also do this automatically when being clicked on or interacted with.
     pub fn move_to_top(&self, layer_id: LayerId) {
         self.memory_mut(|mem| mem.areas_mut().move_to_top(layer_id));
+    }
+
+    /// Moves the given area to the bottom in its [`Order`].
+    pub fn move_to_bottom(&self, layer_id: LayerId) {
+        self.memory_mut(|mem| mem.areas_mut().move_to_bottom(layer_id));
     }
 
     /// Mark the `child` layer as a sublayer of `parent`.

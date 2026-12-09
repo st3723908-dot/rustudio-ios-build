@@ -17,7 +17,7 @@ use egui::{
     Align, Align2, Color32, FontId, Id, Layout, Margin, Order, Pos2, Rect, RichText,
     Sense, Stroke, StrokeKind, TextureHandle, Vec2,
 };
-use rustudio_account::cloud::{CloudOrigin, CreatorKind};
+use rustudio_account::cloud::CloudOrigin;
 use rustudio_account::collaborators::{
     CollaborateSnapshot, CollaboratorAction, CollaboratorEntry, CollaboratorSearchHit,
     PermissionChange, SubjectKey, SubjectType,
@@ -45,11 +45,13 @@ enum CollabMsg {
     Saved {
         gen: u64,
         universe_id: u64,
+        granted_edit: bool,
         res: Result<(), String>,
     },
     TeamCreateToggled {
         gen: u64,
         universe_id: u64,
+        enabled: bool,
         res: Result<(), String>,
     },
     Avatar(u64, egui::ColorImage),
@@ -79,13 +81,12 @@ impl PendingEdits {
         self.actions.get(&entry.key()).copied().unwrap_or(entry.action)
     }
 
-    pub fn add_hit(
-        &mut self,
-        baseline: &[CollaboratorEntry],
-        hit: &CollaboratorSearchHit,
-        owner_type: CreatorKind,
-    ) {
+    pub fn add_hit(&mut self, baseline: &[CollaboratorEntry], hit: &CollaboratorSearchHit) {
         let key = hit.key();
+        let default_action = match hit.subject_type {
+            SubjectType::Group => CollaboratorAction::Play,
+            _ => CollaboratorAction::Edit,
+        };
         if let Some(existing) = baseline.iter().find(|e| e.key() == key) {
             if self.effective_action(existing) == CollaboratorAction::NoAccess {
                 self.actions.remove(&key);
@@ -95,21 +96,15 @@ impl PendingEdits {
         if self.added.iter().any(|e| e.key() == key) {
             return;
         }
-        // User-owned experiences allow Edit only for Roblox friends. For a
-        // group-owned experience, individual users are Play-only even when
-        // they are friends; group roles use the group's role-permission controls.
-        let allowed_actions = match (owner_type, hit.subject_type, hit.is_friend) {
-            (CreatorKind::User, SubjectType::User, true) => {
-                vec![CollaboratorAction::Play, CollaboratorAction::Edit]
-            }
-            _ => vec![CollaboratorAction::Play],
+        let allowed_actions = match hit.subject_type {
+            SubjectType::Group => vec![CollaboratorAction::Play],
+            _ => vec![CollaboratorAction::Play, CollaboratorAction::Edit],
         };
-        let default_action = if allowed_actions.contains(&CollaboratorAction::Edit) {
-            CollaboratorAction::Edit
+        let action = if allowed_actions.contains(&default_action) {
+            default_action
         } else {
-            CollaboratorAction::Play
+            allowed_actions.first().copied().unwrap_or(CollaboratorAction::Play)
         };
-        let action = default_action;
         self.added.push(CollaboratorEntry {
             subject_type: hit.subject_type,
             subject_id: hit.subject_id,
@@ -132,7 +127,7 @@ impl PendingEdits {
         action: CollaboratorAction,
     ) {
         if let Some(existing) = baseline.iter().find(|e| e.key() == key) {
-            if existing.is_owner || (action != CollaboratorAction::NoAccess && !existing.can_grant(action)) {
+            if existing.is_owner {
                 return;
             }
             if action == existing.action {
@@ -145,9 +140,7 @@ impl PendingEdits {
         if action == CollaboratorAction::NoAccess {
             self.added.retain(|e| e.key() != key);
         } else if let Some(entry) = self.added.iter_mut().find(|e| e.key() == key) {
-            if entry.allowed_actions.contains(&action) {
-                entry.action = action;
-            }
+            entry.action = action;
         }
     }
 
@@ -317,6 +310,10 @@ pub struct CollaborateState {
     saving: bool,
     toggling_tc: bool,
     confirm_disable_tc: bool,
+    /// When `Some(universe_id)`, automatically join the live Team Create session
+    /// once the reloaded snapshot confirms Team Create is enabled (e.g. right
+    /// after granting `Edit` access to a collaborator).
+    join_after_load: Option<u64>,
     status_err: Option<String>,
     copied_at: Option<Instant>,
 
@@ -351,6 +348,7 @@ impl Default for CollaborateState {
             saving: false,
             toggling_tc: false,
             confirm_disable_tc: false,
+            join_after_load: None,
             status_err: None,
             copied_at: None,
             search_query: String::new(),
@@ -376,6 +374,7 @@ impl CollaborateState {
         self.load_error = None;
         self.pending.clear();
         self.confirm_disable_tc = false;
+        self.join_after_load = None;
         self.status_err = None;
         self.copied_at = None;
         self.search_query.clear();
@@ -454,9 +453,9 @@ fn draw_avatar(
             c,
             dot_r,
             if active {
-                Color32::from_rgb(48, 196, 108)
+                theme::success()
             } else {
-                Color32::from_rgb(138, 140, 148)
+                theme::text_dim()
             },
         );
     }
@@ -598,6 +597,9 @@ impl Editor {
         if grants.is_empty() && revokes.is_empty() {
             return;
         }
+        let granted_edit = grants
+            .iter()
+            .any(|g| g.action == CollaboratorAction::Edit);
         self.collaborate.load_gen = self.collaborate.load_gen.wrapping_add(1);
         let gen = self.collaborate.load_gen;
         self.collaborate.saving = true;
@@ -618,6 +620,7 @@ impl Editor {
                 let _ = tx.send(CollabMsg::Saved {
                     gen,
                     universe_id,
+                    granted_edit,
                     res,
                 });
                 if let Some(c) = &ctx {
@@ -636,6 +639,7 @@ impl Editor {
             let _ = tx.send(CollabMsg::Saved {
                 gen,
                 universe_id,
+                granted_edit,
                 res,
             });
         });
@@ -663,6 +667,7 @@ impl Editor {
                 let _ = tx.send(CollabMsg::TeamCreateToggled {
                     gen,
                     universe_id,
+                    enabled,
                     res,
                 });
                 if let Some(c) = &ctx {
@@ -681,9 +686,34 @@ impl Editor {
             let _ = tx.send(CollabMsg::TeamCreateToggled {
                 gen,
                 universe_id,
+                enabled,
                 res,
             });
         });
+    }
+
+    /// Switches into the live Team Create session for `universe_id` (or opens
+    /// the save-before-joining confirmation if the current place has unsaved
+    /// local edits) when Team Create is enabled on the open place and we are
+    /// not already in or joining a live session.
+    fn maybe_auto_join_team_create(
+        &mut self,
+        universe_id: u64,
+        origin: Option<&CloudOrigin>,
+    ) -> bool {
+        if self.live_session_open()
+            || self.cloud.join.is_some()
+            || self.cloud_upload_pending()
+            || self.confirm_discard.is_some()
+            || self.confirm_saving.is_some()
+        {
+            return false;
+        }
+        if !origin.is_some_and(|o| o.universe_id == universe_id) {
+            return false;
+        }
+        self.join_current_team_create();
+        true
     }
 
     fn collaborate_poll(&mut self, ctx: &egui::Context, origin: Option<CloudOrigin>) {
@@ -700,6 +730,10 @@ impl Editor {
                         continue;
                     }
                     self.collaborate.loading = false;
+                    let pending_join = self.collaborate.join_after_load == Some(universe_id);
+                    if pending_join {
+                        self.collaborate.join_after_load = None;
+                    }
                     match res {
                         Ok(snap) => {
                             for c in &snap.collaborators {
@@ -713,9 +747,22 @@ impl Editor {
                             for m in &snap.active_members {
                                 need_avatars.push(m.user_id);
                             }
+                            if let Some(enabled) = snap.team_create_enabled {
+                                if let Some((u, st)) = self.cloud.status.as_mut() {
+                                    if *u == universe_id {
+                                        st.enabled = Some(enabled);
+                                    }
+                                }
+                            }
+                            let tc_on = snap.team_create_enabled == Some(true);
                             if self.collaborate.loaded_universe == Some(universe_id) {
                                 self.collaborate.snapshot = Some(snap);
                                 self.collaborate.load_error = None;
+                            }
+                            if pending_join && tc_on {
+                                if self.maybe_auto_join_team_create(universe_id, origin.as_ref()) {
+                                    self.cloud.live_collaborators_open = false;
+                                }
                             }
                         }
                         Err(e) => {
@@ -748,6 +795,7 @@ impl Editor {
                 CollabMsg::Saved {
                     gen,
                     universe_id,
+                    granted_edit,
                     res,
                 } => {
                     if gen != self.collaborate.load_gen {
@@ -758,6 +806,12 @@ impl Editor {
                         Ok(()) => {
                             self.collaborate.pending.clear();
                             self.collaborate.status_err = None;
+                            if granted_edit
+                                && !self.live_session_open()
+                                && self.cloud.join.is_none()
+                            {
+                                self.collaborate.join_after_load = Some(universe_id);
+                            }
                             reload_universe = Some(universe_id);
                         }
                         Err(e) => {
@@ -768,6 +822,7 @@ impl Editor {
                 CollabMsg::TeamCreateToggled {
                     gen,
                     universe_id,
+                    enabled,
                     res,
                 } => {
                     if gen != self.collaborate.load_gen {
@@ -777,7 +832,25 @@ impl Editor {
                     match res {
                         Ok(()) => {
                             self.collaborate.status_err = None;
+                            if let Some((u, st)) = self.cloud.status.as_mut() {
+                                if *u == universe_id {
+                                    st.enabled = Some(enabled);
+                                }
+                            }
+                            if self.collaborate.loaded_universe == Some(universe_id) {
+                                if let Some(snap) = self.collaborate.snapshot.as_mut() {
+                                    snap.team_create_enabled = Some(enabled);
+                                }
+                            }
                             reload_universe = Some(universe_id);
+                            if enabled {
+                                // Match Roblox Studio: enabling Team Create on a
+                                // non-live place immediately switches into (or
+                                // prompts to save before joining) the live session.
+                                self.maybe_auto_join_team_create(universe_id, origin.as_ref());
+                            } else {
+                                self.collaborate.join_after_load = None;
+                            }
                         }
                         Err(e) => {
                             self.collaborate.status_err = Some(e);
@@ -804,6 +877,7 @@ impl Editor {
             || self.collaborate.saving
             || self.collaborate.toggling_tc
             || self.collaborate.searching
+            || self.collaborate.join_after_load.is_some()
             || self
                 .collaborate
                 .copied_at
@@ -821,6 +895,15 @@ impl Editor {
         }
         if !self.cloud.live_collaborators_open {
             self.collaborate.was_open = false;
+            // Finish any in-flight toggle/save/post-save join even if the user
+            // closed the Collaborate window right after clicking.
+            if self.collaborate.toggling_tc
+                || self.collaborate.saving
+                || self.collaborate.join_after_load.is_some()
+            {
+                let (_, origin) = self.live_universe_and_origin();
+                self.collaborate_poll(ctx, origin);
+            }
             return;
         }
 
@@ -890,6 +973,13 @@ impl Editor {
             .map(|o| o.place_id)
             .or_else(|| self.live_team_create_place());
 
+        let dark = theme::is_dark();
+        let footer_bg = if dark { theme::panel_dark() } else { theme::faint_bg() };
+        let screen = ctx.content_rect();
+        let max_size = (screen.size() - Vec2::new(32.0, 48.0)).max(Vec2::new(360.0, 320.0));
+        let def_size = Vec2::new(640.0, 490.0).min(max_size);
+        let def_pos = screen.center() - def_size * 0.5;
+
         let window_frame = egui::Frame::window(&ctx.global_style())
             .fill(theme::panel())
             .stroke(Stroke::new(1.0, theme::divider()))
@@ -899,8 +989,11 @@ impl Editor {
             .id(Id::new("live_collaborators_window"))
             .collapsible(false)
             .resizable(true)
-            .default_size([640.0, 520.0])
-            .min_size([480.0, 380.0])
+            .default_pos(def_pos)
+            .default_size(def_size)
+            .min_size(Vec2::new(480.0, 360.0).min(max_size))
+            .max_size(max_size)
+            .constrain_to(screen)
             .frame(window_frame)
             .open(&mut open)
             .show(ctx, |ui| {
@@ -908,6 +1001,8 @@ impl Editor {
                 if !signed_in {
                     self.draw_empty_gate(
                         ui,
+                        "users",
+                        "Sign In to Collaborate",
                         "Sign in to Roblox to manage collaborators and Team Create for this experience.",
                         "Sign In",
                         &mut want_sign_in,
@@ -917,6 +1012,8 @@ impl Editor {
                 let Some(uid) = universe_id else {
                     self.draw_empty_gate(
                         ui,
+                        "cloud-upload",
+                        "Save to Roblox to Collaborate",
                         "Save this place to Roblox to add collaborators and edit together with Team Create.",
                         "Save to Roblox",
                         &mut want_publish,
@@ -954,6 +1051,8 @@ impl Editor {
 
                 // 2. Collaborators section header + subtle inline Team Create toggle
                 let snap_opt = self.collaborate.snapshot.clone();
+                let tc_enabled = snap_opt.as_ref().and_then(|s| s.team_create_enabled);
+                let header_busy = self.collaborate.toggling_tc || self.collaborate.saving;
                 body_ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Collaborators")
@@ -966,14 +1065,12 @@ impl Editor {
                         ui.add(egui::Spinner::new().size(13.0));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let tc_enabled = snap_opt.as_ref().and_then(|s| s.team_create_enabled);
-                        let busy = self.collaborate.toggling_tc || self.collaborate.saving;
                         if can_manage {
                             if let Some(on) = tc_enabled {
                                 let mut checked = on;
                                 if ui
                                     .add_enabled(
-                                        !busy,
+                                        !header_busy,
                                         egui::Checkbox::new(
                                             &mut checked,
                                             RichText::new("Team Create")
@@ -1001,26 +1098,68 @@ impl Editor {
                                 .color(theme::text_dim()),
                             );
                         }
-
-                        if !in_live_session && tc_enabled == Some(true) {
-                            let join_busy = busy || self.cloud_upload_pending();
-                            if ui
-                                .add_enabled(
-                                    !join_busy,
-                                    egui::Button::new(
-                                        RichText::new("Join Session")
-                                            .size(12.0)
-                                            .color(theme::select()),
-                                    )
-                                    .frame(false),
-                                )
-                                .clicked()
-                            {
-                                want_join_tc = true;
-                            }
-                        }
                     });
                 });
+
+                // Prominent banner when Team Create is enabled on Roblox but the
+                // editor is still on a static/local copy (e.g. after canceling
+                // a save prompt or saving over a Team Create place).
+                if !in_live_session && !self.collaborate.confirm_disable_tc && tc_enabled == Some(true) {
+                    body_ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(theme::panel_alt())
+                        .stroke(Stroke::new(1.0, theme::divider()))
+                        .corner_radius(4.0)
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(&mut body_ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if self.cloud.join.is_some() {
+                                    ui.add(egui::Spinner::new().size(13.0));
+                                    ui.label(
+                                        RichText::new("Joining live Team Create session…")
+                                            .size(12.0)
+                                            .color(theme::text()),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new(
+                                            "Team Create is on — you're editing a local copy.",
+                                        )
+                                        .size(12.0)
+                                        .color(theme::warn()),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let join_busy =
+                                            header_busy || self.cloud_upload_pending();
+                                        let fill = if join_busy {
+                                            theme::panel_dark()
+                                        } else {
+                                            theme::accent()
+                                        };
+                                        let fg = if join_busy {
+                                            theme::text_dim()
+                                        } else {
+                                            theme::text_on(fill)
+                                        };
+                                        if ui
+                                            .add_enabled(
+                                                !join_busy,
+                                                egui::Button::new(
+                                                    RichText::new("Join Session")
+                                                        .size(12.0)
+                                                        .color(fg),
+                                                )
+                                                .fill(fill),
+                                            )
+                                            .clicked()
+                                        {
+                                            want_join_tc = true;
+                                        }
+                                    });
+                                }
+                            });
+                        });
+                }
 
                 // Inline confirmation only when turning Team Create off.
                 if self.collaborate.confirm_disable_tc {
@@ -1040,9 +1179,9 @@ impl Editor {
                                     egui::Button::new(
                                         RichText::new("Turn Off")
                                             .size(11.5)
-                                            .color(Color32::WHITE),
+                                            .color(theme::text_on(theme::error())),
                                     )
-                                    .fill(Color32::from_rgb(186, 56, 56)),
+                                    .fill(theme::error()),
                                 )
                                 .clicked()
                             {
@@ -1124,7 +1263,7 @@ impl Editor {
                     Vec2::new(content_rect.width(), footer_h),
                 );
                 let _ = ui.allocate_rect(footer_rect, Sense::empty());
-                ui.painter().rect_filled(footer_rect, 0.0, theme::panel_dark());
+                ui.painter().rect_filled(footer_rect, 0.0, footer_bg);
                 ui.painter().hline(
                     footer_rect.x_range(),
                     footer_rect.min.y,
@@ -1176,7 +1315,7 @@ impl Editor {
                         theme::panel_alt()
                     };
                     let save_fg = if save_enabled {
-                        Color32::WHITE
+                        theme::text_on(save_fill)
                     } else {
                         theme::text_dim()
                     };
@@ -1190,18 +1329,20 @@ impl Editor {
                             save_enabled,
                             egui::Button::new(RichText::new(save_label).size(13.0).color(save_fg))
                                 .fill(save_fill)
+                                .corner_radius(egui::CornerRadius::same(6))
                                 .min_size(Vec2::new(84.0, 30.0)),
                         )
                         .clicked()
                     {
                         want_save = true;
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     if ui
                         .add(
                             egui::Button::new(RichText::new("Cancel").size(13.0).color(theme::text()))
-                                .fill(theme::panel_alt())
+                                .fill(if dark { theme::panel_alt() } else { theme::panel() })
                                 .stroke(Stroke::new(1.0, theme::divider()))
+                                .corner_radius(egui::CornerRadius::same(6))
                                 .min_size(Vec2::new(84.0, 30.0)),
                         )
                         .clicked()
@@ -1253,32 +1394,80 @@ impl Editor {
     fn draw_empty_gate(
         &self,
         ui: &mut egui::Ui,
+        icon: &str,
+        heading: &str,
         message: &str,
         button_label: &str,
         clicked: &mut bool,
     ) {
-        let avail = ui.available_height();
-        ui.add_space((avail * 0.34).max(32.0));
-        ui.vertical_centered(|ui| {
-            ui.set_max_width(400.0);
-            ui.add(
-                egui::Label::new(RichText::new(message).size(13.5).color(theme::text())).wrap(),
-            );
-            ui.add_space(16.0);
-            if ui
-                .add(
-                    egui::Button::new(RichText::new(button_label).size(13.0).color(Color32::WHITE))
-                        .fill(theme::accent())
-                        .min_size(Vec2::new(140.0, 32.0)),
+        let dark = theme::is_dark();
+        let accent = theme::accent();
+        let avail = ui.available_rect_before_wrap();
+        let full = Rect::from_min_size(
+            avail.min,
+            Vec2::new(avail.width().max(320.0), avail.height().max(260.0)),
+        );
+        ui.allocate_rect(full, Sense::hover());
+
+        let card_w = (full.width() - 48.0).clamp(280.0, 440.0);
+        let card_h = 236.0f32.min((full.height() - 32.0).max(200.0));
+        let card_rect = Rect::from_center_size(full.center(), Vec2::new(card_w, card_h));
+
+        let card_bg = if dark { theme::panel_dark() } else { theme::faint_bg() };
+        let card_border = theme::divider().gamma_multiply(if dark { 0.8 } else { 0.9 });
+        let p = ui.painter();
+        p.rect_filled(card_rect, egui::CornerRadius::same(12), card_bg);
+        p.rect_stroke(
+            card_rect,
+            egui::CornerRadius::same(12),
+            Stroke::new(1.0, card_border),
+            StrokeKind::Inside,
+        );
+
+        let mut card_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(card_rect.shrink2(Vec2::new(28.0, 22.0)))
+                .layout(Layout::top_down(Align::Center)),
+        );
+        card_ui.add_space(4.0);
+        let (badge, _) = card_ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
+        card_ui.painter().circle_filled(
+            badge.center(),
+            24.0,
+            accent.gamma_multiply(if dark { 0.18 } else { 0.12 }),
+        );
+        rustudio_engine::ti::paint(
+            card_ui.painter(),
+            Rect::from_center_size(badge.center(), Vec2::splat(22.0)),
+            icon,
+            accent,
+        );
+        card_ui.add_space(12.0);
+        card_ui.label(RichText::new(heading).size(15.5).strong().color(theme::text()));
+        card_ui.add_space(6.0);
+        card_ui.add(
+            egui::Label::new(RichText::new(message).size(13.0).color(theme::text_dim())).wrap(),
+        );
+        card_ui.add_space(18.0);
+        if card_ui
+            .add(
+                egui::Button::new(
+                    RichText::new(button_label)
+                        .size(13.0)
+                        .color(theme::text_on(accent)),
                 )
-                .clicked()
-            {
-                *clicked = true;
-            }
-        });
+                .fill(accent)
+                .corner_radius(egui::CornerRadius::same(6))
+                .min_size(Vec2::new(164.0, 34.0)),
+            )
+            .clicked()
+        {
+            *clicked = true;
+        }
     }
 
     fn draw_studio_search_bar(&mut self, ui: &mut egui::Ui, enabled: bool) -> Rect {
+        let dark = theme::is_dark();
         let h = 34.0;
         let w = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::empty());
@@ -1292,8 +1481,8 @@ impl Editor {
         };
         ui.painter().rect(
             rect,
-            3.0,
-            theme::panel_dark(),
+            6.0,
+            if dark { theme::panel_dark() } else { theme::faint_bg() },
             Stroke::new(1.0, border),
             StrokeKind::Inside,
         );
@@ -1397,9 +1586,9 @@ impl Editor {
             .fixed_pos(Pos2::new(anchor.min.x, anchor.max.y + 2.0))
             .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(theme::panel_dark())
+                    .fill(if theme::is_dark() { theme::panel_dark() } else { theme::panel() })
                     .stroke(Stroke::new(1.0, theme::divider()))
-                    .corner_radius(3.0)
+                    .corner_radius(6.0)
                     .inner_margin(Margin::symmetric(0, 4))
                     .show(ui, |ui| {
                         ui.set_width(anchor.width());
@@ -1546,7 +1735,7 @@ impl Editor {
         if let Some(hit) = picked {
             self.collaborate
                 .pending
-                .add_hit(&snap.collaborators, &hit, snap.owner_type);
+                .add_hit(&snap.collaborators, &hit);
             self.collaborate.search_query.clear();
             self.collaborate.search_results.clear();
             self.collaborate.search_sent_query.clear();
@@ -1637,21 +1826,37 @@ impl Editor {
             let presence = peer.map(|p| !p.idle);
 
             let (row_rect, _) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), Sense::empty());
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::empty());
+            let row_divider = theme::divider().gamma_multiply(if theme::is_dark() { 0.55 } else { 0.78 });
             ui.painter().hline(
                 row_rect.x_range(),
                 row_rect.max.y,
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(53, 55, 65, 110)),
+                Stroke::new(1.0, row_divider),
             );
 
-            let mut row_ui = ui.new_child(
+            let right_w = if entry.is_owner || !snap.can_manage {
+                120.0
+            } else {
+                190.0
+            };
+            let left_rect = Rect::from_min_max(
+                row_rect.min,
+                Pos2::new((row_rect.max.x - right_w).max(row_rect.min.x + 120.0), row_rect.max.y),
+            );
+            let right_rect = Rect::from_min_max(
+                Pos2::new(left_rect.max.x + 4.0, row_rect.min.y),
+                row_rect.max,
+            );
+
+            let mut left_ui = ui.new_child(
                 egui::UiBuilder::new()
-                    .max_rect(row_rect)
+                    .max_rect(left_rect)
                     .layout(Layout::left_to_right(Align::Center)),
             );
+            left_ui.set_clip_rect(left_rect);
 
             draw_avatar(
-                &mut row_ui,
+                &mut left_ui,
                 &self.collaborate.avatars,
                 entry.subject_type,
                 entry.subject_id,
@@ -1659,9 +1864,9 @@ impl Editor {
                 34.0,
                 presence,
             );
-            row_ui.add_space(10.0);
+            left_ui.add_space(10.0);
 
-            row_ui.vertical(|ui| {
+            left_ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
                 let primary = entry.display_name.as_deref().unwrap_or(&entry.name);
                 let mut name_rt = RichText::new(primary).size(13.0).color(if is_removing {
@@ -1672,7 +1877,7 @@ impl Editor {
                 if is_removing {
                     name_rt = name_rt.strikethrough();
                 }
-                ui.label(name_rt);
+                ui.add(egui::Label::new(name_rt).truncate());
 
                 let mut sub = match entry.subject_type {
                     SubjectType::User => format!("@{}", entry.name),
@@ -1698,10 +1903,15 @@ impl Editor {
                 } else if is_removing {
                     sub.push_str(" · Will be removed");
                 }
-                ui.label(RichText::new(sub).size(11.5).color(theme::text_dim()));
+                ui.add(egui::Label::new(RichText::new(sub).size(11.5).color(theme::text_dim())).truncate());
             });
 
-            row_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let mut right_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(right_rect)
+                    .layout(Layout::right_to_left(Align::Center)),
+            );
+            right_ui.scope(|ui| {
                 if entry.is_owner {
                     ui.label(RichText::new("Owner").size(13.0).color(theme::text_dim()));
                 } else if !snap.can_manage {
@@ -1812,19 +2022,29 @@ impl Editor {
         open_script_guid: &mut Option<(String, Option<usize>)>,
     ) {
         let (row_rect, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), Sense::empty());
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::empty());
+        let row_divider = theme::divider().gamma_multiply(if theme::is_dark() { 0.55 } else { 0.78 });
         ui.painter().hline(
             row_rect.x_range(),
             row_rect.max.y,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(53, 55, 65, 110)),
+            Stroke::new(1.0, row_divider),
         );
-        let mut row_ui = ui.new_child(
+        let left_rect = Rect::from_min_max(
+            row_rect.min,
+            Pos2::new((row_rect.max.x - 140.0).max(row_rect.min.x + 120.0), row_rect.max.y),
+        );
+        let right_rect = Rect::from_min_max(
+            Pos2::new(left_rect.max.x + 4.0, row_rect.min.y),
+            row_rect.max,
+        );
+        let mut left_ui = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(row_rect)
+                .max_rect(left_rect)
                 .layout(Layout::left_to_right(Align::Center)),
         );
+        left_ui.set_clip_rect(left_rect);
         draw_avatar(
-            &mut row_ui,
+            &mut left_ui,
             &self.collaborate.avatars,
             owner_kind,
             owner_id,
@@ -1832,10 +2052,10 @@ impl Editor {
             34.0,
             peer.map(|p| !p.idle),
         );
-        row_ui.add_space(10.0);
-        row_ui.vertical(|ui| {
+        left_ui.add_space(10.0);
+        left_ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(RichText::new(owner_name).size(13.0).color(theme::text()));
+            ui.add(egui::Label::new(RichText::new(owner_name).size(13.0).color(theme::text())).truncate());
             let mut sub = match owner_kind {
                 SubjectType::Group => format!("Group · #{owner_id}"),
                 _ => format!("@{owner_name}"),
@@ -1849,14 +2069,17 @@ impl Editor {
                     sub.push_str(" · Editing now");
                 }
             }
-            ui.label(RichText::new(sub).size(11.5).color(theme::text_dim()));
+            ui.add(egui::Label::new(RichText::new(sub).size(11.5).color(theme::text_dim())).truncate());
         });
-        row_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new("Owner").size(13.0).color(theme::text_dim()));
-            if let Some(p) = peer {
-                Self::draw_inline_peer_actions(ui, p, fly_cframe, open_script_guid);
-            }
-        });
+        let mut right_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(right_rect)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        right_ui.label(RichText::new("Owner").size(13.0).color(theme::text_dim()));
+        if let Some(p) = peer {
+            Self::draw_inline_peer_actions(&mut right_ui, p, fly_cframe, open_script_guid);
+        }
     }
 
     fn draw_live_peers_fallback(
@@ -1879,19 +2102,29 @@ impl Editor {
         open_script_guid: &mut Option<(String, Option<usize>)>,
     ) {
         let (row_rect, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), Sense::empty());
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::empty());
+        let row_divider = theme::divider().gamma_multiply(if theme::is_dark() { 0.55 } else { 0.78 });
         ui.painter().hline(
             row_rect.x_range(),
             row_rect.max.y,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(53, 55, 65, 110)),
+            Stroke::new(1.0, row_divider),
         );
-        let mut row_ui = ui.new_child(
+        let left_rect = Rect::from_min_max(
+            row_rect.min,
+            Pos2::new((row_rect.max.x - 140.0).max(row_rect.min.x + 120.0), row_rect.max.y),
+        );
+        let right_rect = Rect::from_min_max(
+            Pos2::new(left_rect.max.x + 4.0, row_rect.min.y),
+            row_rect.max,
+        );
+        let mut left_ui = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(row_rect)
+                .max_rect(left_rect)
                 .layout(Layout::left_to_right(Align::Center)),
         );
+        left_ui.set_clip_rect(left_rect);
         draw_avatar(
-            &mut row_ui,
+            &mut left_ui,
             &self.collaborate.avatars,
             SubjectType::User,
             peer.user_id,
@@ -1899,10 +2132,10 @@ impl Editor {
             34.0,
             Some(!peer.idle),
         );
-        row_ui.add_space(10.0);
-        row_ui.vertical(|ui| {
+        left_ui.add_space(10.0);
+        left_ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(RichText::new(&peer.name).size(13.0).color(theme::text()));
+            ui.add(egui::Label::new(RichText::new(&peer.name).size(13.0).color(theme::text())).truncate());
             let state = if peer.is_self {
                 "You · In session"
             } else if peer.idle {
@@ -1910,12 +2143,15 @@ impl Editor {
             } else {
                 "Editing now"
             };
-            ui.label(RichText::new(state).size(11.5).color(theme::text_dim()));
+            ui.add(egui::Label::new(RichText::new(state).size(11.5).color(theme::text_dim())).truncate());
         });
-        row_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new("Edit").size(13.0).color(theme::text_dim()));
-            Self::draw_inline_peer_actions(ui, peer, fly_cframe, open_script_guid);
-        });
+        let mut right_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(right_rect)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        right_ui.label(RichText::new("Edit").size(13.0).color(theme::text_dim()));
+        Self::draw_inline_peer_actions(&mut right_ui, peer, fly_cframe, open_script_guid);
     }
 
     fn draw_inline_peer_actions(
@@ -1996,11 +2232,7 @@ mod tests {
         let mut pending = PendingEdits::default();
         assert!(pending.is_empty(&baseline));
 
-        pending.add_hit(
-            &baseline,
-            &hit(SubjectType::User, 30, "Charlie", "Chuck", true),
-            CreatorKind::User,
-        );
+        pending.add_hit(&baseline, &hit(SubjectType::User, 30, "Charlie", "Chuck", true));
         pending.set_action(
             &baseline,
             SubjectKey { kind: SubjectType::User, id: 10 },
@@ -2065,55 +2297,6 @@ mod tests {
     }
 
     #[test]
-    fn non_friend_and_group_collaborators_default_to_play_only() {
-        let baseline = Vec::new();
-        let mut pending = PendingEdits::default();
-        pending.add_hit(
-            &baseline,
-            &hit(SubjectType::User, 41, "stranger", "Stranger", false),
-            CreatorKind::User,
-        );
-        pending.add_hit(
-            &baseline,
-            &hit(SubjectType::Group, 42, "group", "Group", false),
-            CreatorKind::User,
-        );
-        assert_eq!(pending.added.len(), 2);
-        assert_eq!(pending.added[0].action, CollaboratorAction::Play);
-        assert_eq!(pending.added[0].allowed_actions, vec![CollaboratorAction::Play]);
-        assert_eq!(pending.added[1].action, CollaboratorAction::Play);
-        assert_eq!(pending.added[1].allowed_actions, vec![CollaboratorAction::Play]);
-    }
-
-    #[test]
-    fn friend_user_collaborator_can_default_to_edit() {
-        let baseline = Vec::new();
-        let mut pending = PendingEdits::default();
-        pending.add_hit(
-            &baseline,
-            &hit(SubjectType::User, 43, "friend", "Friend", true),
-            CreatorKind::User,
-        );
-        assert_eq!(pending.added[0].action, CollaboratorAction::Edit);
-        assert_eq!(pending.added[0].allowed_actions, vec![CollaboratorAction::Play, CollaboratorAction::Edit]);
-    }
-
-    #[test]
-    fn group_owned_individual_users_remain_play_only_even_when_they_are_friends() {
-        let baseline = Vec::new();
-        let mut pending = PendingEdits::default();
-        let friend = hit(SubjectType::User, 44, "friend", "Friend", true);
-        pending.add_hit(&baseline, &friend, CreatorKind::Group);
-
-        assert_eq!(pending.added[0].action, CollaboratorAction::Play);
-        assert_eq!(pending.added[0].allowed_actions, vec![CollaboratorAction::Play]);
-
-        let key = pending.added[0].key();
-        pending.set_action(&baseline, key, CollaboratorAction::Edit);
-        assert_eq!(pending.added[0].action, CollaboratorAction::Play);
-    }
-
-    #[test]
     fn search_ranks_friends_first_and_deduplicates_remote_hits() {
         let friends = vec![
             hit(SubjectType::User, 1, "my_alex_dev", "MyAlex", true),
@@ -2143,5 +2326,222 @@ mod tests {
         assert_eq!(empty.friends.len(), 4);
         assert!(empty.users.is_empty());
         assert!(empty.groups.is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn dirty_cloud_editor() -> (egui::Context, crate::app::RustudioApp, CloudOrigin) {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::test_empty(),
+            false,
+        );
+        let origin = CloudOrigin {
+            universe_id: 111,
+            place_id: 222,
+            version: 3,
+            name: "My Place".into(),
+            experience: "My Game".into(),
+            root_place_id: 222,
+            creator_id: 1,
+            creator_type: rustudio_account::CreatorKind::User,
+            creator_name: "tester".into(),
+            team_create: Some(false),
+            local_copy: false,
+        };
+        app.ed.game.doc.cloud = Some(origin.clone());
+        let ws = app
+            .ed
+            .game
+            .doc
+            .find_child(app.ed.game.doc.dom.root_ref(), "Workspace")
+            .expect("Workspace");
+        app.ed.game.doc.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Part").with_name("LocalPart"),
+        );
+        assert!(app.ed.game.doc.dirty());
+        (ctx, app, origin)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sample_snapshot(universe_id: u64, tc_enabled: Option<bool>) -> CollaborateSnapshot {
+        CollaborateSnapshot {
+            universe_id,
+            owner_id: 1,
+            owner_type: rustudio_account::CreatorKind::User,
+            owner_name: "tester".into(),
+            can_manage: true,
+            can_cloud_edit: true,
+            can_collaborate: Some(true),
+            team_create_enabled: tc_enabled,
+            team_create_reason: None,
+            collaborators: Vec::new(),
+            active_members: Vec::new(),
+            friends: Vec::new(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn enabling_team_create_triggers_join_prompt_when_dirty() {
+        let (ctx, mut app, origin) = dirty_cloud_editor();
+        let ed = &mut app.ed;
+        ed.collaborate.loaded_universe = Some(111);
+        ed.collaborate.snapshot = Some(sample_snapshot(111, Some(false)));
+        ed.cloud.status = Some((
+            111,
+            rustudio_account::TeamCreateStatus {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        ));
+        ed.collaborate.load_gen = 5;
+        ed.collaborate.toggling_tc = true;
+        ed.collaborate
+            .tx
+            .send(CollabMsg::TeamCreateToggled {
+                gen: 5,
+                universe_id: 111,
+                enabled: true,
+                res: Ok(()),
+            })
+            .unwrap();
+
+        ed.collaborate_poll(&ctx, Some(origin));
+
+        assert!(!ed.collaborate.toggling_tc);
+        assert_eq!(
+            ed.collaborate
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.team_create_enabled),
+            Some(true)
+        );
+        assert_eq!(ed.cloud.status.as_ref().and_then(|(_, s)| s.enabled), Some(true));
+        assert!(matches!(
+            ed.confirm_discard,
+            Some(crate::app::PendingAction::JoinTeamCreate(ref o))
+                if o.universe_id == 111 && o.place_id == 222
+        ));
+        assert!(!ed.live_session_open());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn disabling_team_create_does_not_trigger_join() {
+        let (ctx, mut app, origin) = dirty_cloud_editor();
+        let ed = &mut app.ed;
+        ed.collaborate.loaded_universe = Some(111);
+        ed.collaborate.snapshot = Some(sample_snapshot(111, Some(true)));
+        ed.collaborate.load_gen = 7;
+        ed.collaborate.toggling_tc = true;
+        ed.collaborate
+            .tx
+            .send(CollabMsg::TeamCreateToggled {
+                gen: 7,
+                universe_id: 111,
+                enabled: false,
+                res: Ok(()),
+            })
+            .unwrap();
+
+        ed.collaborate_poll(&ctx, Some(origin));
+
+        assert!(!ed.collaborate.toggling_tc);
+        assert_eq!(
+            ed.collaborate
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.team_create_enabled),
+            Some(false)
+        );
+        assert!(ed.confirm_discard.is_none());
+        assert!(ed.cloud.join.is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn saving_edit_collaborator_auto_joins_after_reload_confirms_team_create() {
+        let (ctx, mut app, origin) = dirty_cloud_editor();
+        let ed = &mut app.ed;
+        ed.cloud.live_collaborators_open = true;
+        ed.collaborate.loaded_universe = Some(111);
+        ed.collaborate.snapshot = Some(sample_snapshot(111, Some(true)));
+        ed.collaborate.load_gen = 9;
+        ed.collaborate.saving = true;
+        ed.collaborate
+            .tx
+            .send(CollabMsg::Saved {
+                gen: 9,
+                universe_id: 111,
+                granted_edit: true,
+                res: Ok(()),
+            })
+            .unwrap();
+
+        ed.collaborate_poll(&ctx, Some(origin.clone()));
+        assert!(!ed.collaborate.saving);
+        assert_eq!(ed.collaborate.join_after_load, Some(111));
+
+        let next_gen = ed.collaborate.load_gen;
+        ed.collaborate
+            .tx
+            .send(CollabMsg::Loaded {
+                gen: next_gen,
+                universe_id: 111,
+                res: Ok(sample_snapshot(111, Some(true))),
+            })
+            .unwrap();
+
+        ed.collaborate_poll(&ctx, Some(origin));
+        assert_eq!(ed.collaborate.join_after_load, None);
+        assert!(!ed.cloud.live_collaborators_open);
+        assert!(matches!(
+            ed.confirm_discard,
+            Some(crate::app::PendingAction::JoinTeamCreate(ref o))
+                if o.universe_id == 111 && o.place_id == 222
+        ));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn saving_play_only_collaborator_does_not_auto_join() {
+        let (ctx, mut app, origin) = dirty_cloud_editor();
+        let ed = &mut app.ed;
+        ed.cloud.live_collaborators_open = true;
+        ed.collaborate.loaded_universe = Some(111);
+        ed.collaborate.snapshot = Some(sample_snapshot(111, Some(true)));
+        ed.collaborate.load_gen = 11;
+        ed.collaborate.saving = true;
+        ed.collaborate
+            .tx
+            .send(CollabMsg::Saved {
+                gen: 11,
+                universe_id: 111,
+                granted_edit: false,
+                res: Ok(()),
+            })
+            .unwrap();
+
+        ed.collaborate_poll(&ctx, Some(origin.clone()));
+        assert_eq!(ed.collaborate.join_after_load, None);
+
+        let next_gen = ed.collaborate.load_gen;
+        ed.collaborate
+            .tx
+            .send(CollabMsg::Loaded {
+                gen: next_gen,
+                universe_id: 111,
+                res: Ok(sample_snapshot(111, Some(true))),
+            })
+            .unwrap();
+
+        ed.collaborate_poll(&ctx, Some(origin));
+        assert!(ed.confirm_discard.is_none());
+        assert!(ed.cloud.live_collaborators_open);
     }
 }

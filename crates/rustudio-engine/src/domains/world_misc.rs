@@ -222,6 +222,11 @@ pub fn wire_geometry(d: &rustudio_core::doc::Document) -> (Vec<([f32; 3], [f32; 
         let Some(adornee) = refp(d, r, "Adornee") else { continue };
         let base = if is_part(d, adornee) {
             xf(d, adornee, "CFrame")
+        } else if d
+            .class_of(adornee)
+            .is_some_and(|c| rustudio_core::doc::is_a(&c, "Attachment"))
+        {
+            rustudio_core::attachment::world(d, adornee, true)
         } else {
             match d.dom.get_by_ref(adornee).and_then(|i| i.properties.get(&rbx_dom_weak::ustr("WorldPivotData")).cloned()) {
                 Some(Variant::OptionalCFrame(Some(cf))) => Some(Xform::from_cframe(&cf)),
@@ -484,9 +489,15 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                     let mut seen = std::collections::HashSet::new();
                     for p in &parts {
                         for j in g.joints_of(*p) {
-                            if d.class_of(j).is_some_and(|c| c == "HingeConstraint")
-                                && rustudio_render::scene::enum_u32(d.prop(j, "ActuatorType")) == Some(1)
-                            {
+                            let Some(cls) = d.class_of(j) else { continue };
+                            let enabled = !matches!(d.prop(j, "Enabled"), Some(Variant::Bool(false)));
+                            if !enabled {
+                                continue;
+                            }
+                            let is_hinge = (cls == "HingeConstraint"
+                                && rustudio_render::scene::enum_u32(d.prop(j, "ActuatorType")) == Some(1))
+                                || cls == "Rotate";
+                            if is_hinge {
                                 seen.insert(j);
                             }
                         }
@@ -494,7 +505,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                     seen.len()
                 })
             };
-            Value::Integer(n as i64)
+            crate::lua_int(n as i64)
         }
         ("StarterGear", "Loaded") => Value::Boolean(false),
         ("ProceduralModel", "GenerationError") => Value::String(lua.create_string("")?),

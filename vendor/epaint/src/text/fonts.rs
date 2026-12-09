@@ -1069,14 +1069,20 @@ impl FontsImpl {
         let mut fonts_by_name: ahash::HashMap<String, FontFaceKey> = Default::default();
         for (name, font_data) in &definitions.font_data {
             let blob = blob_from_font_data(font_data);
-            let font_face = FontFace::new(
+            let font_face = match FontFace::new(
                 options,
                 name.clone(),
                 blob,
                 font_data.index,
                 font_data.tweak.clone(),
-            )
-            .unwrap_or_else(|err| panic!("Error parsing {name:?} TTF/OTF font file: {err}"));
+            ) {
+                Ok(face) => face,
+                Err(err) if name.starts_with("rbx:fallback") => {
+                    log::warn!("Skipping unreadable fallback font {name:?}: {err}");
+                    continue;
+                }
+                Err(err) => panic!("Error parsing {name:?} TTF/OTF font file: {err}"),
+            };
             let key = FontFaceKey::new();
             fonts_by_id.insert(key, font_face);
             fonts_by_name.insert(name.clone(), key);

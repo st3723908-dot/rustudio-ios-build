@@ -461,6 +461,82 @@ pub fn push(batches: &mut Vec<GuiBatch>, texture: egui::TextureId, vertices: imp
     push_wrap(batches, texture, false, vertices, indices);
 }
 
+/// Returns a finished non-surface `GuiBatch` to `pool` so subsequent frames
+/// reuse its `vertices` / `indices` heap buffers instead of reallocating them.
+pub fn recycle_batch(pool: &mut Vec<GuiBatch>, mut batch: GuiBatch) {
+    const MAX_POOL: usize = 256;
+    const MAX_VERTS_CAP: usize = 65_536;
+    const MAX_INDICES_CAP: usize = 131_072;
+    batch.texture = None;
+    batch.wrap = false;
+    batch.surface = None;
+    batch.vertices.clear();
+    batch.indices.clear();
+    if batch.vertices.capacity() == 0 && batch.indices.capacity() == 0 {
+        return;
+    }
+    if batch.vertices.capacity() > MAX_VERTS_CAP {
+        batch.vertices.shrink_to(MAX_VERTS_CAP);
+    }
+    if batch.indices.capacity() > MAX_INDICES_CAP {
+        batch.indices.shrink_to(MAX_INDICES_CAP);
+    }
+    if pool.len() < MAX_POOL {
+        pool.push(batch);
+    }
+}
+
+/// Like `push`, reusing a pooled `GuiBatch` allocation when starting a new batch.
+pub fn push_pooled(
+    batches: &mut Vec<GuiBatch>,
+    pool: &mut Vec<GuiBatch>,
+    texture: egui::TextureId,
+    vertices: impl IntoIterator<Item = GuiVertex>,
+    indices: &[u32],
+) {
+    if batches.last().is_none_or(|b| b.texture != Some(texture) || b.wrap || b.surface.is_some()) {
+        let mut b = pool.pop().unwrap_or_default();
+        b.texture = Some(texture);
+        b.wrap = false;
+        b.surface = None;
+        b.vertices.clear();
+        b.indices.clear();
+        batches.push(b);
+    }
+    let b = batches.last_mut().expect("batch");
+    let base = b.vertices.len() as u32;
+    b.vertices.extend(vertices);
+    b.indices.extend(indices.iter().map(|i| base + i));
+}
+
+/// Appends an already-built `GuiBatch` into `batches`, moving its buffers
+/// directly when a new batch is needed or merging and recycling into `pool`.
+pub fn push_batch(batches: &mut Vec<GuiBatch>, pool: &mut Vec<GuiBatch>, batch: GuiBatch) {
+    let Some(texture) = batch.texture else {
+        recycle_batch(pool, batch);
+        return;
+    };
+    if batch.surface.is_some() || batch.indices.is_empty() {
+        if !batch.is_empty() {
+            batches.push(batch);
+        } else {
+            recycle_batch(pool, batch);
+        }
+        return;
+    }
+    if let Some(last) = batches
+        .last_mut()
+        .filter(|b| b.texture == Some(texture) && b.wrap == batch.wrap && b.surface.is_none())
+    {
+        let base = last.vertices.len() as u32;
+        last.vertices.extend_from_slice(&batch.vertices);
+        last.indices.extend(batch.indices.iter().map(|i| base + i));
+        recycle_batch(pool, batch);
+    } else {
+        batches.push(batch);
+    }
+}
+
 /// `push`, with the texture sampled repeating (`wrap`) or clamped.
 pub fn push_wrap(batches: &mut Vec<GuiBatch>, texture: egui::TextureId, wrap: bool, vertices: impl IntoIterator<Item = GuiVertex>, indices: &[u32]) {
     if batches.last().is_none_or(|b| b.texture != Some(texture) || b.wrap != wrap || b.surface.is_some()) {
@@ -807,7 +883,9 @@ fn vs_particle(v: ParticleIn, @builtin(vertex_index) vi: u32) -> VOut {
     let t = fx_transmit(v.centre, v.glass);
     // Unpremultiplied vertex colour; glass dims alpha only (ParticleCustomFS).
     o.color = vec4<f32>(v.color.rgb, v.color.a * t);
-    o.dist = length(p - tone.cam.xyz);
+    // Precompute fog keep factor (1 - fog) per vertex so particle fragment
+    // shaders avoid running exp2() on every pixel of huge close-up quads.
+    o.dist = 1.0 - fog_amount(length(p - tone.cam.xyz));
     o.world = p;
     o.beam_sun = vec3<f32>(0.0);
     o.beam_grid = 0.0;
@@ -850,7 +928,7 @@ fn vs_sparkles(v: ParticleIn, @builtin(vertex_index) vi: u32) -> VOut {
     o.soft = vec2<f32>(v.soft, select(0.0, v.zoffset, v.soft > 0.0));
     let t = fx_transmit(v.centre, v.glass);
     o.color = vec4<f32>(v.color.rgb, v.color.a * t);
-    o.dist = length(p - tone.cam.xyz);
+    o.dist = 1.0 - fog_amount(length(p - tone.cam.xyz));
     o.world = p;
     o.beam_sun = vec3<f32>(0.0);
     o.beam_grid = 0.0;
@@ -1034,22 +1112,30 @@ fn fs_fx_strip(in: VOut) -> @location(0) vec4<f32> {
 // R10G10B10A2 scene encoding.
 @fragment
 fn fs_fx_particle(in: VOut) -> @location(0) vec4<f32> {
-    let f0 = textureSample(tex, samp, in.uv);
-    let f1 = textureSample(tex, samp, in.uv2);
-    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
+    let dx = dpdx(in.uv);
+    let dy = dpdy(in.uv);
+    let f0 = textureSampleGrad(tex, samp, in.uv, dx, dy);
+    var f1 = f0;
+    if (in.blend > 0.0) {
+        f1 = textureSampleGrad(tex, samp, in.uv2, dx, dy);
+    }
     let tex_a = mix(f0.a, f1.a, in.blend);
-    if (in.color.a * tex_a <= 0.0 || in.pos.z < s * (1.0 - 0.0015)) {
+    var v_a = in.color.a * in.dist;
+    if (v_a * tex_a <= 1e-4) {
         discard;
     }
-    let c = mix(f0.rgb * f0.a, f1.rgb * f1.a, in.blend) * in.color.rgb;
-    let lin = c * c * in.light;
-    let enc = sqrt(clamp(max(lin, vec3<f32>(0.0)) * tone.fog_rgb.w, vec3<f32>(0.0), vec3<f32>(1.0)));
-    var v_a = in.color.a * (1.0 - fog_amount(in.dist));
+    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
+    if (in.pos.z < s * (1.0 - 0.0015)) {
+        discard;
+    }
     if (in.soft.x > 0.0) {
         let sd = select(SOFT_DEPTH_MAX, min(tone.e_on.z / max(s, 1e-9), SOFT_DEPTH_MAX), s > 0.0);
         let pd = min(in.vw - in.soft.y, SOFT_DEPTH_MAX - 1.0 / in.soft.x);
         v_a *= clamp(abs(sd - pd) * in.soft.x, 0.0, 1.0);
     }
+    let c = mix(f0.rgb * f0.a, f1.rgb * f1.a, in.blend) * in.color.rgb;
+    let lin = c * c * in.light;
+    let enc = sqrt(clamp(max(lin, vec3<f32>(0.0)) * tone.fog_rgb.w, vec3<f32>(0.0), vec3<f32>(1.0)));
     return vec4<f32>(enc * v_a, v_a * tex_a * in.alpha_mul);
 }
 
@@ -1060,9 +1146,12 @@ fn fs_fx_particle(in: VOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_fx_sparkles(in: VOut) -> @location(0) vec4<f32> {
     let f0 = textureSample(tex, samp, in.uv);
-    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
     let f2 = f0.a;
-    if (in.color.a * f2 <= 0.0 || in.pos.z < s * (1.0 - 0.0015)) {
+    if (in.color.a * f2 <= 1e-4) {
+        discard;
+    }
+    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
+    if (in.pos.z < s * (1.0 - 0.0015)) {
         discard;
     }
     let f1 = in.light;
@@ -1070,7 +1159,7 @@ fn fs_fx_sparkles(in: VOut) -> @location(0) vec4<f32> {
     let f7 = select(mix(f1, f0.rgb, vec3<f32>(f3 - 1.0)), f1 * f3, f2 < 0.5);
     let f11 = f7 * in.color.a;
     let f15 = sqrt(clamp((f11 * f11) * tone.fog_rgb.w, vec3<f32>(0.0), vec3<f32>(1.0)));
-    let f19 = 1.0 - fog_amount(in.dist);
+    let f19 = in.dist;
     return vec4<f32>(f15 * f19, (in.alpha_mul * f2) * (in.color.a * f19));
 }
 
@@ -1082,9 +1171,12 @@ fn fs_fx_sparkles(in: VOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_fx_curve_add(in: VOut) -> @location(0) vec4<f32> {
     let f0 = textureSample(tex, samp, in.uv);
+    var a = f0.a * in.color.a * in.dist;
+    if (a <= 1e-4) {
+        discard;
+    }
     let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    var a = f0.a * in.color.a * (1.0 - fog_amount(in.dist));
-    if (a <= 0.0 || in.pos.z < s * (1.0 - 0.0015)) {
+    if (in.pos.z < s * (1.0 - 0.0015)) {
         discard;
     }
     if (in.soft.x > 0.0) {
@@ -1106,9 +1198,12 @@ fn fs_fx_curve_add(in: VOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_fx_curve_crazy(in: VOut) -> @location(0) vec4<f32> {
     let f0 = textureSample(tex, samp, in.uv);
+    var a = f0.a * in.color.a * in.dist;
+    if (a <= 1e-4) {
+        discard;
+    }
     let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    var a = f0.a * in.color.a * (1.0 - fog_amount(in.dist));
-    if (a <= 0.0 || in.pos.z < s * (1.0 - 0.0015)) {
+    if (in.pos.z < s * (1.0 - 0.0015)) {
         discard;
     }
     if (in.soft.x > 0.0) {
@@ -1128,9 +1223,12 @@ fn fs_fx_curve_crazy(in: VOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_fx_curve_modulate(in: VOut) -> @location(0) vec4<f32> {
     let f0 = textureSample(tex, samp, in.uv);
+    var a = f0.a * in.color.a * in.dist;
+    if (a <= 1e-4) {
+        discard;
+    }
     let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    var a = f0.a * in.color.a * (1.0 - fog_amount(in.dist));
-    if (a <= 0.0 || in.pos.z < s * (1.0 - 0.0015)) {
+    if (in.pos.z < s * (1.0 - 0.0015)) {
         discard;
     }
     if (in.soft.x > 0.0) {
@@ -1180,32 +1278,43 @@ fn fs_hdr_strip(in: VOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_hdr_particle(in: VOut) -> @location(0) vec4<f32> {
-    let f0 = textureSample(tex, samp, in.uv);
-    let f1 = textureSample(tex, samp, in.uv2);
-    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
+    let dx = dpdx(in.uv);
+    let dy = dpdy(in.uv);
+    let f0 = textureSampleGrad(tex, samp, in.uv, dx, dy);
+    var f1 = f0;
+    if (in.blend > 0.0) {
+        f1 = textureSampleGrad(tex, samp, in.uv2, dx, dy);
+    }
     let tex_a = mix(f0.a, f1.a, in.blend);
-    if (in.color.a * tex_a <= 0.0 || in.pos.z < s * (1.0 - 0.0015)) {
+    var v_a = in.color.a * in.dist;
+    if (v_a * tex_a <= 1e-4) {
         discard;
     }
-    let c = mix(f0.rgb * f0.a, f1.rgb * f1.a, in.blend) * in.color.rgb;
-    let lin = c * c * in.light;
-    let cap = 1.0 / max(tone.fog_rgb.w, 1e-6);
-    let out_c = clamp(lin, vec3<f32>(0.0), vec3<f32>(cap));
-    var v_a = in.color.a * (1.0 - fog_amount(in.dist));
+    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
+    if (in.pos.z < s * (1.0 - 0.0015)) {
+        discard;
+    }
     if (in.soft.x > 0.0) {
         let sd = select(SOFT_DEPTH_MAX, min(tone.e_on.z / max(s, 1e-9), SOFT_DEPTH_MAX), s > 0.0);
         let pd = min(in.vw - in.soft.y, SOFT_DEPTH_MAX - 1.0 / in.soft.x);
         v_a *= clamp(abs(sd - pd) * in.soft.x, 0.0, 1.0);
     }
+    let c = mix(f0.rgb * f0.a, f1.rgb * f1.a, in.blend) * in.color.rgb;
+    let lin = c * c * in.light;
+    let cap = 1.0 / max(tone.fog_rgb.w, 1e-6);
+    let out_c = clamp(lin, vec3<f32>(0.0), vec3<f32>(cap));
     return vec4<f32>(out_c * v_a, v_a * tex_a * in.alpha_mul);
 }
 
 @fragment
 fn fs_hdr_sparkles(in: VOut) -> @location(0) vec4<f32> {
     let f0 = textureSample(tex, samp, in.uv);
-    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
     let f2 = f0.a;
-    if (in.color.a * f2 <= 0.0 || in.pos.z < s * (1.0 - 0.0015)) {
+    if (in.color.a * f2 <= 1e-4) {
+        discard;
+    }
+    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
+    if (in.pos.z < s * (1.0 - 0.0015)) {
         discard;
     }
     let f1 = in.light;
@@ -1214,16 +1323,19 @@ fn fs_hdr_sparkles(in: VOut) -> @location(0) vec4<f32> {
     let f11 = f7 * in.color.a;
     let cap = 1.0 / max(tone.fog_rgb.w, 1e-6);
     let out_c = clamp(f11 * f11, vec3<f32>(0.0), vec3<f32>(cap));
-    let f19 = 1.0 - fog_amount(in.dist);
+    let f19 = in.dist;
     return vec4<f32>(out_c * f19, (in.alpha_mul * f2) * (in.color.a * f19));
 }
 
 @fragment
 fn fs_hdr_curve_add(in: VOut) -> @location(0) vec4<f32> {
     let f0 = textureSample(tex, samp, in.uv);
+    var a = f0.a * in.color.a * in.dist;
+    if (a <= 1e-4) {
+        discard;
+    }
     let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    var a = f0.a * in.color.a * (1.0 - fog_amount(in.dist));
-    if (a <= 0.0 || in.pos.z < s * (1.0 - 0.0015)) {
+    if (in.pos.z < s * (1.0 - 0.0015)) {
         discard;
     }
     if (in.soft.x > 0.0) {
@@ -1241,9 +1353,12 @@ fn fs_hdr_curve_add(in: VOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_hdr_curve_crazy(in: VOut) -> @location(0) vec4<f32> {
     let f0 = textureSample(tex, samp, in.uv);
+    var a = f0.a * in.color.a * in.dist;
+    if (a <= 1e-4) {
+        discard;
+    }
     let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    var a = f0.a * in.color.a * (1.0 - fog_amount(in.dist));
-    if (a <= 0.0 || in.pos.z < s * (1.0 - 0.0015)) {
+    if (in.pos.z < s * (1.0 - 0.0015)) {
         discard;
     }
     if (in.soft.x > 0.0) {
@@ -1260,9 +1375,12 @@ fn fs_hdr_curve_crazy(in: VOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_hdr_curve_modulate(in: VOut) -> @location(0) vec4<f32> {
     let f0 = textureSample(tex, samp, in.uv);
+    var a = f0.a * in.color.a * in.dist;
+    if (a <= 1e-4) {
+        discard;
+    }
     let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    var a = f0.a * in.color.a * (1.0 - fog_amount(in.dist));
-    if (a <= 0.0 || in.pos.z < s * (1.0 - 0.0015)) {
+    if (in.pos.z < s * (1.0 - 0.0015)) {
         discard;
     }
     if (in.soft.x > 0.0) {
@@ -1366,6 +1484,10 @@ pub struct WorldGuiPass {
     white: wgpu::BindGroup,
     /// Last `gpu_health::oom_epoch()` reacted to by purging optional mips.
     last_oom_epoch: u64,
+    /// Reused per-frame staging vectors for `upload` / `record`.
+    scratch_vertices: Vec<GuiVertex>,
+    scratch_indices: Vec<u32>,
+    scratch_draws: Vec<(Kind, wgpu::BindGroup, u32, u32)>,
 }
 
 /// Studio's R10G10B10A2 sqrt-encoded scene target
@@ -1411,9 +1533,6 @@ struct DepthBinding {
 /// `WorldGuiPass::upload`'s result.
 struct Upload {
     depth_bg: wgpu::BindGroup,
-    /// GUI vertices / indices, strip vertices / indices, particles / sparkles
-    /// (`WorldGuiPass::bufs`).
-    draws: Vec<(Kind, wgpu::BindGroup, u32, u32)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2062,6 +2181,9 @@ impl WorldGuiPass {
             tex_groups: Default::default(),
             font_texture_update: None,
             last_oom_epoch: crate::gpu_health::oom_epoch(),
+            scratch_vertices: Vec::new(),
+            scratch_indices: Vec::new(),
+            scratch_draws: Vec::new(),
             sun_atlas: device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("unshadowed GUI fallback"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
                 mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
@@ -2456,9 +2578,12 @@ impl WorldGuiPass {
         let mut surfaces = self.surface.prepare(batches, |slot, n| {
             ensure_buf(device, slot, wgpu::BufferUsages::VERTEX, n * std::mem::size_of::<SurfaceVertex>()) / std::mem::size_of::<SurfaceVertex>()
         });
-        let mut vertices: Vec<GuiVertex> = Vec::new();
-        let mut indices: Vec<u32> = Vec::new();
-        let mut draws: Vec<(Kind, wgpu::BindGroup, u32, u32)> = Vec::new();
+        let mut vertices = std::mem::take(&mut self.scratch_vertices);
+        let mut indices = std::mem::take(&mut self.scratch_indices);
+        let mut draws = std::mem::take(&mut self.scratch_draws);
+        vertices.clear();
+        indices.clear();
+        draws.clear();
         // (the texture of the last draw when it is a SurfaceGui's: runs of
         // several GUIs with one texture are one draw)
         let mut surface_texture = None;
@@ -2515,7 +2640,10 @@ impl WorldGuiPass {
         }
         drop(texture_groups);
         drop(egui);
-        if draws.is_empty() {
+        self.scratch_vertices = vertices;
+        self.scratch_indices = indices;
+        self.scratch_draws = draws;
+        if self.scratch_draws.is_empty() {
             return None;
         }
         // Size all vertex/index/storage buffers BEFORE touching `self.staging`,
@@ -2557,12 +2685,12 @@ impl WorldGuiPass {
                     ensure_fixed_uniform_buf(device, g1, raw_glass_idx.len()),
                 )
             };
-            let (b0_cap, b1_cap) = if indices.is_empty() {
+            let (b0_cap, b1_cap) = if self.scratch_indices.is_empty() {
                 (0, 0)
             } else {
                 (
-                    ensure_buf(device, b0, v, std::mem::size_of_val(vertices.as_slice())),
-                    ensure_buf(device, b1, i, std::mem::size_of_val(indices.as_slice())),
+                    ensure_buf(device, b0, v, std::mem::size_of_val(self.scratch_vertices.as_slice())),
+                    ensure_buf(device, b1, i, std::mem::size_of_val(self.scratch_indices.as_slice())),
                 )
             };
             let b2_cap = ensure_buf(device, b2, v, std::mem::size_of_val(f.strips.as_slice()));
@@ -2573,6 +2701,7 @@ impl WorldGuiPass {
         let min_g0 = if self.storage_buffers { std::mem::size_of::<FxGlass>() } else { raw_glass.len() };
         let min_g1 = if self.storage_buffers { std::mem::size_of::<u32>() } else { raw_glass_idx.len() };
         if g0_cap < min_g0 || g1_cap < min_g1 {
+            self.scratch_draws.clear();
             return None;
         }
         let place_bytes: &[u8] = bytemuck::cast_slice(&self.surface.places);
@@ -2594,21 +2723,23 @@ impl WorldGuiPass {
         } else {
             bytemuck::cast_slice(&[0u32][..])
         };
-        let gui_v_count = (b0_cap / std::mem::size_of::<GuiVertex>()).min(vertices.len());
-        let gui_i_count = (b1_cap / std::mem::size_of::<u32>()).min(indices.len());
+        let gui_v_count = (b0_cap / std::mem::size_of::<GuiVertex>()).min(self.scratch_vertices.len());
+        let gui_i_count = (b1_cap / std::mem::size_of::<u32>()).min(self.scratch_indices.len());
         let strip_v_count = (b2_cap / std::mem::size_of::<FxVertex>()).min(f.strips.len());
         let strip_i_count = (b3_cap / std::mem::size_of::<u32>()).min(f.indices.len());
         let part_count = (b4_cap / std::mem::size_of::<FxParticle>()).min(f.particles.len());
 
         // Clamp/filter draw ranges to uploaded buffer bounds so out-of-bounds
         // GPU draws can never happen even under severe VRAM pressure.
-        draws.retain_mut(|(kind, _, start, end)| match kind {
+        let vertices_len = self.scratch_vertices.len();
+        let scratch_indices = &self.scratch_indices;
+        self.scratch_draws.retain_mut(|(kind, _, start, end)| match kind {
             Kind::Gui => {
                 if *end as usize > gui_i_count {
                     return false;
                 }
-                if gui_v_count < vertices.len() {
-                    indices[*start as usize..*end as usize].iter().all(|&idx| (idx as usize) < gui_v_count)
+                if gui_v_count < vertices_len {
+                    scratch_indices[*start as usize..*end as usize].iter().all(|&idx| (idx as usize) < gui_v_count)
                 } else {
                     true
                 }
@@ -2629,7 +2760,7 @@ impl WorldGuiPass {
                 *start < *end
             }
         });
-        if draws.is_empty() {
+        if self.scratch_draws.is_empty() {
             return None;
         }
         // WebKit's WebGPU (iOS/macOS Safari) rejects `queue.submit` with
@@ -2639,9 +2770,12 @@ impl WorldGuiPass {
         // directly on `wasm32` (zero mapped staging chunks, also lower VRAM).
         let direct_queue = cfg!(target_arch = "wasm32");
         let queue = &rs.queue;
-        let (Some(g0), Some(g1)) = (&self.glass[0], &self.glass[1]) else { return None };
-        let vert_bytes: &[u8] = bytemuck::cast_slice(&vertices[..gui_v_count]);
-        let idx_bytes: &[u8] = bytemuck::cast_slice(&indices[..gui_i_count]);
+        let (Some(g0), Some(g1)) = (&self.glass[0], &self.glass[1]) else {
+            self.scratch_draws.clear();
+            return None;
+        };
+        let vert_bytes: &[u8] = bytemuck::cast_slice(&self.scratch_vertices[..gui_v_count]);
+        let idx_bytes: &[u8] = bytemuck::cast_slice(&self.scratch_indices[..gui_i_count]);
         let strip_bytes: &[u8] = bytemuck::cast_slice(&f.strips[..strip_v_count]);
         let strip_idx_bytes: &[u8] = bytemuck::cast_slice(&f.indices[..strip_i_count]);
         let part_bytes: &[u8] = bytemuck::cast_slice(&f.particles[..part_count]);
@@ -2689,7 +2823,7 @@ impl WorldGuiPass {
         };
         let _buffers = rustudio_core::bench::scope("fx_draw_buffer_upload");
         let [b0, b1, b2, b3, b4] = &self.bufs;
-        if !indices.is_empty() {
+        if !self.scratch_indices.is_empty() {
             let _upload = rustudio_core::bench::scope("gui_world_mesh_upload");
             fill_existing(&mut self.staging, queue, direct_queue, encoder, b0, vert_bytes);
             fill_existing(&mut self.staging, queue, direct_queue, encoder, b1, idx_bytes);
@@ -2717,13 +2851,31 @@ impl WorldGuiPass {
         if !direct_queue {
             self.staging.finish_and_recall_on_submit(encoder);
         }
-        Some(Upload { depth_bg, draws })
+        Some(Upload { depth_bg })
+    }
+
+    fn clear_scratch(&mut self) {
+        const MAX_VERTS_CAP: usize = 131_072;
+        const MAX_INDICES_CAP: usize = 262_144;
+        const MAX_DRAWS_CAP: usize = 4_096;
+        self.scratch_draws.clear();
+        if self.scratch_draws.capacity() > MAX_DRAWS_CAP {
+            self.scratch_draws.shrink_to(MAX_DRAWS_CAP);
+        }
+        self.scratch_vertices.clear();
+        if self.scratch_vertices.capacity() > MAX_VERTS_CAP {
+            self.scratch_vertices.shrink_to(MAX_VERTS_CAP);
+        }
+        self.scratch_indices.clear();
+        if self.scratch_indices.capacity() > MAX_INDICES_CAP {
+            self.scratch_indices.shrink_to(MAX_INDICES_CAP);
+        }
     }
 
     fn record(&self, pass: &mut wgpu::RenderPass<'_>, pipes: [&wgpu::RenderPipeline; 8], up: &Upload) {
         pass.set_bind_group(0, &up.depth_bg, &[]);
         let mut bound = None;
-        for (kind, bg, start, end) in &up.draws {
+        for (kind, bg, start, end) in &self.scratch_draws {
             if bound != Some(*kind) {
                 let [b0, b1, b2, b3, b4] = &self.bufs;
                 match kind {
@@ -2834,6 +2986,7 @@ impl WorldGuiPass {
                 &up,
             );
         }
+        self.clear_scratch();
         crate::gpu_timing::submit(&rs.device, &rs.queue, "gpu: world gui", [enc]);
     }
 
@@ -2898,6 +3051,7 @@ impl WorldGuiPass {
                 &up,
             );
         }
+        self.clear_scratch();
         crate::gpu_timing::mark(enc, "gpu: world gui effects");
     }
 }

@@ -186,6 +186,12 @@ impl PaintList {
     pub fn all_entries(&self) -> impl ExactSizeIterator<Item = &ClippedShape> {
         self.0.iter()
     }
+
+    /// Mutable access to a slice of held shapes (used to adjust replayed UI
+    /// snapshot font-atlas UVs if the atlas grows later in the same frame).
+    pub(crate) fn entries_mut(&mut self) -> &mut [ClippedShape] {
+        &mut self.0
+    }
 }
 
 /// This is where painted [`Shape`]s end up during a frame.

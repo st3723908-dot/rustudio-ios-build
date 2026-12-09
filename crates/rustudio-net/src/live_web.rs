@@ -26,9 +26,9 @@ use web_sys::{BinaryType, CloseEvent, Event, MessageEvent, WebSocket};
 use crate::error::{NetError, Result};
 use crate::handshake;
 use crate::live::{
-    initial_stream_request, reserve_seen_ids, templates, EditGate, InitialState, JoinStage,
-    LiveEdit, LiveEvent, LiveSession, Outcome, BATCH_SIZE, BYTES_PER_TICK, EDITS_PER_TICK,
-    MAX_FRAME_SIZE, RECENT_EDITS, REP_CONTROL,
+    initial_stream_request, reserve_seen_ids, sync_received_shared, templates, EditGate,
+    InitialState, JoinStage, LiveEdit, LiveEvent, LiveSession, Outcome, BATCH_SIZE, BYTES_PER_TICK,
+    EDITS_PER_TICK, MAX_FRAME_SIZE, RECENT_EDITS, REP_CONTROL,
 };
 use crate::matchmaker::{LiveJoinConsent, Matchmaker, PollBudget};
 use crate::pure_crypto::{pure_endpoint_config, pure_provider, PureQuicClientConfig};
@@ -899,9 +899,11 @@ async fn run_web(
         local_user,
         ..InitialState::default()
     };
-    let mut gate = EditGate::default();
+    let shared_known = Arc::new(std::sync::Mutex::new(crate::writer::SharedSent::default()));
+    let mut gate = EditGate::with_shared(shared_known.clone());
     let mut recent: VecDeque<(Instant, String)> = VecDeque::new();
     let mut last_ping = Instant::now();
+    let mut dgram_ping_seq: u64 = 1;
     let mut tx_buf = Vec::with_capacity(2048);
     let mut resp_buf = Vec::with_capacity(2048);
 
@@ -968,7 +970,20 @@ async fn run_web(
                     }
                 }
                 quinn_proto::Event::DatagramReceived => {
-                    while conn.datagrams().recv().is_some() {}
+                    while let Some(d) = conn.datagrams().recv() {
+                        if let Some((_lane, _seq, payload)) = rtcio::split_datagram(&d) {
+                            if let Some(ping) = crate::replicator::decode_ping_packet(payload, true) {
+                                let body = crate::writer::ping_back(&ping);
+                                let wire = rtcio::datagram(
+                                    rtcio::DATAGRAM_LANE_REP_PING,
+                                    dgram_ping_seq,
+                                    &body,
+                                );
+                                dgram_ping_seq = dgram_ping_seq.wrapping_add(1);
+                                let _ = conn.datagrams().send(wire.into(), true);
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -1172,6 +1187,13 @@ async fn run_web(
                     if frame[0] == packet_id::NEW_SCHEMA {
                         shared_schema = decoder.schema.clone();
                     }
+                    for op in &ops {
+                        if let RepOp::Ping(ping) = op {
+                            let body = crate::writer::ping_back(ping);
+                            enqueue_msg(&mut writers, replication, &body);
+                        }
+                    }
+                    sync_received_shared(&mut decoder, &shared_known);
                     reserve_seen_ids(&next_id, &ops);
                     let instances = ops.iter().any(|op| matches!(op, RepOp::NewInstance { .. }));
                     for op in &ops {
@@ -1210,6 +1232,9 @@ async fn run_web(
                     initial.marker |= frame[0] == packet_id::MARKER;
                     if instances || (decoder.initial_data_complete && !initial.initial_data_complete) {
                         initial.last_batch = Some(Instant::now());
+                    }
+                    if instances && initial.streaming && initial.initial_data_complete {
+                        initial.streamed_since_quota += 1;
                     }
                     initial.instances |= instances;
                     initial.initial_data_complete = decoder.initial_data_complete;
@@ -1262,6 +1287,16 @@ async fn run_web(
                 }
                 sent_stream_request = true;
             }
+        }
+        // Dynamically replenish 0x1c StreamQuotaItem as streamed batches arrive
+        // so places with >10,000 streamed instances never stall on Web.
+        if sent_stream_request && initial.streaming && initial.streamed_since_quota >= 64 {
+            initial.streamed_since_quota = 0;
+            enqueue_msg(
+                &mut writers,
+                replication,
+                &crate::writer::stream_quota(4_000, i16::MAX),
+            );
         }
 
         let mut written = 0;

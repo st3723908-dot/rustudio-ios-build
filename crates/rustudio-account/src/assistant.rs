@@ -434,13 +434,18 @@ impl StreamEvent {
                         e.as_str()
                             .map(str::to_string)
                             .or_else(|| e.get("type").and_then(|s| s.as_str()).map(str::to_string))
+                            .or_else(|| e.get("code").and_then(|s| s.as_str()).map(str::to_string))
                     })
                     .unwrap_or_else(|| "server_error".to_string());
                 let message = v
                     .get("message")
                     .or_else(|| v.pointer("/error/message"))
+                    .or_else(|| v.get("details"))
+                    .or_else(|| v.get("detail"))
                     .and_then(|s| s.as_str())
-                    .unwrap_or(&code)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != code)
+                    .unwrap_or("")
                     .to_string();
                 Self::Error { code, message }
             }
@@ -546,6 +551,7 @@ pub struct SignalRFrameBatch {
     pub subscribed: bool,
     pub ping: bool,
     pub envelopes: Vec<StreamEnvelope>,
+    pub code_assist: Vec<crate::code_assist::CodeAssistAsyncResponse>,
 }
 
 /// Parses one raw SignalR JSON WebSocket text payload (`\x1e`-delimited records).
@@ -572,6 +578,8 @@ pub fn parse_signalr_text_frame(raw: &str) -> SignalRFrameBatch {
         if target == "notification" {
             if let Some(env) = parse_assistant_notification(args) {
                 batch.envelopes.push(env);
+            } else if let Some(ca) = crate::code_assist::parse_code_assist_notification(args) {
+                batch.code_assist.push(ca);
             }
         }
     }
@@ -695,6 +703,37 @@ impl RealtimeConnection {
             if target == "notification" {
                 if let Some(env) = parse_assistant_notification(args) {
                     out.push(env);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reads any available SignalR frames and extracts `CodeAssistNotification` payloads.
+    /// Automatically replies to SignalR ping frames (`{"type":6}`) and tracks subscription state.
+    pub fn poll_code_assist_events(
+        &mut self,
+    ) -> Result<Vec<crate::code_assist::CodeAssistAsyncResponse>> {
+        let frames = self.read_frames()?;
+        let mut out = Vec::new();
+        for frame in frames {
+            if frame.get("type").and_then(|v| v.as_u64()) == Some(6) {
+                let _ = self.keepalive();
+                continue;
+            }
+            let target = frame.get("target").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(args) = frame.get("arguments").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            if target == "lifecycle" || args.first().and_then(|v| v.as_str()) == Some("Subscribed") {
+                if args.first().and_then(|v| v.as_str()) == Some("Subscribed") {
+                    self.subscribed = true;
+                }
+                continue;
+            }
+            if target == "notification" {
+                if let Some(ev) = crate::code_assist::parse_code_assist_notification(args) {
+                    out.push(ev);
                 }
             }
         }

@@ -1852,53 +1852,254 @@ pub fn analyze_script(
 // ------------------------------------------------------------------ signature help
 
 /// Computes active call signature help when the caret is inside `foo(a, |`.
+///
+/// Matches Roblox Studio's signature-help boundary rule: walk outward from the
+/// caret to find the innermost enclosing call, stopping if we cross a statement
+/// block (`function() ... end` body, `if`/`for`/`while`/`do`, `repeat ... until`)
+/// or a function's parameter list `(`.
 pub fn signature_help_at(
     src: &str,
     cursor_byte: usize,
     analysis: &AnalysisResult,
 ) -> Option<SignatureHelp> {
-    let before = &src[..cursor_byte.min(src.len())];
-    let bytes = before.as_bytes();
-    let mut depth = 0i32;
-    let mut active_param = 0usize;
-    let mut open_paren = None;
-    let mut i = bytes.len();
-    while i > 0 {
-        i -= 1;
-        match bytes[i] {
-            b')' | b'}' | b']' => depth += 1,
-            b'(' => {
-                if depth == 0 {
-                    open_paren = Some(i);
-                    break;
-                }
-                depth -= 1;
+    let mut end = cursor_byte.min(src.len());
+    while end > 0 && !src.is_char_boundary(end) {
+        end -= 1;
+    }
+    let before = &src[..end];
+    let raw_toks = tokenize(before);
+
+    // Suppress signature help when the caret is inside an active comment.
+    if let Some((last_r, Tok::Comment)) = raw_toks.last() {
+        if last_r.end == end && is_unclosed_comment(&before[last_r.clone()]) {
+            return None;
+        }
+    }
+
+    let toks: Vec<(Range<usize>, Tok)> = raw_toks
+        .into_iter()
+        .filter(|(r, k)| *k != Tok::Comment && !before[r.clone()].trim().is_empty())
+        .collect();
+
+    enum Frame {
+        Call {
+            callee_range: Range<usize>,
+            active_param: usize,
+        },
+        Paren,
+        Brace,
+        Bracket,
+        Function {
+            in_params_or_body: bool,
+            saved_if_expr: usize,
+        },
+        Block,
+        Repeat,
+    }
+
+    fn pop_delim(stack: &mut Vec<Frame>, matches_open: impl Fn(&Frame) -> bool) {
+        for i in (0..stack.len()).rev() {
+            if matches_open(&stack[i]) {
+                stack.truncate(i);
+                return;
             }
-            b'{' | b'[' => {
-                if depth > 0 {
-                    depth -= 1;
+            if matches!(
+                stack[i],
+                Frame::Function { .. } | Frame::Block | Frame::Repeat
+            ) {
+                return;
+            }
+        }
+    }
+
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut if_expr_else_needed: usize = 0;
+    let mut prev_branch_was_expr_if = false;
+
+    for (idx, (r, k)) in toks.iter().enumerate() {
+        let text = &before[r.clone()];
+        let prev_text = idx.checked_sub(1).map(|p| &before[toks[p].0.clone()]);
+        let after_member_op = matches!(prev_text, Some("." | ":"));
+
+        let cur_branch_was_expr_if = prev_branch_was_expr_if;
+        prev_branch_was_expr_if = false;
+
+        if !after_member_op && *k == Tok::Keyword {
+            match text {
+                "function" => {
+                    stack.push(Frame::Function {
+                        in_params_or_body: false,
+                        saved_if_expr: if_expr_else_needed,
+                    });
+                    if_expr_else_needed = 0;
+                    continue;
+                }
+                "do" => {
+                    if_expr_else_needed = 0;
+                    stack.push(Frame::Block);
+                    continue;
+                }
+                "repeat" => {
+                    if_expr_else_needed = 0;
+                    stack.push(Frame::Repeat);
+                    continue;
+                }
+                "if" => {
+                    let inside_expr_delim = matches!(
+                        stack.last(),
+                        Some(Frame::Call { .. } | Frame::Paren | Frame::Brace | Frame::Bracket)
+                    );
+                    let preceded_by_expr_ctx =
+                        cur_branch_was_expr_if || prev_text.is_some_and(is_expr_preceding_tok);
+                    if inside_expr_delim || preceded_by_expr_ctx {
+                        if_expr_else_needed += 1;
+                    } else {
+                        if_expr_else_needed = 0;
+                        stack.push(Frame::Block);
+                    }
+                    continue;
+                }
+                "then" | "elseif" => {
+                    if if_expr_else_needed > 0 {
+                        prev_branch_was_expr_if = true;
+                    }
+                    continue;
+                }
+                "else" => {
+                    if if_expr_else_needed > 0 {
+                        if_expr_else_needed -= 1;
+                        prev_branch_was_expr_if = true;
+                    }
+                    continue;
+                }
+                "end" => {
+                    if let Some(pos) = stack
+                        .iter()
+                        .rposition(|f| matches!(f, Frame::Function { .. } | Frame::Block))
+                    {
+                        if let Frame::Function { saved_if_expr, .. } = stack[pos] {
+                            if_expr_else_needed = saved_if_expr;
+                        } else {
+                            if_expr_else_needed = 0;
+                        }
+                        stack.truncate(pos);
+                    }
+                    continue;
+                }
+                "until" => {
+                    if let Some(pos) = stack.iter().rposition(|f| matches!(f, Frame::Repeat)) {
+                        if_expr_else_needed = 0;
+                        stack.truncate(pos);
+                    }
+                    continue;
+                }
+                "local" | "const" | "for" | "while" | "return" => {
+                    if matches!(
+                        stack.last(),
+                        None | Some(
+                            Frame::Block
+                                | Frame::Repeat
+                                | Frame::Function {
+                                    in_params_or_body: true,
+                                    ..
+                                }
+                        )
+                    ) {
+                        if_expr_else_needed = 0;
+                    }
+                    continue;
+                }
+                _ => continue,
+            }
+        }
+
+        match text {
+            "(" => {
+                if let Some(Frame::Function {
+                    in_params_or_body, ..
+                }) = stack.last_mut()
+                {
+                    if !*in_params_or_body {
+                        *in_params_or_body = true;
+                        stack.push(Frame::Paren);
+                        continue;
+                    }
+                }
+                if let Some(callee_range) = extract_callee_range(&toks, before, idx) {
+                    stack.push(Frame::Call {
+                        callee_range,
+                        active_param: 0,
+                    });
+                } else {
+                    stack.push(Frame::Paren);
                 }
             }
-            b',' if depth == 0 => active_param += 1,
-            b'\n' if depth == 0 && bytes.len().saturating_sub(i) > 240 => break,
+            ")" => {
+                pop_delim(&mut stack, |f| matches!(f, Frame::Call { .. } | Frame::Paren));
+            }
+            "{" => {
+                stack.push(Frame::Brace);
+            }
+            "}" => {
+                pop_delim(&mut stack, |f| matches!(f, Frame::Brace));
+            }
+            "[" => {
+                stack.push(Frame::Bracket);
+            }
+            "]" => {
+                pop_delim(&mut stack, |f| matches!(f, Frame::Bracket));
+            }
+            "," => {
+                if let Some(Frame::Call { active_param, .. }) = stack.last_mut() {
+                    *active_param += 1;
+                }
+            }
+            ";" => {
+                if matches!(
+                    stack.last(),
+                    None | Some(
+                        Frame::Block
+                            | Frame::Repeat
+                            | Frame::Function {
+                                in_params_or_body: true,
+                                ..
+                            }
+                    )
+                ) {
+                    if_expr_else_needed = 0;
+                }
+            }
             _ => {}
         }
     }
-    let open = open_paren?;
-    let mut end = open;
-    while end > 0 && matches!(bytes[end - 1], b' ' | b'\t') {
-        end -= 1;
-    }
-    let mut start = end;
-    while start > 0 {
-        let c = bytes[start - 1];
-        if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b':') {
-            start -= 1;
-        } else {
-            break;
+
+    let mut active_call = None;
+    for frame in stack.iter().rev() {
+        match frame {
+            Frame::Call {
+                callee_range,
+                active_param,
+            } => {
+                active_call = Some((callee_range.clone(), *active_param));
+                break;
+            }
+            Frame::Block | Frame::Repeat => return None,
+            Frame::Function {
+                in_params_or_body: true,
+                ..
+            } => return None,
+            Frame::Function {
+                in_params_or_body: false,
+                ..
+            }
+            | Frame::Paren
+            | Frame::Brace
+            | Frame::Bracket => {}
         }
     }
-    let callee = &before[start..end];
+
+    let (callee_range, active_param) = active_call?;
+    let callee = before[callee_range].trim();
     if callee.is_empty() {
         return None;
     }
@@ -1933,6 +2134,111 @@ pub fn signature_help_at(
         });
     }
     None
+}
+
+fn is_unclosed_comment(comment: &str) -> bool {
+    let b = comment.as_bytes();
+    if b.len() >= 4 && b[0] == b'-' && b[1] == b'-' && b[2] == b'[' {
+        let mut j = 3;
+        let mut level = 0;
+        while b.get(j) == Some(&b'=') {
+            level += 1;
+            j += 1;
+        }
+        if b.get(j) == Some(&b'[') {
+            let close = format!("]{}]", "=".repeat(level));
+            return !comment[j + 1..].ends_with(&close);
+        }
+    }
+    true
+}
+
+fn is_expr_preceding_tok(s: &str) -> bool {
+    matches!(
+        s,
+        "=" | ","
+            | "("
+            | "{"
+            | "["
+            | "+"
+            | "-"
+            | "*"
+            | "/"
+            | "%"
+            | "^"
+            | "<"
+            | ">"
+            | "#"
+            | "~"
+            | ":"
+            | "."
+            | "return"
+            | "and"
+            | "or"
+            | "not"
+    )
+}
+
+fn is_callee_ident(src: &str, tok: &(Range<usize>, Tok)) -> bool {
+    let text = &src[tok.0.clone()];
+    if !text
+        .as_bytes()
+        .first()
+        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+    {
+        return false;
+    }
+    if matches!(tok.1, Tok::Keyword) && !matches!(text, "type" | "typeof") {
+        return false;
+    }
+    !matches!(
+        text,
+        "if" | "elseif"
+            | "else"
+            | "then"
+            | "do"
+            | "end"
+            | "for"
+            | "while"
+            | "repeat"
+            | "until"
+            | "function"
+            | "local"
+            | "return"
+            | "and"
+            | "or"
+            | "not"
+            | "in"
+            | "true"
+            | "false"
+            | "nil"
+            | "break"
+    )
+}
+
+fn extract_callee_range(
+    toks: &[(Range<usize>, Tok)],
+    src: &str,
+    open_idx: usize,
+) -> Option<Range<usize>> {
+    if open_idx == 0 {
+        return None;
+    }
+    let last = open_idx - 1;
+    if !is_callee_ident(src, &toks[last]) {
+        return None;
+    }
+    let end = toks[last].0.end;
+    let mut start_idx = last;
+    while start_idx >= 2 {
+        let op = &src[toks[start_idx - 1].0.clone()];
+        if matches!(op, "." | ":") && is_callee_ident(src, &toks[start_idx - 2]) {
+            start_idx -= 2;
+        } else {
+            break;
+        }
+    }
+    Some(toks[start_idx].0.start..end)
 }
 
 #[cfg(test)]
@@ -1999,6 +2305,104 @@ script.Main:Destroy()
         assert_eq!(sig.callee, "UDim2.new");
         assert_eq!(sig.active_param, 2);
         assert_eq!(sig.params.len(), 4);
+    }
+
+    #[test]
+    fn signature_help_stops_inside_anonymous_function_and_blocks() {
+        let src = r#"
+function BanditHandler.watchBandit(bandit)
+    local humanoid = bandit:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        humanoid.Died:Connect(function()
+            BanditHandler.onBanditDeath(bandit)
+            if true then
+                print("nested")
+            end
+            for i = 1, 3 do
+                print(i)
+            end
+
+            local attrName = "Respawnable"
+        end)
+    end
+end
+"#;
+        let res = analyze_script(src, "Bandit", None, None);
+
+        // Right after `Connect(`: show Connect signature help.
+        let after_connect_paren = src.find(":Connect(").unwrap() + ":Connect(".len();
+        let sig = signature_help_at(src, after_connect_paren, &res).expect("Connect sig");
+        assert_eq!(sig.callee, "humanoid.Died:Connect");
+        assert_eq!(sig.active_param, 0);
+
+        // Before `(` of `function`: still show Connect signature help.
+        let before_fn_paren = src.find("function()").unwrap() + "function".len();
+        let sig = signature_help_at(src, before_fn_paren, &res).expect("Connect sig before fn(");
+        assert_eq!(sig.callee, "humanoid.Died:Connect");
+
+        // Inside `function(|)`: suppress Connect signature help.
+        let inside_fn_paren = src.find("function()").unwrap() + "function(".len();
+        assert!(
+            signature_help_at(src, inside_fn_paren, &res).is_none(),
+            "should suppress outer call inside function parameter list"
+        );
+
+        // Inside callback body on blank line / before `local attrName`: suppress.
+        let body_pos = src.find("local attrName").unwrap();
+        assert!(
+            signature_help_at(src, body_pos, &res).is_none(),
+            "should suppress Connect signature help inside callback body"
+        );
+
+        // Inside an inner call inside the callback body: show the inner call's signature help.
+        let inner_print = src.find("print(\"nested\")").unwrap() + "print(".len();
+        let sig = signature_help_at(src, inner_print, &res).expect("inner print sig");
+        assert_eq!(sig.callee, "print");
+
+        // Inside a named function declaration parameter list: do not show signature help.
+        let fn_decl_param = src.find("watchBandit(bandit)").unwrap() + "watchBandit(".len();
+        assert!(
+            signature_help_at(src, fn_decl_param, &res).is_none(),
+            "should not show signature help inside function definition params"
+        );
+    }
+
+    #[test]
+    fn signature_help_resumes_after_callback_and_handles_strings_tables_and_if_exprs() {
+        let src = r#"
+local function run(cb, delaySec) end
+run(function()
+    if true then
+        return 1
+    end
+end, )
+local v = math.clamp(if true then 1 else 2, )
+local p = print("a, b, (c", { x = 1, y = 2 }, )
+-- print(
+"#;
+        let res = analyze_script(src, "EdgeCases", None, None);
+
+        // Second argument after a completed anonymous function callback.
+        let after_cb_comma = src.find("end, )").unwrap() + "end, ".len();
+        let sig = signature_help_at(src, after_cb_comma, &res).expect("run sig after callback");
+        assert_eq!(sig.callee, "run");
+        assert_eq!(sig.active_param, 1);
+
+        // After a Luau if-expression argument.
+        let after_if_expr = src.find("else 2, )").unwrap() + "else 2, ".len();
+        let sig = signature_help_at(src, after_if_expr, &res).expect("clamp sig after if-expr");
+        assert_eq!(sig.callee, "math.clamp");
+        assert_eq!(sig.active_param, 1);
+
+        // Commas inside strings and table constructors don't inflate active_param.
+        let after_tbl = src.find("y = 2 }, )").unwrap() + "y = 2 }, ".len();
+        let sig = signature_help_at(src, after_tbl, &res).expect("print sig after string+table");
+        assert_eq!(sig.callee, "print");
+        assert_eq!(sig.active_param, 2);
+
+        // Inside a comment: no signature help.
+        let in_comment = src.find("-- print(").unwrap() + "-- print(".len();
+        assert!(signature_help_at(src, in_comment, &res).is_none());
     }
 
     #[test]

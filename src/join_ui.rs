@@ -98,6 +98,13 @@ impl JoinProgress {
         self.last_data = Some(Instant::now());
     }
 
+    pub fn progress(&mut self, instances: usize, batches: usize) {
+        self.stage(JoinStage::Receiving);
+        self.batches = batches;
+        self.instances = instances;
+        self.last_data = Some(Instant::now());
+    }
+
     /// The open failed: the step under way and total elapsed clock both stop.
     pub fn fail(&mut self, e: String) {
         if self.error.is_none() {

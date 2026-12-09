@@ -19,6 +19,8 @@ pub struct Draft {
 pub struct DraftStore {
     #[cfg(not(target_arch = "wasm32"))]
     root: PathBuf,
+    #[cfg(not(target_arch = "wasm32"))]
+    existing: Option<HashSet<String>>,
     #[cfg(target_arch = "wasm32")]
     place: u64,
     keys: HashMap<u64, String>,
@@ -49,8 +51,22 @@ impl DraftStore {
     }
     #[cfg(not(target_arch = "wasm32"))]
     fn new(root: PathBuf) -> Self {
+        let existing = match std::fs::read_dir(&root) {
+            Ok(entries) => {
+                let mut set = HashSet::new();
+                for entry in entries.flatten() {
+                    if let Some(stem) = entry.file_name().to_str().and_then(|n| n.strip_suffix(".json")) {
+                        set.insert(stem.to_owned());
+                    }
+                }
+                Some(set)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(HashSet::new()),
+            Err(_) => None,
+        };
         Self {
             root,
+            existing,
             keys: HashMap::new(),
             sources: HashMap::new(),
             drafts: HashMap::new(),
@@ -78,26 +94,29 @@ impl DraftStore {
             })
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("ref-{id}"));
-        self.keys.insert(id, key);
+        self.keys.insert(id, key.clone());
         self.sources.insert(id, source.clone());
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let path = self.path(id).unwrap();
-            match std::fs::read(&path) {
-                Ok(bytes) => {
-                    let mut draft: Draft = serde_json::from_slice(&bytes).map_err(|_| {
-                        "A saved script draft could not be read; its recovery file was preserved"
-                    })?;
-                    if draft.text == source {
-                        self.dirty.insert(id);
-                    } else {
-                        // A sent draft can still need recovery after a disconnect.
-                        draft.submitted = false;
-                        self.drafts.insert(id, draft);
+            let may_exist = self.existing.as_ref().is_none_or(|set| set.contains(&key));
+            if may_exist {
+                let path = self.path(id).unwrap();
+                match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        let mut draft: Draft = serde_json::from_slice(&bytes).map_err(|_| {
+                            "A saved script draft could not be read; its recovery file was preserved"
+                        })?;
+                        if draft.text == source {
+                            self.dirty.insert(id);
+                        } else {
+                            // A sent draft can still need recovery after a disconnect.
+                            draft.submitted = false;
+                            self.drafts.insert(id, draft);
+                        }
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Err("A saved script draft could not be opened".into()),
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err("A saved script draft could not be opened".into()),
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -274,9 +293,16 @@ impl DraftStore {
                     .map_err(|_| "Could not finish writing a script draft")?;
                 std::fs::rename(temp, path)
                     .map_err(|_| "Could not replace a script draft recovery file")?;
+                if let (Some(set), Some(key)) = (self.existing.as_mut(), self.keys.get(&id)) {
+                    set.insert(key.clone());
+                }
             } else {
                 match std::fs::remove_file(path) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        if let (Some(set), Some(key)) = (self.existing.as_mut(), self.keys.get(&id)) {
+                            set.remove(key);
+                        }
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(_) => return Err("Could not remove the script draft recovery file".into()),
                 }

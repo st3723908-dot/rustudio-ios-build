@@ -15,59 +15,6 @@ use rbx_dom_weak::types::{Ref, Variant};
 
 use super::*;
 
-/// DockWidgetPluginGuiInfo.new(initialDockState, initialEnabled,
-/// overrideEnabledRestore, floatingXSize, floatingYSize, minWidth,
-/// minHeight), as Studio's: the dock state is an
-/// Enum.InitialDockState (or its number) and can't be read back; the other
-/// fields read but none can be written.
-const DOCK_INFO: &str = r#"
-local data = setmetatable({}, { __mode = "k" })
-local READ = { FloatingXSize = true, FloatingYSize = true, InitialEnabled = true,
-    InitialEnabledShouldOverrideRestore = true, MinHeight = true, MinWidth = true }
-local function b01(v) return if v then 1 else 0 end
-local function new(state, enabled, override, fx, fy, mw, mh)
-    if state == nil then
-        state = Enum.InitialDockState.Right
-    elseif type(state) == "number" then
-        local found
-        for _, item in ipairs(Enum.InitialDockState:GetEnumItems()) do
-            if item.Value == state then found = item end
-        end
-        if not found then error("DockWidgetPluginGuiInfo.new first argument expects InitialDockState input", 2) end
-        state = found
-    elseif typeof(state) ~= "EnumItem" or state.EnumType ~= Enum.InitialDockState then
-        error("DockWidgetPluginGuiInfo.new first argument expects InitialDockState input", 2)
-    end
-    local p = newproxy(true)
-    local mt = getmetatable(p)
-    data[p] = {
-        InitialDockState = state,
-        InitialEnabled = enabled == true,
-        InitialEnabledShouldOverrideRestore = override == true,
-        FloatingXSize = tonumber(fx) or 0, FloatingYSize = tonumber(fy) or 0,
-        MinWidth = tonumber(mw) or 0, MinHeight = tonumber(mh) or 0,
-    }
-    mt.__type = "DockWidgetPluginGuiInfo"
-    mt.__index = function(_, k)
-        if READ[k] then return data[p][k] end
-        error(string.format("'%s' is not a valid member of DockWidgetPluginGuiInfo", tostring(k)), 0)
-    end
-    mt.__newindex = function(_, k)
-        error(string.format("%s is not a valid member of DockWidgetPluginGuiInfo", tostring(k)), 0)
-    end
-    mt.__tostring = function()
-        local d = data[p]
-        return string.format("InitialDockState:%s InitialEnabled:%d InitialEnabledShouldOverrideRestore:%d FloatingXSize:%d FloatingYSize:%d MinWidth:%d MinHeight:%d",
-            d.InitialDockState.Name, b01(d.InitialEnabled), b01(d.InitialEnabledShouldOverrideRestore),
-            d.FloatingXSize, d.FloatingYSize, d.MinWidth, d.MinHeight)
-    end
-    mt.__metatable = "The metatable is locked"
-    return p
-end
-DockWidgetPluginGuiInfo = table.freeze({ new = new })
-return function(p) return data[p] end
-"#;
-
 /// CreateDockWidgetPluginGui(Async) yields, as Studio's (its timestamps
 /// in captures/ui.txt: each call returns a frame or more later): the widget
 /// is made at once (PluginGuiService.ChildAdded fires then), the caller
@@ -86,8 +33,6 @@ __rs_lua_methods.CreateDockWidgetPluginGuiAsync = create
 "#;
 
 pub fn install(lua: &Lua) -> mlua::Result<()> {
-    let read: mlua::Function = lua.load(DOCK_INFO).set_name("=rustudio.plugin_dockinfo").eval()?;
-    lua.set_named_registry_value("rs_plugin_dockinfo", read)?;
     if lua.globals().get::<Value>("__rs_lua_methods")?.is_table() {
         let make = lua.create_function(|lua, args: MultiValue| {
             let this = opt_inst(&argv(&args, 0));
@@ -116,20 +61,18 @@ fn create_dock(lua: &Lua, this: Ref, args: &MultiValue) -> mlua::Result<Ref> {
     make_widget(lua, this, "DockWidgetPluginGui", id, Some(info), None)
 }
 
-fn dock_info(lua: &Lua, v: &Value) -> mlua::Result<Option<vm::DockInfo>> {
-    let read: mlua::Function = lua.named_registry_value("rs_plugin_dockinfo")?;
-    let t: Option<mlua::Table> = read.call(v.clone())?;
-    let Some(t) = t else { return Ok(None) };
-    let state: Value = t.get("InitialDockState")?;
-    let state = opt_ud::<rustudio_engine::ltypes::LEnumItem>(&state).map(|e| e.name.clone()).unwrap_or_else(|| "Right".into());
+fn dock_info(_lua: &Lua, v: &Value) -> mlua::Result<Option<vm::DockInfo>> {
+    let Some(d) = opt_ud::<rustudio_engine::ltypes::LDockWidgetPluginGuiInfo>(v) else {
+        return Ok(None);
+    };
     Ok(Some(vm::DockInfo {
-        initial_dock_state: state,
-        initial_enabled: t.get("InitialEnabled")?,
-        override_enabled_restore: t.get("InitialEnabledShouldOverrideRestore")?,
-        float_x: t.get("FloatingXSize")?,
-        float_y: t.get("FloatingYSize")?,
-        min_width: t.get("MinWidth")?,
-        min_height: t.get("MinHeight")?,
+        initial_dock_state: d.initial_dock_state.name,
+        initial_enabled: d.initial_enabled,
+        override_enabled_restore: d.initial_enabled_should_override_restore,
+        float_x: d.floating_x_size as f64,
+        float_y: d.floating_y_size as f64,
+        min_width: d.min_width as f64,
+        min_height: d.min_height as f64,
     }))
 }
 
@@ -170,13 +113,6 @@ fn read_qwidget_opts(v: &Value) -> QWidgetOpts {
     o
 }
 
-/// Rustudio requires an explicit click to open a plugin panel. A persisted
-/// Enabled=true value must not reopen plugin windows merely because a place
-/// loaded or a plugin script was manually run in a previous place.
-fn should_restore_widget_state(_plugin_name: &str) -> bool {
-    false
-}
-
 /// A widget as Studio makes it: Name
 /// "PluginGui", Title "", Enabled = InitialEnabled, ZIndexBehavior Global,
 /// ResetOnSpawn true, under PluginGuiService; one per id per plugin.
@@ -199,18 +135,11 @@ fn make_widget(
     if dup {
         return Err(rt_err(format!("This plugin cannot create more than one PluginGui with id: \"{id}\"")));
     }
-    // Rustudio deliberately starts every plugin widget from its declared
-    // InitialEnabled value. A persisted Enabled=true must not reopen plugin
-    // panels when a new place loads; the user opens each panel manually.
-    let pname = vm::vm(lua).and_then(|v| v.by_root(root).map(|p| p.name.clone())).unwrap_or_default();
-    let edit = world(lua)?.mode == RunMode::Edit;
-    let key = format!("edit_{pname}_{id}");
-    let restore_saved_state = should_restore_widget_state(&pname);
-    let saved = if edit && info.is_some() && restore_saved_state {
-        crate::plugin_host::widgets_ui::restored(&key)
-    } else {
-        None
-    };
+    // Studio restores a widget docked last session (F54): its Enabled
+    // unless InitialEnabledShouldOverrideRestore.
+    // Plugin panels are intentionally never auto-restored when a place opens.
+    // The user must choose which panels to show in the current editing session.
+    let saved: Option<bool> = None;
     let initial = info.as_ref().map(|i| i.initial_enabled).or_else(|| qopts.as_ref().map(|q| q.initial_enabled)).unwrap_or(false);
     let enabled = match (saved, info.as_ref()) {
         (Some(_), Some(i)) if i.override_enabled_restore => initial,
@@ -432,24 +361,4 @@ pub fn prop_get(_lua: &Lua, _r: Ref, _class: &str, _key: &str) -> mlua::Result<O
 
 pub fn newindex(_lua: &Lua, _r: Ref, _class: &str, _key: &str, _value: &Value) -> mlua::Result<bool> {
     Ok(false)
-}
-
-#[cfg(test)]
-mod widget_restore_tests {
-    use super::should_restore_widget_state;
-
-    #[test]
-    fn plugin_widgets_never_reopen_from_saved_enabled_state() {
-        for name in [
-            "rustudio_CollisionGroups",
-            "rustudio_AlignmentTool",
-            "builtin_CollisionGroups.rbxm",
-            "builtin_AlignmentTool.rbxm",
-            "builtin_AudioDiscovery.rbxm",
-            "user_MyPlugin.rbxmx",
-            "cloud_12345",
-        ] {
-            assert!(!should_restore_widget_state(name), "{name}");
-        }
-    }
 }

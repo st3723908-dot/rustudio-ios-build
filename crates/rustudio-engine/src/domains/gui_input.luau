@@ -23,6 +23,8 @@ local LM = __rs_lua_methods -- library methods this domain takes over
 -- A service, or nil when the DataModel's copy is gone (GetService can
 -- hand back a destroyed one on a live client).
 local function svc(name)
+    if game == nil then refresh_game() end
+    if game == nil then return nil end
     local ok, s = pcall(game.GetService, game, name)
     if ok and s and pcall(function() return s.Parent end) then return s end
     return game:FindFirstChildOfClass(name)
@@ -270,9 +272,29 @@ methods["GuiService.SetMenuIsOpen"] = function(gs, open, menuName)
         fire(gs, now and "MenuOpened" or "MenuClosed")
     end
 end
-methods["GuiService.GetErrorMessage"] = function() return "" end
-methods["GuiService.GetErrorCode"] = function() return Enum.ConnectionError.OK end
-methods["GuiService.GetErrorType"] = function() return Enum.ConnectionError.OK end
+methods["InputObject.IsModifierKeyDown"] = function(_, m)
+    local uis = svc("UserInputService")
+    local n = typeof(m) == "EnumItem" and m.Name or tostring(m)
+    if n == "Shift" then return uis:IsKeyDown(Enum.KeyCode.LeftShift) or uis:IsKeyDown(Enum.KeyCode.RightShift) end
+    if n == "Ctrl" then return uis:IsKeyDown(Enum.KeyCode.LeftControl) or uis:IsKeyDown(Enum.KeyCode.RightControl) end
+    if n == "Alt" then return uis:IsKeyDown(Enum.KeyCode.LeftAlt) or uis:IsKeyDown(Enum.KeyCode.RightAlt) end
+    return false
+end
+methods["GuiService.GetErrorMessage"] = function() return gs_state.error_msg or "" end
+methods["GuiService.GetErrorCode"] = function() return gs_state.error_code or Enum.ConnectionError.OK end
+methods["GuiService.GetErrorType"] = function() return gs_state.error_type or Enum.ConnectionError.OK end
+methods["GuiService.ClearError"] = function()
+    gs_state.error_msg = ""
+    gs_state.error_code = Enum.ConnectionError.OK
+    gs_state.error_type = Enum.ConnectionError.OK
+    fire(svc("GuiService"), "ErrorMessageChanged")
+end
+function __rs_set_gui_error(code, msg)
+    gs_state.error_msg = msg ~= nil and tostring(msg) or ""
+    gs_state.error_code = code or Enum.ConnectionError.DisconnectLuaKick
+    gs_state.error_type = Enum.ConnectionError.DisconnectErrors
+    fire(svc("GuiService"), "ErrorMessageChanged")
+end
 methods["GuiService.BroadcastNotification"] = function() end
 methods["GuiService.IsMemoryTrackerEnabled"] = function() return false end
 methods["GuiService.GetAutoUIScaleHundredths"] = function() return 100 end
@@ -289,11 +311,11 @@ methods["GuiService.GetGuiIsVisible"] = function() return true end
 methods["GuiService.CloseStatsBasedOnInputString"] = function() return false end
 methods["GuiService.ShowStatsBasedOnInputString"] = function() return false end
 for _, n in {
-    "ClearError", "ForceTenFootInterface", "AddKey", "RemoveKey", "AddSpecialKey", "RemoveSpecialKey",
+    "ForceTenFootInterface", "AddKey", "RemoveKey", "AddSpecialKey", "RemoveSpecialKey",
     "SetHardwareSafeAreaInsets", "SetPurchasePromptIsShown", "SetSafeZoneOffsets", "SetUIScaleMultiplier",
     "SetUiMessage", "ToggleGuiIsVisibleForCaptures", "ToggleGuiIsVisibleIfAllowed",
     "OnNotificationDisplayed", "OnNotificationInteraction", "OpenBrowserWindow", "OpenNativeOverlay",
-    "SendUIOcclusionMetricsForQueryRegion", "InspectPlayerFromUserIdWithCtx",
+    "SendUIOcclusionMetricsForQueryRegion",
 } do
     methods["GuiService." .. n] = function() end
 end
@@ -390,7 +412,13 @@ methods["GuiService.SetEmotesMenuOpen"] = function(self, open)
     end
 end
 LM.GetEmotesMenuOpen = function() return gs_state.emotes_open end
-methods["GuiService.SetInspectMenuEnabled"] = function(_, on) gs_state.inspect_enabled = on == true end
+methods["GuiService.SetInspectMenuEnabled"] = function(self, on)
+    local v = on == true
+    if gs_state.inspect_enabled ~= v then
+        gs_state.inspect_enabled = v
+        fire(self, "InspectMenuEnabledChangedSignal", v)
+    end
+end
 LM.GetInspectMenuEnabled = function() return gs_state.inspect_enabled end
 -- The inspect menu (drawn by game_menu.rs). Studio opens it whatever
 -- SetInspectMenuEnabled says (that only hides the player list's button):
@@ -444,17 +472,25 @@ local function open_inspect(title_fn, desc_fn)
         G.inspect_set({ title = tostring(title) .. "'s Avatar", robux = total, items = items, loading = false })
     end)
 end
-methods["GuiService.InspectPlayerFromUserId"] = function(_, id)
-    id = tonumber(id)
-    if id == nil or id <= 0 then error("GuiService:InspectPlayerFromUserId - Got invalid userId.", 0) end
+local function open_inspect_for_user(id)
     local players = svc("Players")
+    local local_player = players:GetPlayerByUserId(id)
+    if id <= 0 and local_player then
+        open_inspect(function() return local_player.DisplayName end, function()
+            local ch = local_player.Character
+            local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+            if hum then return hum:GetAppliedDescription() end
+            return {}
+        end)
+        return
+    end
     open_inspect(function()
         local p = players:GetPlayerByUserId(id)
         if p then return p.DisplayName end
         return players:GetNameFromUserIdAsync(id)
     end, function()
         -- The worn assets, as the avatar API lists them.
-        local job = G.web_get("https://avatar.roblox.com/v1/users/" .. math.floor(id) .. "/avatar")
+        local job = G.web_get("https://avatar.roblox.com/v2/avatar/users/" .. math.floor(id) .. "/avatar")
         local status, text
         repeat
             task.wait()
@@ -467,11 +503,49 @@ methods["GuiService.InspectPlayerFromUserId"] = function(_, id)
         return ids
     end)
 end
+methods["GuiService.InspectPlayerFromUserIdWithCtx"] = function(_, id, ctx)
+    id = tonumber(id)
+    local local_player = id ~= nil and svc("Players"):GetPlayerByUserId(id) or nil
+    if id == nil or (id <= 0 and not local_player) then error("GuiService:InspectPlayerFromUserIdWithCtx - Got invalid userId.", 0) end
+    local gs = svc("GuiService")
+    local ctx_str = ctx ~= nil and tostring(ctx) or ""
+    if id > 0 and gs and G.has_handler(gs, "InspectPlayerFromUserIdWithCtxRequest") then
+        fire(gs, "InspectPlayerFromUserIdWithCtxRequest", math.floor(id), ctx_str)
+    elseif id > 0 and gs and G.has_handler(gs, "InspectPlayerFromUserIdRequest") then
+        fire(gs, "InspectPlayerFromUserIdRequest", math.floor(id))
+    else
+        open_inspect_for_user(id)
+    end
+end
+methods["GuiService.InspectPlayerFromUserId"] = function(_, id)
+    id = tonumber(id)
+    local local_player = id ~= nil and svc("Players"):GetPlayerByUserId(id) or nil
+    if id == nil or (id <= 0 and not local_player) then error("GuiService:InspectPlayerFromUserId - Got invalid userId.", 0) end
+    local gs = svc("GuiService")
+    if id > 0 and gs and G.has_handler(gs, "InspectPlayerFromUserIdWithCtxRequest") then
+        fire(gs, "InspectPlayerFromUserIdWithCtxRequest", math.floor(id), "developer")
+    elseif id > 0 and gs and G.has_handler(gs, "InspectPlayerFromUserIdRequest") then
+        fire(gs, "InspectPlayerFromUserIdRequest", math.floor(id))
+    else
+        open_inspect_for_user(id)
+    end
+end
 methods["GuiService.InspectPlayerFromHumanoidDescription"] = function(_, desc, name)
     if not isa(desc, "HumanoidDescription") then error("Unable to cast value to Object", 0) end
-    open_inspect(function() return tostring(name) end, function() return desc end)
+    local gs = svc("GuiService")
+    if gs and G.has_handler(gs, "InspectPlayerFromHumanoidDescriptionRequest") then
+        fire(gs, "InspectPlayerFromHumanoidDescriptionRequest", desc, tostring(name))
+    else
+        open_inspect(function() return tostring(name) end, function() return desc end)
+    end
 end
-methods["GuiService.CloseInspectMenu"] = function() close_inspect() end
+methods["GuiService.CloseInspectMenu"] = function()
+    local gs = svc("GuiService")
+    if gs and G.has_handler(gs, "CloseInspectMenuRequest") then
+        fire(gs, "CloseInspectMenuRequest")
+    end
+    close_inspect()
+end
 get["GuiService.MenuIsOpen"] = function() return next(gs_state.open_menus) ~= nil or gs_state.inspect_open or G.menu_open() end
 local function step_inspect()
     if G.inspect_closed() then close_inspect() end
@@ -952,6 +1026,9 @@ local function step_focus()
             if e.button == 0 then
                 io = input_object({ UserInputType = Enum.UserInputType.Keyboard, UserInputState = Enum.UserInputState.Begin,
                     KeyCode = e.enter and Enum.KeyCode.Return or Enum.KeyCode.Escape })
+                if e.enter and svc("UserInputService").TouchEnabled then
+                    fire(e.box, "ReturnPressedFromOnScreenKeyboard")
+                end
             elseif e.button then
                 io = input_object({ UserInputType = Enum.UserInputType["MouseButton" .. e.button],
                     UserInputState = Enum.UserInputState.Begin, Position = Vector3.new(e.x, e.y, 0) })
@@ -1042,13 +1119,67 @@ get["UIGridLayout.AbsoluteCellSize"] = function(g)
     if x ~= nil and wx >= 0 then return Vector2.new(wx, wy) end
     return select(2, grid_cells(g))
 end
--- Deprecated: the layout already re-applies itself every frame; a custom
--- sort function is what SortOrder Custom used to call.
-methods["UIGridStyleLayout.ApplyLayout"] = function() end
 local sort_fns = setmetatable({}, { __mode = "k" })
+local sort_conns = setmetatable({}, { __mode = "k" })
+local function sync_custom_sort(lay)
+    local fn = sort_fns[lay]
+    if not fn then
+        G.set_custom_sort(lay, nil)
+        return
+    end
+    local parent = lay.Parent
+    if not parent then
+        G.set_custom_sort(lay, nil)
+        return
+    end
+    local list = {}
+    for _, c in parent:GetChildren() do
+        if c:IsA("GuiObject") then table.insert(list, c) end
+    end
+    if #list > 1 then
+        pcall(function()
+            table.sort(list, function(a, b)
+                return fn(a, b) == true
+            end)
+        end)
+    end
+    G.set_custom_sort(lay, list)
+end
+local function watch_custom_sort(lay)
+    local prev = sort_conns[lay]
+    if prev then
+        for _, c in prev do pcall(function() c:Disconnect() end) end
+        sort_conns[lay] = nil
+    end
+    if not sort_fns[lay] then return end
+    local conns = {}
+    table.insert(conns, lay:GetPropertyChangedSignal("Parent"):Connect(function()
+        watch_custom_sort(lay)
+        sync_custom_sort(lay)
+    end))
+    local parent = lay.Parent
+    if parent then
+        table.insert(conns, parent.ChildAdded:Connect(function(ch)
+            sync_custom_sort(lay)
+            if ch:IsA("GuiObject") then
+                pcall(function()
+                    table.insert(conns, ch:GetPropertyChangedSignal("Name"):Connect(function() sync_custom_sort(lay) end))
+                    table.insert(conns, ch:GetPropertyChangedSignal("LayoutOrder"):Connect(function() sync_custom_sort(lay) end))
+                end)
+            end
+        end))
+        table.insert(conns, parent.ChildRemoved:Connect(function() sync_custom_sort(lay) end))
+    end
+    sort_conns[lay] = conns
+end
+methods["UIGridStyleLayout.ApplyLayout"] = function(self)
+    if sort_fns[self] then sync_custom_sort(self) end
+end
 methods["UIGridStyleLayout.SetCustomSortFunction"] = function(self, fn)
     if fn ~= nil and type(fn) ~= "function" then error("Unable to cast value to function", 0) end
     sort_fns[self] = fn
+    watch_custom_sort(self)
+    sync_custom_sort(self)
 end
 
 -------------------------------------------------------------- UIPageLayout
@@ -1068,6 +1199,11 @@ local function pages_of(pl)
     for i, c in list do idx[c] = i end
     if pl.SortOrder == Enum.SortOrder.Name then
         table.sort(list, function(a, b) return a.Name < b.Name end)
+    elseif pl.SortOrder == Enum.SortOrder.Custom and sort_fns[pl] then
+        local fn = sort_fns[pl]
+        pcall(function()
+            table.sort(list, function(a, b) return fn(a, b) == true end)
+        end)
     elseif pl.SortOrder == Enum.SortOrder.LayoutOrder then
         table.sort(list, function(a, b)
             if a.LayoutOrder ~= b.LayoutOrder then return a.LayoutOrder < b.LayoutOrder end
@@ -1093,7 +1229,24 @@ local function go(pl, page, dir)
     st.page = page
     changed(pl, "CurrentPage")
     if pl.Animated and pl.TweenTime > 0 then
-        tweening[pl] = { from = cur, to = page, t = 0, dir = dir, entered = false }
+        local intermediates = {}
+        local fi, ti = table.find(pages, cur), table.find(pages, page)
+        if fi and ti and math.abs(ti - fi) > 1 then
+            local step = ti > fi and 1 or -1
+            for k = fi + step, ti - step, step do
+                table.insert(intermediates, pages[k])
+            end
+        end
+        tweening[pl] = {
+            from = cur,
+            to = page,
+            t = 0,
+            dir = dir,
+            entered = false,
+            intermediates = intermediates,
+            mid_entered = {},
+            mid_left = {},
+        }
         G.set_page(pl, cur, page, 0, dir)
     else
         tweening[pl] = nil
@@ -1112,7 +1265,8 @@ end
 local function step_pages(dt)
     for _, ev in G.page_scrolls() do
         local pl = ev.layout
-        if pl and pl.Parent and pl.ScrollWheelInputEnabled then
+        local ok_input = pl and pl.Parent and ((ev.touch and pl.TouchInputEnabled) or (not ev.touch and pl.ScrollWheelInputEnabled))
+        if ok_input then
             if ev.dir > 0 then
                 methods["UIPageLayout.Next"](pl)
             elseif ev.dir < 0 then
@@ -1124,13 +1278,47 @@ local function step_pages(dt)
         tw.t += dt
         local dur = math.max(pl.TweenTime, 1e-3)
         local a = math.min(tw.t / dur, 1)
-        if not tw.entered and a > 0 then
+        local mids = tw.intermediates or {}
+        local n_mids = #mids
+        if n_mids > 0 then
+            local total = n_mids + 1
+            for k = 1, n_mids do
+                local enter_at = (k - 0.5) / total
+                local leave_at = (k + 0.5) / total
+                if a >= enter_at and not tw.mid_entered[k] then
+                    tw.mid_entered[k] = true
+                    fire(pl, "PageEnter", mids[k])
+                end
+                if a >= leave_at and not tw.mid_left[k] then
+                    tw.mid_left[k] = true
+                    fire(pl, "PageLeave", mids[k])
+                end
+            end
+            if not tw.entered and a >= (n_mids / total) then
+                tw.entered = true
+                fire(pl, "PageEnter", tw.to)
+            end
+        elseif not tw.entered and a > 0 then
             tw.entered = true
             fire(pl, "PageEnter", tw.to)
         end
         local ok, alpha = pcall(function() return svc("TweenService"):GetValue(a, pl.EasingStyle, pl.EasingDirection) end)
         G.set_page(pl, tw.from, tw.to, ok and alpha or a, tw.dir)
         if a >= 1 then
+            for k = 1, n_mids do
+                if not tw.mid_entered[k] then
+                    tw.mid_entered[k] = true
+                    fire(pl, "PageEnter", mids[k])
+                end
+                if not tw.mid_left[k] then
+                    tw.mid_left[k] = true
+                    fire(pl, "PageLeave", mids[k])
+                end
+            end
+            if not tw.entered then
+                tw.entered = true
+                fire(pl, "PageEnter", tw.to)
+            end
             tweening[pl] = nil
             fire(pl, "Stopped", tw.to)
             fire(pl, "PageLeave", tw.from)
@@ -1227,10 +1415,15 @@ local function drag_step(kind, x, y)
         local o = drag.obj
         drag.start_pos = o.Position
         drag.start_rot = o.Rotation
+        drag.start_abs = o.AbsolutePosition
         drag.x0, drag.y0 = x, y
+        drag.last_x, drag.last_y = x, y
+        drag.rem_x, drag.rem_y = 0, 0
         local dd = detector_of(o)
         drag.dd = dd
         if dd then
+            drag.prev_udim2 = dd.DragUDim2
+            drag.prev_rot = dd.DragRotation
             fire(dd, "DragStart", Vector2.new(x, y))
         elseif o.Draggable then
             fire(o, "DragBegin", o.Position)
@@ -1242,14 +1435,35 @@ local function drag_step(kind, x, y)
     local dx, dy = x - drag.x0, y - drag.y0
     if dd then
         local style = dd.DragStyle
-        local du, rot = UDim2.fromOffset(dx, dy), 0
+        local rs = dd.ResponseStyle
+        local use_scale = rs == Enum.UIDragDetectorResponseStyle.Scale or rs == Enum.UIDragDetectorResponseStyle.CustomScale
+        local is_relative = dd.DragRelativity == Enum.UIDragDetectorDragRelativity.Relative
+        local ps = o.Parent:IsA("GuiBase2d") and o.Parent.AbsoluteSize or Vector2.one
+        local ref = dd.ReferenceUIInstance
+        local has_ref = ref and ref:IsA("GuiObject")
+        -- Resolve drag space rotation (Parent / LayerCollector / Reference).
+        local space_rot = 0
+        local space = dd.DragSpace
+        if space == Enum.UIDragDetectorDragSpace.Reference and has_ref then
+            space_rot = ref.AbsoluteRotation
+        elseif space == Enum.UIDragDetectorDragSpace.Parent and o.Parent:IsA("GuiObject") then
+            space_rot = o.Parent.AbsoluteRotation
+        end
+        local ldx, ldy = dx, dy
+        if space_rot ~= 0 then
+            local rad = math.rad(-space_rot)
+            local cs, sn = math.cos(rad), math.sin(rad)
+            ldx, ldy = dx * cs - dy * sn, dx * sn + dy * cs
+        end
+        local du, rot = UDim2.fromOffset(ldx, ldy), 0
         if style == Enum.UIDragDetectorDragStyle.TranslateLine then
             local axis = dd.DragAxis
             local m = axis.Magnitude > 0 and axis.Unit or Vector2.xAxis
-            local along = dx * m.X + dy * m.Y
+            local along = ldx * m.X + ldy * m.Y
             du = UDim2.fromOffset(m.X * along, m.Y * along)
         elseif style == Enum.UIDragDetectorDragStyle.Rotate then
-            local c = o.AbsolutePosition + o.AbsoluteSize / 2
+            local pivot_obj = has_ref and ref or o
+            local c = pivot_obj.AbsolutePosition + pivot_obj.AbsoluteSize / 2
             local a0 = math.atan2(drag.y0 - c.Y, drag.x0 - c.X)
             local a1 = math.atan2(y - c.Y, x - c.X)
             rot = math.deg(a1 - a0)
@@ -1261,17 +1475,39 @@ local function drag_step(kind, x, y)
             elseif ok and type(r) == "number" then rot = r - drag.start_rot du = UDim2.new() end
         end
         if style == Enum.UIDragDetectorDragStyle.Rotate or (style == Enum.UIDragDetectorDragStyle.Scriptable and rot ~= 0) then
-            rot = run_constraints(dd, rot)
-            pcall(function() dd.DragRotation = rot end)
+            local base_rot = is_relative and 0 or (drag.prev_rot or 0)
+            local total_rot = base_rot + rot
+            local min_a, max_a = dd.MinDragAngle, dd.MaxDragAngle
+            if min_a < max_a then
+                total_rot = math.clamp(total_rot, min_a, max_a)
+            end
+            total_rot = run_constraints(dd, total_rot)
+            pcall(function() dd.DragRotation = total_rot end)
+            rot = total_rot - base_rot
         else
-            if dd.ResponseStyle == Enum.UIDragDetectorResponseStyle.Scale or dd.ResponseStyle == Enum.UIDragDetectorResponseStyle.CustomScale then
-                local ps = o.Parent:IsA("GuiBase2d") and o.Parent.AbsoluteSize or Vector2.one
+            if use_scale then
                 du = UDim2.fromScale(du.X.Offset / math.max(ps.X, 1), du.Y.Offset / math.max(ps.Y, 1))
             end
-            du = run_constraints(dd, du)
-            pcall(function() dd.DragUDim2 = du end)
+            local base_u = is_relative and UDim2.new() or (drag.prev_udim2 or UDim2.new())
+            local total_u = base_u + du
+            -- Clamp against MinDragTranslation / MaxDragTranslation when min < max on an axis.
+            local lo_u, hi_u = dd.MinDragTranslation, dd.MaxDragTranslation
+            local cur_px_x = total_u.X.Scale * ps.X + total_u.X.Offset
+            local cur_px_y = total_u.Y.Scale * ps.Y + total_u.Y.Offset
+            local lo_px_x = lo_u.X.Scale * ps.X + lo_u.X.Offset
+            local hi_px_x = hi_u.X.Scale * ps.X + hi_u.X.Offset
+            local lo_px_y = lo_u.Y.Scale * ps.Y + lo_u.Y.Offset
+            local hi_px_y = hi_u.Y.Scale * ps.Y + hi_u.Y.Offset
+            local clamped_x = lo_px_x < hi_px_x and math.clamp(cur_px_x, lo_px_x, hi_px_x) or cur_px_x
+            local clamped_y = lo_px_y < hi_px_y and math.clamp(cur_px_y, lo_px_y, hi_px_y) or cur_px_y
+            if clamped_x ~= cur_px_x or clamped_y ~= cur_px_y then
+                local fx, fy = clamped_x - cur_px_x, clamped_y - cur_px_y
+                total_u = total_u + (use_scale and UDim2.fromScale(fx / math.max(ps.X, 1), fy / math.max(ps.Y, 1)) or UDim2.fromOffset(fx, fy))
+            end
+            total_u = run_constraints(dd, total_u)
+            pcall(function() dd.DragUDim2 = total_u end)
+            du = total_u - base_u
         end
-        local rs = dd.ResponseStyle
         if rs == Enum.UIDragDetectorResponseStyle.Offset or rs == Enum.UIDragDetectorResponseStyle.Scale then
             if style == Enum.UIDragDetectorDragStyle.Rotate then
                 o.Rotation = drag.start_rot + rot
@@ -1279,13 +1515,34 @@ local function drag_step(kind, x, y)
                 local np = drag.start_pos + du
                 local b = dd.BoundingUI
                 if b and b:IsA("GuiObject") then
-                    -- Keep the object inside the bounding object.
-                    local bp, bs, os = b.AbsolutePosition, b.AbsoluteSize, o.AbsoluteSize
-                    local cur = o.AbsolutePosition
-                    local want = cur + Vector2.new((np.X.Offset - o.Position.X.Offset), (np.Y.Offset - o.Position.Y.Offset))
-                    local cx = math.clamp(want.X, bp.X, bp.X + bs.X - os.X) - want.X
-                    local cy = math.clamp(want.Y, bp.Y, bp.Y + bs.Y - os.Y) - want.Y
-                    np = np + UDim2.fromOffset(cx, cy)
+                    local bp, bs = b.AbsolutePosition, b.AbsoluteSize
+                    local du_px_x = du.X.Scale * ps.X + du.X.Offset
+                    local du_px_y = du.Y.Scale * ps.Y + du.Y.Offset
+                    local cx, cy = 0, 0
+                    if dd.BoundingBehavior == Enum.UIDragDetectorBoundingBehavior.HitPoint then
+                        local want_x = drag.x0 + du_px_x
+                        local want_y = drag.y0 + du_px_y
+                        cx = math.clamp(want_x, bp.X, bp.X + bs.X) - want_x
+                        cy = math.clamp(want_y, bp.Y, bp.Y + bs.Y) - want_y
+                    else
+                        -- EntireObject / Automatic: account for rotated object AABB.
+                        local os = o.AbsoluteSize
+                        local rot_rad = math.rad(o.AbsoluteRotation)
+                        local ac, as = math.abs(math.cos(rot_rad)), math.abs(math.sin(rot_rad))
+                        local bw = os.X * ac + os.Y * as
+                        local bh = os.X * as + os.Y * ac
+                        local pad_x = (bw - os.X) * 0.5
+                        local pad_y = (bh - os.Y) * 0.5
+                        local want_x = drag.start_abs.X + du_px_x - pad_x
+                        local want_y = drag.start_abs.Y + du_px_y - pad_y
+                        local max_x = math.max(bp.X, bp.X + bs.X - bw)
+                        local max_y = math.max(bp.Y, bp.Y + bs.Y - bh)
+                        cx = math.clamp(want_x, bp.X, max_x) - want_x
+                        cy = math.clamp(want_y, bp.Y, max_y) - want_y
+                    end
+                    if cx ~= 0 or cy ~= 0 then
+                        np = np + (use_scale and UDim2.fromScale(cx / math.max(ps.X, 1), cy / math.max(ps.Y, 1)) or UDim2.fromOffset(cx, cy))
+                    end
                 end
                 o.Position = np
             end
@@ -1293,9 +1550,23 @@ local function drag_step(kind, x, y)
         fire(dd, kind == 2 and "DragEnd" or "DragContinue", Vector2.new(x, y))
     elseif o.Draggable then
         if kind == 1 then
-            o.Position = drag.start_pos + UDim2.fromOffset(dx, dy)
+            -- Match Studio's `GuiObject::handleDrag`: incremental integer-offset delta
+            -- on the current `o.Position` with fractional remainder accumulator.
+            if x ~= drag.last_x or y ~= drag.last_y then
+                local ax = (drag.rem_x or 0) + (x - drag.last_x)
+                local ay = (drag.rem_y or 0) + (y - drag.last_y)
+                local ix = math.modf(ax)
+                local iy = math.modf(ay)
+                drag.rem_x = ax - ix
+                drag.rem_y = ay - iy
+                local cur = o.Position
+                o.Position = UDim2.new(cur.X.Scale, cur.X.Offset + ix, cur.Y.Scale, cur.Y.Offset + iy)
+                drag.last_x, drag.last_y = x, y
+            end
         else
-            fire(o, "DragStopped", x, y)
+            local ix = math.modf(x)
+            local iy = math.modf(y)
+            fire(o, "DragStopped", ix, iy)
         end
     end
 end
@@ -1308,7 +1579,7 @@ local function step_drags()
             if e.kind == 2 then drag = nil end
         end
     end
-    if drag and not G.buttons() then
+    if drag and not G.drag_held() then
         local _, _, mx, my = G.view()
         pcall(drag_step, 2, mx, my - 58)
         drag = nil
@@ -1329,6 +1600,8 @@ local HANDLE_R = 0.55
 local function adornee_cf(a)
     local ad = a.Adornee
     if isa(ad, "BasePart") then return ad.CFrame, ad.Size end
+    if isa(ad, "Bone") then return ad.TransformedWorldCFrame, Vector3.zero end
+    if isa(ad, "Attachment") then return ad.WorldCFrame, Vector3.zero end
     if isa(ad, "Model") then
         local ok, cf, size = pcall(function() return ad:GetBoundingBox() end)
         if ok then return cf, size end
@@ -1422,56 +1695,148 @@ local function ray_cylinder(o, d, cf, r, inner, h, angle_deg)
     return best
 end
 local FACES = { Right = Vector3.xAxis, Left = -Vector3.xAxis, Top = Vector3.yAxis, Bottom = -Vector3.yAxis, Back = Vector3.zAxis, Front = -Vector3.zAxis }
-local ARC_SPOTS = { X = { Vector3.zAxis, -Vector3.zAxis }, Y = { Vector3.xAxis, -Vector3.xAxis }, Z = { Vector3.yAxis, -Vector3.yAxis } }
 local AXIS_VEC = { X = Vector3.xAxis, Y = Vector3.yAxis, Z = Vector3.zAxis }
 -- Distance along the ray to `a` and which part of it (face / axis name).
-local function adorn_hit(a, o, d)
-    if not a.Visible then return nil end
-    local cf, size = adornee_cf(a)
-    if not cf then return nil end
-    if a:IsA("Handles") then
-        local best, which
-        for name, n in FACES do
-            if a.Faces[name] then
-                local c = cf:PointToWorldSpace(n * (math.abs(n:Dot(size)) / 2 + 2))
-                local t = ray_sphere(o, d, c, HANDLE_R)
-                if t and (not best or t < best) then best, which = t, name end
+local adorn_hit
+do
+    local ARC_SPOTS = { X = { Vector3.zAxis, -Vector3.zAxis }, Y = { Vector3.xAxis, -Vector3.xAxis }, Z = { Vector3.yAxis, -Vector3.yAxis } }
+    local ARC_BASIS = {
+        X = { Vector3.yAxis, Vector3.zAxis },
+        Y = { Vector3.xAxis, Vector3.zAxis },
+        Z = { Vector3.xAxis, Vector3.yAxis },
+    }
+    local function handle_radius(dist, base)
+        return math.max(base or HANDLE_R, math.max(dist or 0, 0) * 0.035)
+    end
+    local function ray_segment(o, d, a, b, base_r)
+        local v = b - a
+        local w = o - a
+        local b_dot = d:Dot(v)
+        local c_dot = v:Dot(v)
+        local d_dot = d:Dot(w)
+        local e_dot = v:Dot(w)
+        local s, t
+        if c_dot < 1e-10 then
+            s = 0
+            t = math.max(0, -d_dot)
+        else
+            local denom = c_dot - b_dot * b_dot
+            if denom > 1e-10 then
+                s = math.clamp((e_dot - b_dot * d_dot) / denom, 0, 1)
+            else
+                s = 0
             end
+            t = math.max(0, b_dot * s - d_dot)
+            s = math.clamp((b_dot * t + e_dot) / c_dot, 0, 1)
+            t = math.max(0, b_dot * s - d_dot)
         end
-        return best, which
-    elseif a:IsA("ArcHandles") then
-        local radius = (size / 2).Magnitude + 2
-        local best, which
-        for name, spots in ARC_SPOTS do
-            if a.Axes[name] then
-                for _, n in spots do
-                    local t = ray_sphere(o, d, cf:PointToWorldSpace(n * radius), HANDLE_R)
-                    if t and (not best or t < best) then best, which = t, name end
+        local delta = (o + d * t) - (a + v * s)
+        local rad = handle_radius(t, base_r)
+        if delta:Dot(delta) <= rad * rad then
+            return t
+        end
+        return nil
+    end
+    local function ray_ring(o, d, center, axis_world, u_world, v_world, radius, base_r)
+        local best = nil
+        local denom = d:Dot(axis_world)
+        if math.abs(denom) > 1e-4 then
+            local t_plane = (center - o):Dot(axis_world) / denom
+            if t_plane >= 0 then
+                local p = o + d * t_plane
+                local radial = p - center
+                local rm = radial.Magnitude
+                if rm > 1e-6 then
+                    local q = center + radial * (radius / rm)
+                    local tq = math.max(0, (q - o):Dot(d))
+                    local delta = (o + d * tq) - q
+                    local rad = handle_radius(tq, base_r)
+                    if delta:Dot(delta) <= rad * rad then
+                        best = tq
+                    end
                 end
             end
         end
-        return best, which
+        -- Grazing / edge-on ring fallback (e.g. viewing the Y ring from the side):
+        -- test chords around the circle so near-parallel rays still hit the ring.
+        if not best or math.abs(denom) < 0.35 then
+            local segs = 24
+            local prev = center + u_world * radius
+            for i = 1, segs do
+                local ang = (i / segs) * math.pi * 2
+                local cur = center + (u_world * math.cos(ang) + v_world * math.sin(ang)) * radius
+                local t = ray_segment(o, d, prev, cur, base_r)
+                if t and (not best or t < best) then
+                    best = t
+                end
+                prev = cur
+            end
+        end
+        return best
     end
-    local base = cf * CFrame.new(size * a.SizeRelativeOffset / 2) * a.CFrame
-    if a:IsA("SphereHandleAdornment") then return ray_sphere(o, d, base.Position, a.Radius) end
-    if a:IsA("BoxHandleAdornment") or a:IsA("ImageHandleAdornment") then
-        local s = a.Size
-        if a:IsA("ImageHandleAdornment") then s = Vector3.new(s.X, s.Y, 0.05) end
-        return ray_box(o, d, base, s)
+    adorn_hit = function(a, o, d)
+        if not a.Visible then return nil end
+        local cf, size = adornee_cf(a)
+        if not cf then return nil end
+        if a:IsA("Handles") then
+            local best, which
+            local is_move = a.Style == Enum.HandlesStyle.Movement
+            for name, n in FACES do
+                if a.Faces[name] then
+                    local half = math.abs(n:Dot(size)) / 2
+                    local base_p = cf:PointToWorldSpace(n * (half + 0.15))
+                    local tip_c = cf:PointToWorldSpace(n * (half + 2))
+                    local seg_end = is_move and cf:PointToWorldSpace(n * (half + 2.85)) or tip_c
+                    local tip_r = handle_radius((tip_c - o).Magnitude, HANDLE_R)
+                    local t = ray_sphere(o, d, tip_c, tip_r)
+                    local ts = ray_segment(o, d, base_p, seg_end, HANDLE_R * 0.75)
+                    if ts and (not t or ts < t) then t = ts end
+                    if t and (not best or t < best) then best, which = t, name end
+                end
+            end
+            return best, which
+        elseif a:IsA("ArcHandles") then
+            local radius = (size / 2).Magnitude + 2
+            local center = cf.Position
+            local best, which
+            for name, spots in ARC_SPOTS do
+                if a.Axes[name] then
+                    local axis_w = cf:VectorToWorldSpace(AXIS_VEC[name]).Unit
+                    local basis = ARC_BASIS[name]
+                    local u_w = cf:VectorToWorldSpace(basis[1]).Unit
+                    local v_w = cf:VectorToWorldSpace(basis[2]).Unit
+                    local t = ray_ring(o, d, center, axis_w, u_w, v_w, radius, HANDLE_R * 0.75)
+                    for _, n in spots do
+                        local sp = cf:PointToWorldSpace(n * radius)
+                        local ts = ray_sphere(o, d, sp, handle_radius((sp - o).Magnitude, HANDLE_R))
+                        if ts and (not t or ts < t) then t = ts end
+                    end
+                    if t and (not best or t < best) then best, which = t, name end
+                end
+            end
+            return best, which
+        end
+        local base = cf * CFrame.new(size * a.SizeRelativeOffset / 2) * a.CFrame
+        if a:IsA("SphereHandleAdornment") then return ray_sphere(o, d, base.Position, a.Radius) end
+        if a:IsA("BoxHandleAdornment") or a:IsA("ImageHandleAdornment") then
+            local s = a.Size
+            if a:IsA("ImageHandleAdornment") then s = Vector3.new(s.X, s.Y, 0.05) end
+            return ray_box(o, d, base, s)
+        end
+        if a:IsA("CylinderHandleAdornment") then
+            return ray_cylinder(o, d, base, a.Radius, a.InnerRadius, a.Height, a.Angle)
+        end
+        if a:IsA("ConeHandleAdornment") then
+            return ray_box(o, d, base * CFrame.new(0, 0, -a.Height / 2), Vector3.new(a.Radius * 2, a.Radius * 2, a.Height))
+        end
+        if a:IsA("PyramidHandleAdornment") then
+            return ray_box(o, d, base * CFrame.new(0, 0, -a.Height / 2), Vector3.new(a.Size, a.Size, a.Height))
+        end
+        if a:IsA("LineHandleAdornment") then
+            return ray_box(o, d, base * CFrame.new(0, 0, -a.Length / 2), Vector3.new(0.2, 0.2, a.Length))
+        end
+        return nil
     end
-    if a:IsA("CylinderHandleAdornment") then
-        return ray_cylinder(o, d, base, a.Radius, a.InnerRadius, a.Height, a.Angle)
-    end
-    if a:IsA("ConeHandleAdornment") then
-        return ray_box(o, d, base * CFrame.new(0, 0, -a.Height / 2), Vector3.new(a.Radius * 2, a.Radius * 2, a.Height))
-    end
-    if a:IsA("PyramidHandleAdornment") then
-        return ray_box(o, d, base * CFrame.new(0, 0, -a.Height / 2), Vector3.new(a.Size, a.Size, a.Height))
-    end
-    if a:IsA("LineHandleAdornment") then
-        return ray_box(o, d, base * CFrame.new(0, 0, -a.Length / 2), Vector3.new(0.2, 0.2, a.Length))
-    end
-    return nil
 end
 local hover_a, hover_part = nil, nil
 local press = nil
@@ -2792,39 +3157,50 @@ local mouse_moved = false
 local prompt_key
 local function on_input(state, uit, key, x, y, z, gpe, dx, dy, pointer)
     local mouse = G.mouse()
+    local tool_mouse = G.tool_mouse()
+    local function fire_mice(ev, ...)
+        if mouse then fire(mouse, ev, ...) end
+        if tool_mouse and tool_mouse ~= mouse then fire(tool_mouse, ev, ...) end
+    end
     if uit == "Keyboard" then
         local kc = Enum.KeyCode[key]
-        if kc and not gpe then
+        if kc and (state == "Begin" or state == "End") then
             local down = state == "Begin"
-            if state == "Begin" or state == "End" then
+            -- Never swallow a release of a key we already tracked as held,
+            -- even if focus/hover shifted onto GUI before the key came up.
+            if not gpe or (not down and held[kc]) then
                 actions_input(kc, down)
                 if prompt_key then prompt_key(kc, down) end
             end
         end
-        if mouse and not gpe and (state == "Begin" or state == "End") then
+        if (mouse or tool_mouse) and not gpe and (state == "Begin" or state == "End") then
             local kc2 = Enum.KeyCode[key]
             local ch = kc2 and kc2.Value < 256 and string.char(kc2.Value):lower() or key:lower()
-            fire(mouse, state == "Begin" and "KeyDown" or "KeyUp", ch)
+            fire_mice(state == "Begin" and "KeyDown" or "KeyUp", ch)
         end
         if key == "Space" and state == "Begin" and not gpe then
             fire(svc("UserInputService"), "JumpRequest")
         end
         last_device = "Keyboard"
     elseif mouse_keys[uit] then
-        if not gpe and (state == "Begin" or state == "End") then
-            actions_input(Enum.KeyCode[mouse_keys[uit]], state == "Begin")
+        if state == "Begin" or state == "End" then
+            local kc = Enum.KeyCode[mouse_keys[uit]]
+            local down = state == "Begin"
+            if not gpe or (not down and held[kc]) then
+                actions_input(kc, down)
+            end
         end
         if uit == "MouseButton1" and state == "End" then release_ui_buttons(false) end
         last_device = "Keyboard"
     elseif uit == "MouseMovement" then
         mouse_moved = true
-        if mouse then fire(mouse, "Move") end
+        fire_mice("Move")
         if not gpe then
             analog_input("MousePosition", x, y)
             if (dx or 0) ~= 0 or (dy or 0) ~= 0 then analog_input("MouseDelta", dx, dy) end
         end
     elseif uit == "MouseWheel" then
-        if mouse then fire(mouse, (z or 0) > 0 and "WheelForward" or "WheelBackward") end
+        fire_mice((z or 0) > 0 and "WheelForward" or "WheelBackward")
         -- (InputActions get the wheel as PointerAction does, half of Position.Z
         -- a notch: an estimate kept from before the two were told apart.)
         if not gpe and (z or 0) ~= 0 then analog_input("MouseWheel", pointer or z, 0) end
@@ -2980,7 +3356,11 @@ end
 
 local function step_mouse()
     local mouse = G.mouse()
-    if mouse and not mouse_moved then fire(mouse, "Idle") end
+    local tool_mouse = G.tool_mouse()
+    if not mouse_moved then
+        if mouse then fire(mouse, "Idle") end
+        if tool_mouse and tool_mouse ~= mouse then fire(tool_mouse, "Idle") end
+    end
     mouse_moved = false
 end
 
@@ -3646,56 +4026,105 @@ function prompt_ui_state.start_fallback()
             round_frame.BackgroundTransparency = 0.5
         end
 
-        local keycap = Instance.new("Frame")
-        keycap.Name = "ButtonImage"
-        keycap.BackgroundTransparency = 1
-        keycap.Size = UDim2.fromOffset(26, 28)
-        keycap.AnchorPoint = Vector2.new(0.5, 0.5)
-        keycap.Position = UDim2.fromScale(0.5, 0.5)
-        keycap.Parent = resizeable
+        local is_touch = input_type == Enum.ProximityPromptInputType.Touch
+        local is_gamepad = input_type == Enum.ProximityPromptInputType.Gamepad
+        local button_text = nil
+        if is_touch then
+            -- Touch tap indicator: crisp circular ring + center dot (no external texture needed).
+            local touch_ring = Instance.new("Frame")
+            touch_ring.Name = "ButtonImage"
+            touch_ring.BackgroundTransparency = 1
+            touch_ring.Size = UDim2.fromOffset(24, 24)
+            touch_ring.AnchorPoint = Vector2.new(0.5, 0.5)
+            touch_ring.Position = UDim2.fromScale(0.5, 0.5)
+            touch_ring.Parent = resizeable
 
-        local keycap_corner = Instance.new("UICorner")
-        keycap_corner.CornerRadius = UDim.new(0, 5)
-        keycap_corner.Parent = keycap
+            local ring_corner = Instance.new("UICorner")
+            ring_corner.CornerRadius = UDim.new(0.5, 0)
+            ring_corner.Parent = touch_ring
 
-        local keycap_stroke = Instance.new("UIStroke")
-        keycap_stroke.Color = CONTENT_COLOR
-        keycap_stroke.Thickness = 2
-        keycap_stroke.Transparency = 1
-        keycap_stroke.Parent = keycap
-        if tween_svc then
-            table.insert(fade_out_tweens, tween_svc:Create(keycap_stroke, TWEEN_QUICK, { Transparency = 1 }))
-            table.insert(fade_in_tweens, tween_svc:Create(keycap_stroke, TWEEN_QUICK, { Transparency = 0 }))
+            local ring_stroke = Instance.new("UIStroke")
+            ring_stroke.Color = CONTENT_COLOR
+            ring_stroke.Thickness = 2
+            ring_stroke.Transparency = 1
+            ring_stroke.Parent = touch_ring
+
+            local touch_dot = Instance.new("Frame")
+            touch_dot.Name = "TouchDot"
+            touch_dot.Size = UDim2.fromOffset(8, 8)
+            touch_dot.AnchorPoint = Vector2.new(0.5, 0.5)
+            touch_dot.Position = UDim2.fromScale(0.5, 0.5)
+            touch_dot.BackgroundColor3 = CONTENT_COLOR
+            touch_dot.BackgroundTransparency = 1
+            touch_dot.BorderSizePixel = 0
+            touch_dot.Parent = touch_ring
+
+            local dot_corner = Instance.new("UICorner")
+            dot_corner.CornerRadius = UDim.new(0.5, 0)
+            dot_corner.Parent = touch_dot
+
+            if tween_svc then
+                table.insert(fade_out_tweens, tween_svc:Create(ring_stroke, TWEEN_QUICK, { Transparency = 1 }))
+                table.insert(fade_in_tweens, tween_svc:Create(ring_stroke, TWEEN_QUICK, { Transparency = 0 }))
+                table.insert(fade_out_tweens, tween_svc:Create(touch_dot, TWEEN_QUICK, { BackgroundTransparency = 1 }))
+                table.insert(fade_in_tweens, tween_svc:Create(touch_dot, TWEEN_QUICK, { BackgroundTransparency = 0 }))
+            else
+                ring_stroke.Transparency = 0
+                touch_dot.BackgroundTransparency = 0
+            end
         else
-            keycap_stroke.Transparency = 0
-        end
+            local keycap = Instance.new("Frame")
+            keycap.Name = "ButtonImage"
+            keycap.BackgroundTransparency = 1
+            keycap.Size = UDim2.fromOffset(26, 28)
+            keycap.AnchorPoint = Vector2.new(0.5, 0.5)
+            keycap.Position = UDim2.fromScale(0.5, 0.5)
+            keycap.Parent = resizeable
 
-        local button_text = Instance.new("TextLabel")
-        button_text.Name = "ButtonText"
-        button_text.AutoLocalize = false
-        button_text.Position = UDim2.fromOffset(0, -1)
-        button_text.Size = UDim2.fromScale(1, 1)
-        button_text.Font = PROMPT_FONT
-        button_text.BackgroundTransparency = 1
-        button_text.TextTransparency = 1
-        button_text.TextColor3 = CONTENT_COLOR
-        button_text.TextXAlignment = Enum.TextXAlignment.Center
-        button_text.Parent = resizeable
-        if tween_svc then
-            table.insert(fade_out_tweens, tween_svc:Create(button_text, TWEEN_QUICK, { TextTransparency = 1 }))
-            table.insert(fade_in_tweens, tween_svc:Create(button_text, TWEEN_QUICK, { TextTransparency = 0 }))
-        else
-            button_text.TextTransparency = 0
+            local keycap_corner = Instance.new("UICorner")
+            keycap_corner.CornerRadius = is_gamepad and UDim.new(0.5, 0) or UDim.new(0, 5)
+            keycap_corner.Parent = keycap
+
+            local keycap_stroke = Instance.new("UIStroke")
+            keycap_stroke.Color = CONTENT_COLOR
+            keycap_stroke.Thickness = 2
+            keycap_stroke.Transparency = 1
+            keycap_stroke.Parent = keycap
+            if tween_svc then
+                table.insert(fade_out_tweens, tween_svc:Create(keycap_stroke, TWEEN_QUICK, { Transparency = 1 }))
+                table.insert(fade_in_tweens, tween_svc:Create(keycap_stroke, TWEEN_QUICK, { Transparency = 0 }))
+            else
+                keycap_stroke.Transparency = 0
+            end
+
+            button_text = Instance.new("TextLabel")
+            button_text.Name = "ButtonText"
+            button_text.AutoLocalize = false
+            button_text.Position = UDim2.fromOffset(0, -1)
+            button_text.Size = UDim2.fromScale(1, 1)
+            button_text.Font = PROMPT_FONT
+            button_text.BackgroundTransparency = 1
+            button_text.TextTransparency = 1
+            button_text.TextColor3 = CONTENT_COLOR
+            button_text.TextXAlignment = Enum.TextXAlignment.Center
+            button_text.Parent = resizeable
+            if tween_svc then
+                table.insert(fade_out_tweens, tween_svc:Create(button_text, TWEEN_QUICK, { TextTransparency = 1 }))
+                table.insert(fade_in_tweens, tween_svc:Create(button_text, TWEEN_QUICK, { TextTransparency = 0 }))
+            else
+                button_text.TextTransparency = 0
+            end
         end
 
         local conns = {}
 
-        if input_type == Enum.ProximityPromptInputType.Touch or prompt.ClickablePrompt then
+        if is_touch or prompt.ClickablePrompt then
             local button = Instance.new("TextButton")
             button.BackgroundTransparency = 1
             button.TextTransparency = 1
             button.Text = ""
             button.Size = UDim2.fromScale(1, 1)
+            button.ZIndex = 10
             button.Selectable = false
             button.Parent = prompt_ui
 
@@ -3760,9 +4189,12 @@ function prompt_ui_state.start_fallback()
             end
             action_text.Text = act_str
             object_text.Text = obj_str
-            local ktxt, ksz = key_label_for(prompt.KeyboardKeyCode)
-            button_text.Text = ktxt
-            button_text.TextSize = ksz
+            if button_text then
+                local kc = is_gamepad and prompt.GamepadKeyCode or prompt.KeyboardKeyCode
+                local ktxt, ksz = key_label_for(kc)
+                button_text.Text = ktxt
+                button_text.TextSize = ksz
+            end
 
             text_padding_right = text_padding_right - action_y_offset
             if act_str ~= "" or obj_str ~= "" then
@@ -3857,6 +4289,26 @@ local function prompt_clear(prompt, character, origin, direction)
         table.insert(excluded, part)
     end
 end
+function prompt_ui_state.input_type()
+    local uis = svc("UserInputService")
+    if not uis then
+        return Enum.ProximityPromptInputType.Keyboard
+    end
+    local ok, last = pcall(function() return uis:GetLastInputType() end)
+    if ok and last then
+        local name = last.Name or ""
+        if string.sub(name, 1, 7) == "Gamepad" then
+            return Enum.ProximityPromptInputType.Gamepad
+        end
+        if last == Enum.UserInputType.Touch then
+            return Enum.ProximityPromptInputType.Touch
+        end
+    end
+    if uis.TouchEnabled and (not uis.KeyboardEnabled or not uis.MouseEnabled) then
+        return Enum.ProximityPromptInputType.Touch
+    end
+    return Enum.ProximityPromptInputType.Keyboard
+end
 local function step_prompts()
     if not dialog_ui_started then start_dialog_ui() end
     if not prompt_ui_state.started and local_player() then
@@ -3922,19 +4374,20 @@ local function step_prompts()
     end
     local pps = svc("ProximityPromptService")
     if pps and not pps.Enabled then want = {} end
+    local input_type = prompt_ui_state.input_type()
     for p in shown_prompts do
-        if not want[p] then
+        if not want[p] or shown_prompts[p] ~= input_type then
             shown_prompts[p] = nil
-            if holds[p] then hold_end(p) end
+            if not want[p] and holds[p] then hold_end(p) end
             if pps then fire(pps, "PromptHidden", p) end
             fire(p, "PromptHidden")
         end
     end
     for p in want do
         if not shown_prompts[p] then
-            shown_prompts[p] = true
-            if pps then fire(pps, "PromptShown", p, Enum.ProximityPromptInputType.Keyboard) end
-            fire(p, "PromptShown", Enum.ProximityPromptInputType.Keyboard)
+            shown_prompts[p] = input_type
+            if pps then fire(pps, "PromptShown", p, input_type) end
+            fire(p, "PromptShown", input_type)
         end
     end
 end
