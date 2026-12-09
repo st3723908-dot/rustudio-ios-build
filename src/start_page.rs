@@ -1901,7 +1901,11 @@ impl Editor {
     }
 
     fn start_files(&mut self, ui: &mut egui::Ui, max: usize, touch: bool, todo: &mut Vec<Do>) {
-        let files: Vec<PathBuf> = self
+        // Keep references rather than cloning every PathBuf on every frame.
+        // The outer Home ScrollArea owns the scroll position; rows still reserve
+        // their height, but filesystem metadata and painting are only done for
+        // rows that intersect the visible clip.
+        let files: Vec<&PathBuf> = self
             .ui
             .recent
             .iter()
@@ -1909,7 +1913,6 @@ impl Editor {
             // Home lists what still exists; Recent Files shows everything.
             .filter(|p| max == usize::MAX || p.exists())
             .take(max)
-            .cloned()
             .collect();
         if files.is_empty() {
             ui.label(RichText::new("Files and folders you open show up here.").color(theme::text_dim()));
@@ -1918,13 +1921,20 @@ impl Editor {
         let w = ui.available_width().min(900.0);
         let row_h = if touch { 48.0 } else { 40.0 };
         for p in files {
-            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
+            let (r, _) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
+            if !ui.is_rect_visible(r) {
+                continue;
+            }
+            let resp = ui.interact(r, ui.id().with(("start_recent_file", p.as_path())), Sense::click());
+            // These filesystem queries can block on external/iCloud-backed
+            // volumes. Do them only for visible rows, and never repeat is_dir.
             let exists = p.exists();
-            let (r, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
+            let is_dir = exists && p.is_dir();
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
             if resp.hovered() {
                 ui.painter().rect_filled(r, CornerRadius::same(4), theme::hover_bg());
             }
-            let kind = if p.is_dir() {
+            let kind = if is_dir {
                 "Folder"
             } else {
                 p.extension().and_then(|e| e.to_str()).unwrap_or("")
@@ -1934,7 +1944,7 @@ impl Editor {
                 Vec2::new(28.0, 28.0),
             );
             ui.painter().rect_filled(badge, CornerRadius::same(4), theme::panel_alt());
-            let tag = if p.is_dir() { "DIR".to_string() } else { kind.to_uppercase().chars().take(5).collect() };
+            let tag = if is_dir { "DIR".to_string() } else { kind.to_uppercase().chars().take(5).collect() };
             ui.painter().text(
                 badge.center(),
                 egui::Align2::CENTER_CENTER,
@@ -1968,7 +1978,7 @@ impl Editor {
                 theme::text_dim(),
             );
             if resp.clicked() && exists {
-                if p.is_dir() {
+                if is_dir {
                     self.open_folder(p.clone(), true);
                 } else {
                     todo.push(Do::OpenFile(Some(p.clone())));
@@ -1991,7 +2001,6 @@ impl Editor {
             });
         }
     }
-
     fn start_signed_out_or_loading(&self, ui: &mut egui::Ui, touch: bool, todo: &mut Vec<Do>) {
         if self.game.account.signed_in() {
             ui.label(RichText::new("Loading…").color(theme::text_dim()));
@@ -2351,15 +2360,36 @@ fn custom_thumb(p: &egui::Painter, r: Rect, tex: Option<egui::TextureId>, full: 
 }
 
 fn elide(p: &egui::Painter, s: &str, font: &egui::FontId, max: f32) -> String {
-    let width = |t: &str| p.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x;
-    if width(s) <= max {
+    elide_with_measure(s, max, |text| {
+        p.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE).size().x
+    })
+}
+
+/// Keep the longest UTF-8-safe prefix that fits with an ellipsis. The former
+/// implementation removed one character and re-laid out the whole string on
+/// every iteration (quadratic work for long filesystem paths and URLs).
+fn elide_with_measure(s: &str, max: f32, mut measure: impl FnMut(&str) -> f32) -> String {
+    if measure(s) <= max {
         return s.to_string();
     }
-    let mut out: String = s.to_string();
-    while !out.is_empty() && width(&format!("{out}…")) > max {
-        out.pop();
+    let ends: Vec<usize> = s
+        .char_indices()
+        .map(|(start, ch)| start + ch.len_utf8())
+        .collect();
+    let mut low = 0usize;
+    let mut high = ends.len() + 1;
+    while low + 1 < high {
+        let mid = (low + high) / 2;
+        let end = if mid == 0 { 0 } else { ends[mid - 1] };
+        let candidate = format!("{}…", &s[..end]);
+        if measure(&candidate) <= max {
+            low = mid;
+        } else {
+            high = mid;
+        }
     }
-    format!("{out}…")
+    let end = if low == 0 { 0 } else { ends[low - 1] };
+    format!("{}…", &s[..end])
 }
 
 /// The group of a "group:<id>" list key.
@@ -2424,6 +2454,24 @@ mod tests {
             Some(Ok(v)) => Some(v.iter().map(|e| e.id).collect()),
             _ => None,
         }
+    }
+
+    #[test]
+    fn elide_measure_count_grows_logarithmically() {
+        let text = "x".repeat(4096);
+        let mut calls = 0usize;
+        let result = elide_with_measure(&text, 32.0, |value| {
+            calls += 1;
+            value.chars().count() as f32
+        });
+        assert_eq!(result, format!("{}…", "x".repeat(31)));
+        assert!(calls <= 16, "expected logarithmic measurements, got {calls}");
+    }
+
+    #[test]
+    fn elide_never_splits_a_multibyte_character() {
+        let result = elide_with_measure("A😀BCDEFG", 4.0, |value| value.chars().count() as f32);
+        assert_eq!(result, "A😀B…");
     }
 
     /// The groups come first, then each group's page as it arrives; a
