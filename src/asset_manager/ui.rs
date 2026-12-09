@@ -1727,6 +1727,7 @@ impl AssetManager {
         let mut open = self.model_creator_open;
         let mut close = false;
         let mut create = false;
+        let mut publish = false;
         egui::Window::new("Model Creator")
             .id(egui::Id::new("asset_manager_model_creator"))
             .collapsible(false)
@@ -1782,7 +1783,12 @@ impl AssetManager {
                         close = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if primary_btn(ui, "Create & Insert into Workspace").clicked() {
+                        if primary_btn(ui, "Create & Publish").clicked() {
+                            create = true;
+                            publish = true;
+                            close = true;
+                        }
+                        if ui.button("Create & Insert").clicked() {
                             create = true;
                             close = true;
                         }
@@ -1808,6 +1814,7 @@ impl AssetManager {
                 color: draft.color,
                 shape: draft.shape,
                 texture_id: draft.texture_id.trim().to_string(),
+                publish,
             });
         }
     }
