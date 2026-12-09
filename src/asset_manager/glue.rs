@@ -259,6 +259,16 @@ impl Editor {
         texture_id: &str,
     ) -> Result<rbx_dom_weak::types::Ref, String> {
         use rbx_dom_weak::types::{Color3, Enum, Matrix3, Vector3};
+        let texture_id = texture_id.trim();
+        let texture_content = if texture_id.is_empty() {
+            None
+        } else if texture_id.starts_with("rbxassetid://") || texture_id.starts_with("rbxasset://") {
+            Some(texture_id.to_string())
+        } else if texture_id.chars().all(|ch| ch.is_ascii_digit()) {
+            Some(format!("rbxassetid://{texture_id}"))
+        } else {
+            return Err("Texture must be a Roblox asset ID or rbxasset URL".into());
+        };
         let workspace = self.game.doc.workspace().ok_or_else(|| "Workspace is missing from the place".to_string())?;
         let part_size = glam::Vec3::new(size[0], size[1], size[2]);
         let position = self.spawn_point(part_size);
@@ -294,15 +304,7 @@ impl Editor {
                     ),
                 ),
         );
-        let texture_id = texture_id.trim();
-        if !texture_id.is_empty() {
-            let content = if texture_id.starts_with("rbxassetid://") || texture_id.starts_with("rbxasset://") {
-                texture_id.to_string()
-            } else if texture_id.chars().all(|ch| ch.is_ascii_digit()) {
-                format!("rbxassetid://{texture_id}")
-            } else {
-                return Err("Texture must be a Roblox asset ID or rbxasset URL".into());
-            };
+        if let Some(content) = texture_content {
             self.game.doc.insert(
                 part,
                 rbx_dom_weak::InstanceBuilder::new("Decal")
