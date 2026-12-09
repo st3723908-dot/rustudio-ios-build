@@ -681,6 +681,41 @@ pub enum Action {
     StopAudio,
     OpenUrl(String),
     ImportLocalModel { index: usize, path: PathBuf, bytes: Option<Vec<u8>> },
+    CreateModel {
+        name: String,
+        size: [f32; 3],
+        color: [u8; 3],
+        shape: ModelShape,
+        texture_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelShape {
+    Block,
+    Ball,
+    Cylinder,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelDraft {
+    pub name: String,
+    pub size: [f32; 3],
+    pub color: [u8; 3],
+    pub shape: ModelShape,
+    pub texture_id: String,
+}
+
+impl Default for ModelDraft {
+    fn default() -> Self {
+        Self {
+            name: "NewModel".into(),
+            size: [6.0, 4.0, 6.0],
+            color: [105, 165, 230],
+            shape: ModelShape::Block,
+            texture_id: String::new(),
+        }
+    }
 }
 
 pub struct AssetManager {
@@ -729,6 +764,8 @@ pub struct AssetManager {
     pub view_popup: bool,
     pub folder_dialog: Option<FolderDialog>,
     pub import_modal: Option<ImportModal>,
+    pub model_creator_open: bool,
+    pub model_draft: ModelDraft,
     pub actions: Vec<Action>,
     pub log: Vec<(bool, String)>,
     pub dirty_since: Option<Instant>,
@@ -791,6 +828,8 @@ impl Default for AssetManager {
             view_popup: false,
             folder_dialog: None,
             import_modal: None,
+            model_creator_open: false,
+            model_draft: ModelDraft::default(),
             actions: Vec::new(),
             log: Vec::new(),
             dirty_since: None,
