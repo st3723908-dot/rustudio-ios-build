@@ -8169,6 +8169,7 @@ impl Editor {
         let mut pending_action: Option<MobileAction> = None;
         let mut pending_dropdown: Option<(String, Pos2)> = None;
         let mut pending_play = false;
+        let mut pending_run_type: Option<crate::studio_ui::RunType> = None;
         let mut pending_live_play = LivePlayPillActions::default();
         let mut play_pill_drawn = false;
         let mut pending_play_pill_drag: Option<(String, [f32; 4], [f32; 2], [f32; 2], bool)> = None;
@@ -8193,7 +8194,7 @@ impl Editor {
                         .get(&w.id)
                         .map(|r| [r.width(), r.height()])
                         .unwrap_or([
-                            (if playing && has_play_side_switcher { 164.0 } else { 118.0 }) * pl.scale,
+                            (if playing && has_play_side_switcher { 164.0 } else { 190.0 }) * pl.scale,
                             36.0 * pl.scale,
                         ]);
                     let use_full = w.id == "play_pill" && !portrait;
@@ -8215,7 +8216,6 @@ impl Editor {
                                 ui.multiply_opacity(hud_alpha);
                             }
                             glass_frame(Margin::symmetric(6, 4), 16, effective_op).show(ui, |ui| {
-                                let play_w = (if compact_top { 62.0 } else { 70.0 }) * pl.scale;
                                 let play_h = (if compact_top { 26.0 } else { 28.0 }) * pl.scale;
                                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                     ui.set_min_height(play_h);
@@ -8229,12 +8229,42 @@ impl Editor {
                                             "mobile_hud_play_clients_picker",
                                         );
                                     } else {
+                                        // Mobile equivalent of Studio's Test / Test Here / Run / Server & Clients selector.
+                                        let mut selected_run_type = self.ui.run_type;
+                                        let selector_w = (if compact_top { 124.0 } else { 138.0 })
+                                            * pl.scale.clamp(0.85, 1.2);
+                                        egui::ComboBox::from_id_salt(("mobile_run_type", &w.id))
+                                            .width(selector_w)
+                                            .selected_text(selected_run_type.label())
+                                            .show_ui(ui, |ui| {
+                                                ui.set_min_width(selector_w + 8.0);
+                                                for run_type in crate::studio_ui::RunType::ALL {
+                                                    let response = ui.add_enabled(
+                                                        run_type.available(),
+                                                        egui::Button::selectable(
+                                                            selected_run_type == run_type,
+                                                            run_type.label(),
+                                                        ),
+                                                    );
+                                                    if response.clicked() {
+                                                        selected_run_type = run_type;
+                                                    }
+                                                }
+                                            });
+                                        if selected_run_type != self.ui.run_type {
+                                            pending_run_type = Some(selected_run_type);
+                                        }
+
                                         let play_btn = egui::Button::new(
-                                            RichText::new("▶ Play").size(12.5 * pl.scale.clamp(0.85, 1.25)).color(theme::text_on(theme::accent())).strong(),
+                                            RichText::new("▶")
+                                                .size(18.0 * pl.scale.clamp(0.85, 1.25))
+                                                .color(Color32::from_rgb(218, 57, 92))
+                                                .strong(),
                                         )
-                                        .fill(theme::accent())
-                                        .corner_radius(12.0);
-                                        if ui.add_sized([play_w, play_h], play_btn).clicked() {
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(egui::Stroke::NONE)
+                                        .corner_radius(7.0);
+                                        if ui.add_sized([32.0 * pl.scale, play_h], play_btn).clicked() {
                                             pending_play = true;
                                         }
                                     }
@@ -9332,11 +9362,14 @@ impl Editor {
             }
             ctx.request_repaint();
         }
+        if let Some(run_type) = pending_run_type {
+            self.ui.run_type = run_type;
+        }
         if pending_play {
             android_bridge::haptic(HapticKind::Double);
             self.close_mobile_transient_popups();
             self.mobile_ui.open_drawer = None;
-            self.ui_action(ctx, "test");
+            self.start_run(self.ui.run_type);
             ctx.request_repaint();
         }
         self.apply_live_play_pill_actions(pending_live_play);
