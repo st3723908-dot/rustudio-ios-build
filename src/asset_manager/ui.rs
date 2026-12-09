@@ -6,7 +6,7 @@ use rbx_dom_weak::types::Ref;
 
 use super::{
     Action, AssetEntry, AssetKind, AssetManager, Folder, FolderDialog, ImportStatus, OwnershipFilter, Scope, SortBy,
-    SortDir, ViewMode,
+    SortDir, ViewMode, ModelShape,
 };
 use crate::toolbox::thumbs::Thumb;
 use crate::toolbox::ui::ToolboxDrag;
@@ -223,6 +223,7 @@ impl AssetManager {
         // Modals (Folder Create/Rename & Bulk Import).
         self.draw_folder_dialog(ui.ctx());
         self.draw_import_modal(ui.ctx(), dctx.universe_id);
+        self.draw_model_creator(ui.ctx());
     }
 
     // ------------------------------------------------------------------ toolbar
@@ -258,7 +259,7 @@ impl AssetManager {
         // and none when that's too little to read.
         let compact = child.available_width() < 520.0;
         let import_w = if compact { 26.0 } else { 72.0 };
-        let right_w = 6.0 * 24.0 + import_w + 8.0 * 4.0 + SEARCH_MIN_W;
+        let right_w = 7.0 * 24.0 + import_w + 9.0 * 4.0 + SEARCH_MIN_W;
         let room = child.available_width() - right_w - 6.0;
         if room >= 48.0 {
             let h = child.available_height();
@@ -422,6 +423,9 @@ impl AssetManager {
             }
             if imp_resp.on_hover_text("Bulk import images, audio, models, or meshes").clicked() {
                 self.actions.push(Action::OpenImportDialog);
+            }
+            if icon_btn(ui, "cube", 24.0, self.model_creator_open, true, "Create a model and insert it into Workspace").clicked() {
+                self.model_creator_open = true;
             }
 
             // Search box (takes remaining width up to 240px).
@@ -1713,6 +1717,97 @@ impl AssetManager {
             }
         } else if open {
             self.folder_dialog = Some(dlg);
+        }
+    }
+
+    fn draw_model_creator(&mut self, ctx: &egui::Context) {
+        if !self.model_creator_open {
+            return;
+        }
+        let mut open = self.model_creator_open;
+        let mut create = false;
+        egui::Window::new("Model Creator")
+            .id(egui::Id::new("asset_manager_model_creator"))
+            .collapsible(false)
+            .resizable(false)
+            .default_size(Vec2::new(360.0, 420.0))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(RichText::new("Build a simple Roblox model, then insert it directly into the open Workspace.").size(11.5).color(theme::text_dim()));
+                ui.add_space(8.0);
+                ui.label("Model name");
+                ui.add(egui::TextEdit::singleline(&mut self.model_draft.name).desired_width(f32::INFINITY));
+                ui.add_space(6.0);
+                ui.label("Part shape");
+                egui::ComboBox::from_id_salt("am_model_shape")
+                    .selected_text(match self.model_draft.shape {
+                        ModelShape::Block => "Block",
+                        ModelShape::Ball => "Ball",
+                        ModelShape::Cylinder => "Cylinder",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.model_draft.shape, ModelShape::Block, "Block");
+                        ui.selectable_value(&mut self.model_draft.shape, ModelShape::Ball, "Ball");
+                        ui.selectable_value(&mut self.model_draft.shape, ModelShape::Cylinder, "Cylinder");
+                    });
+                ui.add_space(6.0);
+                ui.label("Size (studs)");
+                ui.horizontal(|ui| {
+                    for (label, value) in ["X", "Y", "Z"].into_iter().zip(self.model_draft.size.iter_mut()) {
+                        ui.label(label);
+                        ui.add(egui::DragValue::new(value).speed(0.1));
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label("Part color");
+                let mut color = Color32::from_rgb(
+                    self.model_draft.color[0],
+                    self.model_draft.color[1],
+                    self.model_draft.color[2],
+                );
+                if ui.color_edit_button_srgba(&mut color).changed() {
+                    self.model_draft.color = [color.r(), color.g(), color.b()];
+                }
+                ui.add_space(6.0);
+                ui.label("Texture asset ID (optional)");
+                ui.add(egui::TextEdit::singleline(&mut self.model_draft.texture_id)
+                    .hint_text("Roblox image asset ID")
+                    .desired_width(f32::INFINITY));
+                ui.label(RichText::new("A Decal is added to the front face when a texture ID is supplied.").size(10.5).color(theme::text_dim()));
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        open = false;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if primary_btn(ui, "Create & Insert into Workspace").clicked() {
+                            create = true;
+                            open = false;
+                        }
+                    });
+                });
+            });
+        self.model_creator_open = open;
+        if create {
+            let mut draft = self.model_draft.clone();
+            draft.name = draft.name.trim().to_string();
+            if draft.name.is_empty() {
+                draft.name = "NewModel".to_string();
+            }
+            for axis in &mut draft.size {
+                if !axis.is_finite() {
+                    *axis = 4.0;
+                }
+                *axis = axis.abs().clamp(0.1, 2048.0);
+            }
+            self.actions.push(Action::CreateModel {
+                name: draft.name,
+                size: draft.size,
+                color: draft.color,
+                shape: draft.shape,
+                texture_id: draft.texture_id.trim().to_string(),
+            });
         }
     }
 
