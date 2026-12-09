@@ -566,7 +566,9 @@ impl PluginHost {
             Ok(list) => {
                 let mut out = Vec::new();
                 for src in list {
-                    if self.native.is_bundled_enabled(&src.plugin_name()) {
+                    if !self.native.is_suite_disabled(&src.plugin_name()) {
+                        // Explicit directory loads (tests, harnesses, and
+                        // user-invoked imports) retain their direct-load behavior.
                         out.push(self.load(src));
                     }
                 }
@@ -588,7 +590,17 @@ impl PluginHost {
         let Some(dir) = source::rustudio_suite_plugins_dir() else {
             return Vec::new();
         };
-        self.load_bundled_dir(&dir)
+        match source::bundled_dir_order(&dir) {
+            Ok(list) => list
+                .into_iter()
+                .filter(|src| self.native.is_bundled_enabled(&src.plugin_name()))
+                .map(|src| self.load(src))
+                .collect(),
+            Err(e) => {
+                self.log.push((Level::Error, format!("Bundled plugins folder: {e}")));
+                vec![Err(e)]
+            }
+        }
     }
 
     /// Snapshot of all discovered bundled Luau plugins in `rustudio_suite_plugins_dir()`,
