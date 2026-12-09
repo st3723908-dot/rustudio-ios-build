@@ -148,7 +148,10 @@ pub fn apply(store: &Store, rt: &mut dyn PluginRuntime, changes: &[Change], relo
         match c {
             Change::Added(_) | Change::Changed(_) => {
                 let Some(s) = list.iter().find(|s| s.id == id) else { continue };
-                if !s.enabled {
+                if !s.enabled || (!store.auto_run_plugins() && !loaded) {
+                    // File watching may hot-reload a plugin that is already
+                    // running, but it must not start a previously idle plugin
+                    // while the global auto-run preference is disabled.
                     continue;
                 }
                 out.push((Level::Warn, format!("Detected add/change: {id}; loading/reloading the plugin now!")));
@@ -215,6 +218,30 @@ mod tests {
         assert!(w.poll().is_empty());
         std::fs::remove_file(&b).unwrap();
         assert!(settle(&mut w).is_empty());
+    }
+
+    #[test]
+    fn watcher_does_not_start_new_plugins_when_auto_run_is_disabled() {
+        let root = tmp("watch-no-auto-run");
+        let dir = root.join("Plugins");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = Store::open(root.clone(), dir.clone(), 0);
+        let mut rt = NoRuntime::default();
+        let mut watcher = Watcher::new(&dir);
+        let path = dir.join("new.lua");
+        std::fs::write(&path, "print(1)").unwrap();
+        let changes = settle(&mut watcher);
+        assert_eq!(changes, vec![Change::Added(path)]);
+        assert!(apply(&store, &mut rt, &changes, true).is_empty());
+        assert!(rt.loaded.is_empty(), "watcher must not auto-start an idle plugin");
+
+        store.set_auto_run_plugins(true).unwrap();
+        let path = dir.join("second.lua");
+        std::fs::write(&path, "print(2)").unwrap();
+        let changes = settle(&mut watcher);
+        let output = apply(&store, &mut rt, &changes, true);
+        assert_eq!(output.len(), 1);
+        assert!(rt.loaded.contains(&"user_second.lua".to_string()));
     }
 
     #[test]
