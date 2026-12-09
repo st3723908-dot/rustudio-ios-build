@@ -591,11 +591,16 @@ impl PluginHost {
             return Vec::new();
         };
         match source::bundled_dir_order(&dir) {
-            Ok(list) => list
-                .into_iter()
-                .filter(|src| self.native.is_bundled_enabled(&src.plugin_name()))
-                .map(|src| self.load(src))
-                .collect(),
+            Ok(list) => {
+                let mut out = Vec::new();
+                for src in list {
+                    let explicitly_enabled = self.native.is_bundled_enabled(&src.plugin_name());
+                    if explicitly_enabled {
+                        out.push(self.load(src));
+                    }
+                }
+                out
+            }
             Err(e) => {
                 self.log.push((Level::Error, format!("Bundled plugins folder: {e}")));
                 vec![Err(e)]
