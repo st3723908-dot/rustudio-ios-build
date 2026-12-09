@@ -250,7 +250,7 @@ impl Editor {
 
     /// Creates a simple editable Model with a Part, optional color/shape,
     /// and an optional front-face Decal, then parents it to Workspace.
-    fn asset_manager_create_model(
+    pub(crate) fn asset_manager_create_model(
         &mut self,
         name: &str,
         size: [f32; 3],
