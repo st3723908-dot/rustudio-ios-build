@@ -687,6 +687,7 @@ pub enum Action {
         color: [u8; 3],
         shape: ModelShape,
         texture_id: String,
+        publish: bool,
     },
 }
 
