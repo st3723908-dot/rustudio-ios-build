@@ -153,6 +153,11 @@ pub struct LocalMeta {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Metadata {
+    /// Whether enabled third-party plugins should automatically execute at
+    /// startup / when a new place opens. Default off: plugin code only runs
+    /// after the user explicitly presses Run or enables a plugin.
+    #[serde(default)]
+    pub auto_run_plugins: bool,
     #[serde(default)]
     pub plugin_metadata: Vec<InstalledMeta>,
     /// Local plugins by id (`user_…`); missing = enabled.
@@ -494,6 +499,21 @@ impl Store {
             .or_else(|| list.iter().find(|p| p.id.strip_prefix("user_") == Some(what)))
             .or_else(|| list.iter().find(|p| p.name.eq_ignore_ascii_case(what)))
             .cloned()
+    }
+
+    /// Whether enabled third-party plugins are allowed to auto-run at startup.
+    pub fn auto_run_plugins(&self) -> bool {
+        self.meta.auto_run_plugins
+    }
+
+    /// Persists the global auto-run preference independently of per-plugin
+    /// installation/enabled metadata.
+    pub fn set_auto_run_plugins(&mut self, enabled: bool) -> Result<(), String> {
+        if self.meta.auto_run_plugins == enabled {
+            return Ok(());
+        }
+        self.meta.auto_run_plugins = enabled;
+        self.save().map_err(|e| e.to_string())
     }
 
     /// Enables / disables a plugin and saves. Err when there is no such plugin.
