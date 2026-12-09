@@ -170,12 +170,11 @@ fn read_qwidget_opts(v: &Value) -> QWidgetOpts {
     o
 }
 
-/// Whether a plugin's dock widget should honor a prior session's Enabled value.
-/// Built-in and Rustudio bundled tools start from InitialEnabled each time.
-/// Restoring stale "open" flags caused unrelated plugin windows to appear
-/// merely because a place was opened.
-fn should_restore_widget_state(plugin_name: &str) -> bool {
-    !plugin_name.starts_with("rustudio_") && !plugin_name.starts_with("builtin_")
+/// Rustudio requires an explicit click to open a plugin panel. A persisted
+/// Enabled=true value must not reopen plugin windows merely because a place
+/// loaded or a plugin script was manually run in a previous place.
+fn should_restore_widget_state(_plugin_name: &str) -> bool {
+    false
 }
 
 /// A widget as Studio makes it: Name
@@ -442,17 +441,17 @@ mod widget_restore_tests {
     use super::should_restore_widget_state;
 
     #[test]
-    fn built_in_widgets_do_not_restore_stale_open_state() {
-        assert!(!should_restore_widget_state("rustudio_CollisionGroups"));
-        assert!(!should_restore_widget_state("rustudio_AlignmentTool"));
-        assert!(!should_restore_widget_state("builtin_CollisionGroups.rbxm"));
-        assert!(!should_restore_widget_state("builtin_AlignmentTool.rbxm"));
-        assert!(!should_restore_widget_state("builtin_AudioDiscovery.rbxm"));
-    }
-
-    #[test]
-    fn third_party_plugins_keep_widget_restore_behavior() {
-        assert!(should_restore_widget_state("user_MyPlugin.rbxmx"));
-        assert!(should_restore_widget_state("cloud_12345"));
+    fn plugin_widgets_never_reopen_from_saved_enabled_state() {
+        for name in [
+            "rustudio_CollisionGroups",
+            "rustudio_AlignmentTool",
+            "builtin_CollisionGroups.rbxm",
+            "builtin_AlignmentTool.rbxm",
+            "builtin_AudioDiscovery.rbxm",
+            "user_MyPlugin.rbxmx",
+            "cloud_12345",
+        ] {
+            assert!(!should_restore_widget_state(name), "{name}");
+        }
     }
 }
