@@ -139,6 +139,7 @@ fn make_widget(
     // unless InitialEnabledShouldOverrideRestore.
     // Plugin panels are intentionally never auto-restored when a place opens.
     // The user must choose which panels to show in the current editing session.
+    let edit = world(lua)?.mode == RunMode::Edit;
     let saved: Option<bool> = None;
     let initial = info.as_ref().map(|i| i.initial_enabled).or_else(|| qopts.as_ref().map(|q| q.initial_enabled)).unwrap_or(false);
     let enabled = match (saved, info.as_ref()) {
