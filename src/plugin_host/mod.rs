@@ -566,7 +566,7 @@ impl PluginHost {
             Ok(list) => {
                 let mut out = Vec::new();
                 for src in list {
-                    if !self.native.is_suite_disabled(&src.plugin_name()) {
+                    if self.native.is_bundled_enabled(&src.plugin_name()) {
                         out.push(self.load(src));
                     }
                 }
@@ -613,7 +613,7 @@ impl PluginHost {
                     .specs
                     .iter()
                     .find(|s| s.source.is_bundled() && s.source.path() == Some(path.as_path()));
-                let enabled = live.is_some() && !self.native.is_suite_disabled(&plugin_id);
+                let enabled = live.is_some() && self.native.is_bundled_enabled(&plugin_id);
                 let errors = live.map(|s| s.errors.clone()).unwrap_or_default();
                 Some((plugin_id, display, path, enabled, errors))
             })
@@ -625,7 +625,7 @@ impl PluginHost {
     pub fn set_bundled_enabled(&mut self, path: &std::path::Path, on: bool) {
         let src = PluginSource::Bundled(path.to_path_buf());
         let id_str = src.plugin_name();
-        self.native.set_suite_enabled_pref(&id_str, on);
+        self.native.set_bundled_enabled_pref(&id_str, on);
         let existing = self
             .specs
             .iter()
