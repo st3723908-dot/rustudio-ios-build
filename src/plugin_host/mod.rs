@@ -490,12 +490,14 @@ impl PluginHost {
             });
             self.deferred_rev = self.deferred_rev.wrapping_add(1);
         }
-        if self.enabled {
-            let _ = self.load_bundled_suite();
-            if choices.plugins_enabled {
-                let _ = self.load_builtins_with_choices(choices);
-            }
+        if self.enabled && choices.plugins_enabled {
+            let _ = self.load_builtins_with_choices(choices);
         }
+        // Bundled Rustudio plugins are intentionally not auto-started when a
+        // place opens. They remain installed and can be enabled explicitly
+        // from Manage Plugins > Built-in Suite. This prevents opening a game
+        // from unexpectedly executing every bundled plugin. Plugins already
+        // enabled by the user remain managed by their explicit toggle state.
     }
 
     /// Stops and removes a plugin (Unloading fires first, at the next frame).
