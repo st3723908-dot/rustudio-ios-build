@@ -648,6 +648,9 @@ pub fn handle_keys_with_pairs(
                         }
                     }
                     if cfg.rule != Rule::Off {
+                        let snap = text.clone();
+                        let (snap_sec, snap_pri) = (secondary, primary);
+                        push_undo(&mut state, &snap, snap_sec, snap_pri);
                         let (a, b) = (secondary.min(primary), secondary.max(primary));
                         text.replace_range(a..b, t);
                         primary = after_typing(text, a + t.len(), t, cfg);
@@ -661,6 +664,7 @@ pub fn handle_keys_with_pairs(
                     }
                 }
                 Event::Key { key: Key::Tab, modifiers: m, .. } if cfg.spaces && m.is_none() && primary == secondary => {
+                    push_undo(&mut state, text, secondary, primary);
                     let ls = line_start(text, primary);
                     let col = columns(&text[ls..primary], cfg.width);
                     let pad = " ".repeat(cfg.width - col % cfg.width);

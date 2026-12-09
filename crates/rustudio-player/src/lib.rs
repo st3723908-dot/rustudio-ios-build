@@ -12,6 +12,7 @@ pub mod keys;
 pub mod luau_eval;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod offscreen;
+pub mod pixel_inspect;
 pub mod play;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod play_teleport;

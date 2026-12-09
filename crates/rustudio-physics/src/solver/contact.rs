@@ -170,12 +170,17 @@ pub struct Conn {
     /// conn μ, conn e (CONTACT §3), refreshed at creation / reuse.
     pub mu: f32,
     pub e: f32,
+    /// Last matched world contact point & normal, used to prevent reusing
+    /// persistent warm-start slots across facet jumps when Parry reports
+    /// `PackedFeatureId::UNKNOWN` (`fid1 == 0 && fid2 == 0`).
+    pub p: Vec3,
+    pub n: Vec3,
     pub kept: [Kept; 3],
 }
 
 impl Default for Conn {
     fn default() -> Self {
-        Conn { kind: 0, fid1: 0, fid2: 0, a1: true, id: 0, active: false, mu: 0.0, e: 0.0, kept: [Kept::default(); 3] }
+        Conn { kind: 0, fid1: 0, fid2: 0, a1: true, id: 0, active: false, mu: 0.0, e: 0.0, p: Vec3::ZERO, n: Vec3::ZERO, kept: [Kept::default(); 3] }
     }
 }
 
@@ -807,9 +812,17 @@ impl ContactStore {
             st.touching = false;
             return;
         }
+        let unknown_fid_ok = |c: &Conn, tp: &TempPt| -> bool {
+            if c.kind == KIND_PARRY && c.fid1 == 0 && c.fid2 == 0 {
+                (c.p - tp.p).length_squared() < 0.05 * 0.05 && c.n.dot(tp.n) > 0.985
+            } else {
+                true
+            }
+        };
         if nt == cn && st.conns[..cn].iter().zip(&self.temp).all(|(c, p)| {
             c.id != 0 && c.active && c.kind == p.kind && c.a1 == p.a1
                 && c.fid1 == p.id_a && c.fid2 == p.id_b
+                && unknown_fid_ok(c, p)
         }) {
             // Slot order already agrees with the incoming geometry.
             let order = [0, 1, 2, 3, 4, 5, 6, 7];
@@ -826,7 +839,13 @@ impl ContactStore {
         for t in 0..nt {
             let tp = self.temp[t];
             let n = st.n as usize;
-            let hit = st.conns[..n].iter().position(|c| !c.active && c.kind == tp.kind && ((c.a1 == tp.a1 && c.fid1 == tp.id_a && c.fid2 == tp.id_b) || (tp.kind == 1 && c.a1 != tp.a1 && c.fid1 == tp.id_b && c.fid2 == tp.id_a)));
+            let hit = st.conns[..n].iter().position(|c| {
+                !c.active
+                    && c.kind == tp.kind
+                    && ((c.a1 == tp.a1 && c.fid1 == tp.id_a && c.fid2 == tp.id_b)
+                        || (tp.kind == 1 && c.a1 != tp.a1 && c.fid1 == tp.id_b && c.fid2 == tp.id_a))
+                    && unknown_fid_ok(c, &tp)
+            });
             if let Some(c) = hit {
                 let cc = &mut st.conns[c];
                 if cc.a1 != tp.a1 {
@@ -1017,7 +1036,9 @@ impl ContactStore {
             if k == u8::MAX {
                 continue;
             }
-            let c = &st.conns[k as usize];
+            let c = &mut st.conns[k as usize];
+            c.p = tp.p;
+            c.n = tp.n;
             self.list.p.push(tp.p);
             self.list.n.push(tp.n);
             self.list.sep.push(tp.sep);

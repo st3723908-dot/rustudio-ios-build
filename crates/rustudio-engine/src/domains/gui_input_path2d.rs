@@ -121,8 +121,21 @@ fn points(lua: &Lua, r: Ref) -> Vec<LPath2DControlPoint> {
 }
 
 fn set_points(lua: &Lua, r: Ref, v: Vec<LPath2DControlPoint>) -> mlua::Result<()> {
+    let shared_pts: Vec<crate::gui::Path2DPointData> = v
+        .iter()
+        .map(|p| crate::gui::Path2DPointData {
+            pos: [p.pos.x.scale, p.pos.x.offset as f32, p.pos.y.scale, p.pos.y.offset as f32],
+            left: [p.left.x.scale, p.left.x.offset as f32, p.left.y.scale, p.left.y.offset as f32],
+            right: [p.right.x.scale, p.right.x.offset as f32, p.right.y.scale, p.right.y.offset as f32],
+        })
+        .collect();
     if let Some(mut p) = lua.app_data_mut::<Paths>() {
         p.0.insert(r, v);
+    }
+    {
+        let mut sh = crate::gui::share();
+        sh.path2d.insert(r, shared_pts);
+        sh.path2d_rev = sh.path2d_rev.wrapping_add(1);
     }
     world(lua)?.fire(r, "ControlPointChanged", vec![]);
     Ok(())
@@ -303,7 +316,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result
         Ok(k as usize - 1)
     };
     match name {
-        "GetMaxControlPoints" => one(Value::Integer(MAX_POINTS as i64)),
+        "GetMaxControlPoints" => one(crate::lua_int(MAX_POINTS as i64)),
         "GetControlPoints" => {
             let t = lua.create_table()?;
             for p in &pts {

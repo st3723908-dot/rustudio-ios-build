@@ -309,7 +309,7 @@ impl Solid {
             return Geometry { verts, edges, faces };
         }
         if self.kind == MeshKind::CornerWedge {
-            // CornerWedge geometry (apex at +X, +Y, -Z).
+            // Studio getGeometry.txt CornerWedge tables (apex at +X, +Y, -Z).
             let verts = vec![
                 v(1., 1., -1.),
                 v(1., -1., 1.),
@@ -2055,12 +2055,11 @@ impl Editor {
 
 // ------------------------------------------------------------ physical
 
-/// Parts joined rigidly (`Weld`, `ManualWeld`, `Snap`, `Glue`, `ManualGlue`,
-/// `Motor`, `Motor6D`, `WeldConstraint`, `RigidConstraint`, and kinematic
-/// `AnimationConstraint`) to any of `start`: the assembly Studio's IK dragger
-/// carries along and Properties uses for Edit-mode assembly facts.
-pub(crate) fn rigid_assembly(doc: &rustudio_core::doc::Document, start: &[Ref]) -> Vec<Ref> {
-    let mut links: std::collections::HashMap<Ref, Vec<Ref>> = std::collections::HashMap::new();
+/// Undirected adjacency map of all enabled rigid joints in `doc`.
+pub(crate) fn build_rigid_links(
+    doc: &rustudio_core::doc::Document,
+) -> rustc_hash::FxHashMap<Ref, Vec<Ref>> {
+    let mut links: rustc_hash::FxHashMap<Ref, Vec<Ref>> = rustc_hash::FxHashMap::default();
     for i in doc.dom.descendants() {
         let r = i.referent();
         if !rustudio_core::body::is_rigid_joint(&i.class) {
@@ -2081,17 +2080,40 @@ pub(crate) fn rigid_assembly(doc: &rustudio_core::doc::Document, start: &[Ref]) 
             }
         }
     }
+    links
+}
+
+/// BFS over a prebuilt rigid-joint adjacency map (`build_rigid_links`).
+pub(crate) fn rigid_assembly_with_links(
+    links: &rustc_hash::FxHashMap<Ref, Vec<Ref>>,
+    start: &[Ref],
+) -> Vec<Ref> {
+    if start.len() == 1 && !links.contains_key(&start[0]) {
+        return vec![start[0]];
+    }
     let mut seen: Vec<Ref> = start.to_vec();
+    let mut visited: rustc_hash::FxHashSet<Ref> = seen.iter().copied().collect();
     let mut i = 0;
     while i < seen.len() {
-        for n in links.get(&seen[i]).into_iter().flatten() {
-            if !seen.contains(n) {
-                seen.push(*n);
+        if let Some(neighbors) = links.get(&seen[i]) {
+            for &n in neighbors {
+                if visited.insert(n) {
+                    seen.push(n);
+                }
             }
         }
         i += 1;
     }
     seen
+}
+
+/// Parts joined rigidly (`Weld`, `ManualWeld`, `Snap`, `Glue`, `ManualGlue`,
+/// `Motor`, `Motor6D`, `WeldConstraint`, `RigidConstraint`, and kinematic
+/// `AnimationConstraint`) to any of `start`: the assembly Studio's IK dragger
+/// carries along and Properties uses for Edit-mode assembly facts.
+pub(crate) fn rigid_assembly(doc: &rustudio_core::doc::Document, start: &[Ref]) -> Vec<Ref> {
+    let links = build_rigid_links(doc);
+    rigid_assembly_with_links(&links, start)
 }
 
 impl Editor {

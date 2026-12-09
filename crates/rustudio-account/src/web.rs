@@ -948,6 +948,15 @@ pub mod api {
             );
             api.create_place_async(universe, name).await
         }
+
+        pub async fn rename_place_async(&self, place: u64, name: &str) -> Result<()> {
+            let api = super::cloud::CloudApi::new(
+                self.session.downloader(),
+                super::cloud::Endpoints::default(),
+                None,
+            );
+            api.rename_place_async(place, name).await
+        }
     }
 
     pub async fn headshots_async(ids: &[u64]) -> Result<Vec<(u64, Vec<u8>)>> {
@@ -1381,12 +1390,26 @@ pub mod cloud {
 
         pub(crate) async fn get_json(&self, url: &str, what: &str) -> Result<Value> {
             let cookie = self.session.cookie_value();
-            let r = web_http::rbx_fetch("GET", url, Some(&cookie), None, None, None).await?;
+            // Retry 429 (rate limited) and transient 502/503/504 gateway errors
+            // after 1, 2, and 4 s (matching native `cloud.rs`).
+            let mut wait_ms = 1000u32;
+            let r = loop {
+                let r = web_http::rbx_fetch("GET", url, Some(&cookie), None, None, None).await?;
+                if !matches!(r.status, 429 | 502 | 503 | 504) || wait_ms > 4000 {
+                    break r;
+                }
+                web_http::sleep_ms(wait_ms).await;
+                wait_ms *= 2;
+            };
             if r.status == 401 || r.status == 403 {
                 return Err(Error(format!("{what}: unauthorized (HTTP {})", r.status)));
             }
             if r.status != 200 {
-                return Err(Error(format!("{what}: HTTP {}", r.status)));
+                let detail = web_http::roblox_error(&r.text());
+                return Err(Error(match detail {
+                    Some(why) if !why.is_empty() => format!("{what}: HTTP {} ({why})", r.status),
+                    _ => format!("{what}: HTTP {}", r.status),
+                }));
             }
             r.json()
         }
@@ -1498,6 +1521,16 @@ pub mod cloud {
                 .collect())
         }
 
+        pub async fn universe_root_place_id_async(&self, universe_id: u64) -> Result<Option<u64>> {
+            let u = self
+                .get_json(
+                    &format!("{}/v1/universes/{universe_id}", self.ep.develop),
+                    "develop.roblox.com/v1/universes/{id}",
+                )
+                .await?;
+            Ok(u.get("rootPlaceId").and_then(|v| v.as_u64()).filter(|&id| id > 0))
+        }
+
         pub async fn create_experience_async(
             &self,
             name: &str,
@@ -1542,7 +1575,8 @@ pub mod cloud {
         }
 
         pub async fn create_place_async(&self, universe: u64, name: &str) -> Result<u64> {
-            if name.trim().is_empty() {
+            let name = name.trim();
+            if name.is_empty() {
                 return Err(Error("Enter a name for the place".into()));
             }
             if universe == 0 {
@@ -1571,6 +1605,24 @@ pub mod cloud {
             )
             .await?;
             Ok(place)
+        }
+
+        pub async fn rename_place_async(&self, place: u64, name: &str) -> Result<()> {
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(Error("Enter a name for the place".into()));
+            }
+            if place == 0 {
+                return Err(Error("Invalid place ID".into()));
+            }
+            self.write_json_async(
+                "PATCH",
+                &format!("{}/v2/places/{place}", self.ep.develop),
+                &format!("Rename place {place}"),
+                serde_json::json!({ "name": name }),
+            )
+            .await?;
+            Ok(())
         }
 
         pub async fn team_create_async(&self, universe_id: u64) -> TeamCreateStatus {
@@ -1630,10 +1682,7 @@ pub mod cloud {
         }
 
         pub async fn resolve_async(&self, place_id: u64) -> Result<CloudOrigin> {
-            let mut origin = self.place_origin_async(place_id, 0).await;
-            if origin.universe_id == 0 {
-                return Err(Error(format!("Could not find experience for place {place_id}")));
-            }
+            let mut origin = self.resolve_place_origin_async(place_id, 0).await?;
             if let Ok(v) = self
                 .get_json(
                     &format!("{}/v1/games/multiget-place-details?placeIds={place_id}", self.ep.games),
@@ -2189,63 +2238,113 @@ pub mod cloud {
             Ok(r.bytes)
         }
 
-        pub async fn place_origin_async(&self, place_id: u64, version: u64) -> CloudOrigin {
+        pub async fn resolve_place_origin_async(&self, place_id: u64, version: u64) -> Result<CloudOrigin> {
+            let v = self
+                .get_json(
+                    &format!("{}/universes/v1/places/{place_id}/universe", self.ep.apis),
+                    "place universe",
+                )
+                .await?;
+            let universe_id = v
+                .get("universeId")
+                .and_then(|x| x.as_u64())
+                .filter(|&u| u > 0)
+                .ok_or_else(|| Error(format!("Roblox has no place {place_id}")))?;
+            self.origin_for_universe_async(place_id, universe_id, version).await
+        }
+
+        pub async fn origin_for_universe_async(
+            &self,
+            place_id: u64,
+            universe_id: u64,
+            version: u64,
+        ) -> Result<CloudOrigin> {
             let mut name = format!("Place {place_id}");
-            let mut universe_id = 0u64;
             let mut experience = String::new();
+            let mut root_place_id = place_id;
             let mut creator_name = String::new();
             let mut creator_id = 0u64;
             let mut creator_type = CreatorKind::User;
+            let mut team_create: Option<bool> = None;
 
             if let Ok(v) = self
-                .get_json(&format!("{}/universes/v1/places/{place_id}/universe", self.ep.apis), "place universe")
+                .get_json(&format!("{}/v1/universes/{universe_id}", self.ep.develop), "universe")
                 .await
             {
-                universe_id = v.get("universeId").and_then(|x| x.as_u64()).unwrap_or(0);
-            }
-            let mut team_create: Option<bool> = None;
-            if universe_id != 0 {
-                if let Ok(v) = self
-                    .get_json(&format!("{}/v1/universes/{universe_id}", self.ep.develop), "universe")
-                    .await
-                {
-                    if let Some(n) = v.get("name").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
-                        experience = n.to_string();
-                        name = n.to_string();
-                    }
-                    creator_name = v.get("creatorName").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                    creator_id = v.get("creatorTargetId").and_then(|x| x.as_u64()).unwrap_or(0);
-                    creator_type = CreatorKind::parse(v.get("creatorType").and_then(|x| x.as_str()).unwrap_or("User"));
+                if let Some(n) = v.get("name").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    experience = n.to_string();
+                    name = n.to_string();
                 }
-                if let Ok(v) = self
-                    .get_json(
-                        &format!("{}/v1/universes/multiget/teamcreate?ids={universe_id}", self.ep.develop),
-                        "teamcreate",
-                    )
-                    .await
-                {
-                    team_create = v
-                        .get("data")
+                if let Some(rp) = v.get("rootPlaceId").and_then(|x| x.as_u64()).filter(|&r| r > 0) {
+                    root_place_id = rp;
+                }
+                creator_name = v.get("creatorName").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                creator_id = v.get("creatorTargetId").and_then(|x| x.as_u64()).unwrap_or(0);
+                creator_type = CreatorKind::parse(v.get("creatorType").and_then(|x| x.as_str()).unwrap_or("User"));
+                if let Some(tc) = v.get("isTeamCreateEnabled").and_then(|b| b.as_bool()) {
+                    team_create = Some(tc);
+                }
+            }
+            let multiget_tc = self
+                .get_json(
+                    &format!("{}/v1/universes/multiget/teamcreate?ids={universe_id}", self.ep.develop),
+                    "teamcreate",
+                )
+                .await
+                .ok()
+                .and_then(|v| {
+                    v.get("data")
                         .and_then(|d| d.as_array())
                         .into_iter()
                         .flatten()
                         .find(|r| r.get("id").and_then(|i| i.as_u64()) == Some(universe_id))
-                        .and_then(|r| r.get("isEnabled").and_then(|b| b.as_bool()));
+                        .and_then(|r| r.get("isEnabled").and_then(|b| b.as_bool()))
+                });
+            if multiget_tc.is_some() {
+                team_create = multiget_tc;
+            }
+            if team_create.is_none() {
+                if let Ok(settings) = self
+                    .get_json(
+                        &format!("{}/v1/universes/{universe_id}/teamcreate", self.ep.develop),
+                        "teamcreate",
+                    )
+                    .await
+                {
+                    team_create = settings.get("isEnabled").and_then(|b| b.as_bool());
                 }
             }
-            CloudOrigin {
+            Ok(CloudOrigin {
                 universe_id,
                 place_id,
                 version,
                 name,
                 experience,
-                root_place_id: place_id,
+                root_place_id,
                 creator_id,
                 creator_type,
                 creator_name,
                 team_create,
                 local_copy: false,
-            }
+            })
+        }
+
+        pub async fn place_origin_async(&self, place_id: u64, version: u64) -> CloudOrigin {
+            self.resolve_place_origin_async(place_id, version)
+                .await
+                .unwrap_or_else(|_| CloudOrigin {
+                    universe_id: 0,
+                    place_id,
+                    version,
+                    name: format!("Place {place_id}"),
+                    experience: String::new(),
+                    root_place_id: place_id,
+                    creator_id: 0,
+                    creator_type: CreatorKind::User,
+                    creator_name: String::new(),
+                    team_create: None,
+                    local_copy: false,
+                })
         }
 
         pub async fn download_place_async(&self, place_id: u64, version: Option<u64>) -> Result<(Vec<u8>, u64)> {
@@ -2288,6 +2387,32 @@ pub mod cloud {
                     }
                     return Ok((dl.bytes, ver));
                 }
+                if let Some(errors) = v
+                    .get("errors")
+                    .and_then(|e| e.as_array())
+                    .filter(|a| !a.is_empty())
+                {
+                    let why = errors[0]
+                        .get("message")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("no download location");
+                    let code = errors[0]
+                        .get("code")
+                        .and_then(|c| c.as_u64())
+                        .unwrap_or(r.status as u64);
+                    let hint = match code {
+                        401 | 403 | 409 => ": only the owner, the group's editors and collaborators can open a place that isn't uncopylocked",
+                        404 => ": no such place or version",
+                        _ => "",
+                    };
+                    return Err(Error(format!(
+                        "Roblox won't give this account place {place_id}{} ({why}){hint}",
+                        version.map(|v| format!(" version {v}")).unwrap_or_default()
+                    )));
+                }
+                return Err(Error(format!(
+                    "Roblox returned no download location for place {place_id}"
+                )));
             }
             Ok((r.bytes, version.unwrap_or(0)))
         }

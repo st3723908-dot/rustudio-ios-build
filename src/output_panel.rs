@@ -309,6 +309,9 @@ pub struct OutputState {
     /// On touch/mobile UI, enables drag-to-select text in the Output log
     /// instead of drag-to-scroll.
     pub touch_select: bool,
+    /// Last rendered screen rect of the Output log viewport (used by `TouchScroll`
+    /// so drag-to-select bypasses touch scrolling inside Output).
+    pub last_log_rect: Option<egui::Rect>,
     pub sel: OutputSelection,
     rows: OutputRows,
     pub(crate) log_generation: u64,
@@ -489,6 +492,7 @@ impl Default for OutputState {
             show_source: true,
             wrap_text: true,
             touch_select: false,
+            last_log_rect: None,
             sel: OutputSelection::default(),
             rows: OutputRows::default(),
             log_generation: 0,
@@ -670,8 +674,69 @@ impl Editor {
                     self.game.log.clear();
                     st.log_cleared();
                 }
+                if (cfg!(target_os = "android") || rustudio_core::rustudio_settings::touch_device())
+                    && !rustudio_core::rustudio_settings::mobile_ui()
+                {
+                    let has_sel = st.has_selection();
+                    let copy_tip = if has_sel { "Copy Selection" } else { "Copy All Output" };
+                    let copy_btn = ui
+                        .add(
+                            egui::Button::new(String::default())
+                                .min_size(Vec2::new(24.0, 20.0))
+                                .fill(if has_sel { theme::accent() } else { ui.style().visuals.widgets.inactive.weak_bg_fill }),
+                        )
+                        .on_hover_text(copy_tip);
+                    rustudio_engine::ti::paint(
+                        ui.painter(),
+                        copy_btn.rect.shrink(2.0),
+                        "copy",
+                        if has_sel { Color32::WHITE } else { theme::text() },
+                    );
+                    if copy_btn.clicked() {
+                        let text = st.selected_text(&self.game.log).unwrap_or_else(|| {
+                            self.game
+                                .log
+                                .iter()
+                                .map(|l| l.text.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        });
+                        if !text.is_empty() {
+                            crate::android_bridge::haptic(crate::android_bridge::HapticKind::Click);
+                            crate::android_bridge::clipboard_set(&text);
+                            ui.ctx().copy_text(text);
+                        }
+                    }
+                    let sel_tip = if st.touch_select {
+                        "Text Select Mode (On — drag to highlight)"
+                    } else {
+                        "Text Select Mode (Off — tap to drag-select)"
+                    };
+                    let sel_btn = ui
+                        .add(
+                            egui::Button::new(String::default())
+                                .min_size(Vec2::new(24.0, 20.0))
+                                .fill(if st.touch_select { theme::accent() } else { ui.style().visuals.widgets.inactive.weak_bg_fill }),
+                        )
+                        .on_hover_text(sel_tip);
+                    rustudio_engine::ti::paint(
+                        ui.painter(),
+                        sel_btn.rect.shrink(2.0),
+                        "cursor-text",
+                        if st.touch_select { Color32::WHITE } else { theme::text() },
+                    );
+                    if sel_btn.clicked() {
+                        crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
+                        st.touch_select = !st.touch_select;
+                    }
+                }
                 let filter_w = (ui.available_width() - 4.0).clamp(60.0, 240.0);
-                ui.add(egui::TextEdit::singleline(&mut st.filter).hint_text("Filter...").desired_width(filter_w));
+                ui.add(
+                    egui::TextEdit::singleline(&mut st.filter)
+                        .id(egui::Id::new("output_filter_edit"))
+                        .hint_text("Filter...")
+                        .desired_width(filter_w),
+                );
             });
         });
         self.hud.output_lines = log_view(ui, &mut self.output_view, &self.game.log);
@@ -1052,10 +1117,13 @@ pub fn log_view(ui: &mut egui::Ui, st: &mut OutputState, log: &[LogLine]) -> usi
         let content_w = if st.wrap_text { avail_w } else { avail_w.max(widest) };
         let (content, _) = ui.allocate_exact_size(Vec2::new(content_w, total), Sense::hover());
         let view = ui.clip_rect();
+        st.last_log_rect = Some(view);
         // Under the lines (they only sense hover), above nothing: the
         // scroll bar is added after and stays on top.
-        let mobile = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
-        let drag_select = !mobile || st.touch_select;
+        let touch_mode = cfg!(target_os = "android")
+            || rustudio_core::rustudio_settings::mobile_ui()
+            || rustudio_core::rustudio_settings::touch_device();
+        let drag_select = !touch_mode || st.touch_select;
         let log_sense = if drag_select {
             Sense::click_and_drag()
         } else {
@@ -1245,8 +1313,8 @@ pub fn log_view(ui: &mut egui::Ui, st: &mut OutputState, log: &[LogLine]) -> usi
         };
         let anchor_hint = st.sel.drag.map(|(_, a, _)| a);
         let hit = ptr.and_then(|p| at(p, anchor_hint).map(|c| (p, c)));
-        let in_view = resp.hovered() || (mobile && resp.contains_pointer());
-        let tap_tol = if mobile { 16.0 } else { 6.0 };
+        let in_view = resp.hovered() || (touch_mode && resp.contains_pointer());
+        let tap_tol = if touch_mode { 16.0 } else { 6.0 };
         if resp.hovered() {
             if hover_pos.and_then(&group_at).is_some() {
                 ui.set_cursor_icon(egui::CursorIcon::PointingHand);

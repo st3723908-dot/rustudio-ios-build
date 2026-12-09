@@ -49,6 +49,7 @@ fn op_name(op: &RepOp) -> &'static str {
         RepOp::Reparent { .. } => "reparent",
         RepOp::Presence { .. } => "presence",
         RepOp::Event { .. } => "event",
+        RepOp::Ping(_) => "ping",
         RepOp::Unhandled { .. } => "unhandled",
         RepOp::StreamInfo { .. } => "stream_info",
         RepOp::StreamRegions(_) => "stream_regions",

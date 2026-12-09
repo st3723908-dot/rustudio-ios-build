@@ -263,11 +263,22 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("UserMessageIntentSent", "TextChatService"),
 ];
 
-/// Player:Kick requests (message), for play_game.rs to disconnect the player.
-static KICKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Player:Kick requests `(player_ref, message)`, for play_game.rs to disconnect the player.
+static KICKS: Mutex<Vec<(Option<Ref>, String)>> = Mutex::new(Vec::new());
 
-pub fn take_kick() -> Option<String> {
-    KICKS.lock().ok()?.drain(..).next()
+pub fn take_kick() -> Option<(Option<Ref>, String)> {
+    let mut g = KICKS.lock().ok()?;
+    if g.is_empty() {
+        None
+    } else {
+        Some(g.remove(0))
+    }
+}
+
+pub fn clear_kicks() {
+    if let Ok(mut g) = KICKS.lock() {
+        g.clear();
+    }
 }
 
 fn one(v: Value) -> mlua::Result<MultiValue> {
@@ -497,7 +508,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
                 Some(Variant::Int32(n)) => n as i64,
                 _ => 0,
             };
-            one(Value::Integer(uid))
+            one(crate::lua_int(uid))
         }
         "GetSeatRequested" | "GetToolRequested" => one(Value::Nil),
         "SetRobloxLocaleId"
@@ -558,7 +569,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
                     .map(|i| i.children().iter().filter(|c| d.class_of(**c).as_deref() == Some("Player")).count())
                     .unwrap_or(1)
             };
-            one(Value::Integer(n as i64))
+            one(crate::lua_int(n as i64))
         }
         "GetPlayerFromCharacter" | "getPlayerFromCharacter" | "playerFromCharacter" => {
             let found = opt_inst(&arg(args, 1)).and_then(|ch| {
@@ -575,7 +586,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
         "GetUserThumbnailAsync" => {
             let id = match arg(args, 1) {
                 Value::Number(n) => n as i64,
-                Value::Integer(n) => n,
+                Value::Integer(n) => n as i64,
                 _ => return Err(rt_err("Argument 1 missing or nil")),
             };
             let kind = opt_ud::<LEnumItem>(&arg(args, 2)).ok_or_else(|| rt_err("Argument 2 missing or nil"))?;
@@ -591,12 +602,13 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
                 .strip_prefix("Size")
                 .and_then(|s| s.split_once('x'))
                 .unwrap_or(("420", "420"));
-            // Studio answers with the rbxthumb URL and isReady = false
-            // (it never waits for the thumbnail service).
+            // Return isReady = true so plugins (e.g. Load Character Lite/Pro)
+            // that gate on `isReady` or spin on `repeat ... until isReady`
+            // immediately render the rbxthumb:// URL.
             let url = format!("rbxthumb://type={t}&id={id}&w={w}&h={h}");
             Ok(MultiValue::from_vec(vec![
                 Value::String(lua.create_string(url)?),
-                Value::Boolean(false),
+                Value::Boolean(true),
             ]))
         }
         "GetHumanoidDescriptionFromUserIdAsync"
@@ -607,43 +619,150 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
             crate::runtime::ext::call(lua, base, this, args).unwrap_or_else(|| Err(rt_err(format!("{name} is not available"))))
         }
         "GetCharacterAppearanceAsync" => {
-            // The worn assets as a Model (Roblox's CharacterAppearance), built
-            // from the session's own avatar for the signed-in user.
-            let m = crate::runtime::ext::create_any(lua, "Model")?;
+            let uid = match arg(args, 1) {
+                Value::Number(n) if n >= 0.0 => n as u64,
+                Value::Integer(n) if n >= 0 => n as u64,
+                _ => return Err(rt_err("Argument 1 missing or nil")),
+            };
+            let m = character_appearance_model(lua, uid)?;
             one(inst_value(lua, m)?)
         }
         "GetCharacterAppearanceInfoAsync" => {
             let uid = match arg(args, 1) {
                 Value::Number(n) => n as i64,
-                Value::Integer(n) => n,
+                Value::Integer(n) => n as i64,
                 _ => return Err(rt_err("Argument 1 missing or nil")),
             };
-            let look = world(lua)?.avatar.clone().filter(|l| l.user_id as i64 == uid);
             let t = lua.create_table()?;
             let assets = lua.create_table()?;
             let bc = lua.create_table()?;
             let scales = lua.create_table()?;
-            match look {
-                Some(l) => {
-                    for (k, c) in [("headColorId", l.colors.head), ("torsoColorId", l.colors.torso), ("leftArmColorId", l.colors.left_arm), ("rightArmColorId", l.colors.right_arm), ("leftLegColorId", l.colors.left_leg), ("rightLegColorId", l.colors.right_leg)] {
-                        bc.set(k, nearest_brick(c) as u16 as f64)?;
+            let emotes = lua.create_table()?;
+            // Fetch live v2 avatar JSON for any positive UserId (works signed-in
+            // or signed-out, in both Edit and Play modes), falling back to the
+            // cached local AvatarLook or a negative test player's live description.
+            #[cfg(not(target_arch = "wasm32"))]
+            let fetched_info: Option<rustudio_account::avatar::AvatarInfo> = if uid >= 1 {
+                let u = uid as u64;
+                crate::runtime::outside_budget(lua, || {
+                    let json = crate::runtime::domains::avatar::web::session()
+                        .and_then(|s| rustudio_account::characters::user_avatar(&s, u).ok());
+                    match json {
+                        Some(v) => Some(crate::avatar::info_from_json(u, &v)),
+                        None => rustudio_account::avatar::fetch_avatar(u).ok(),
                     }
-                    scales.set("height", l.scales.height)?;
-                    scales.set("width", l.scales.width)?;
-                    scales.set("depth", l.scales.depth)?;
-                    scales.set("head", l.scales.head)?;
-                    scales.set("bodyType", l.scales.body_type)?;
-                    scales.set("proportion", l.scales.proportion)?;
-                    t.set("playerAvatarType", if l.r15 { "R15" } else { "R6" })?;
+                })
+            } else {
+                None
+            };
+            #[cfg(target_arch = "wasm32")]
+            let fetched_info: Option<rustudio_account::avatar::AvatarInfo> = None;
+
+            if let Some(info) = fetched_info {
+                for (k, c) in [
+                    ("headColorId", info.colors[0]),
+                    ("torsoColorId", info.colors[1]),
+                    ("leftArmColorId", info.colors[2]),
+                    ("rightArmColorId", info.colors[3]),
+                    ("leftLegColorId", info.colors[4]),
+                    ("rightLegColorId", info.colors[5]),
+                ] {
+                    bc.set(k, nearest_brick(c) as u16 as f64)?;
                 }
-                None => {
-                    t.set("playerAvatarType", "R15")?;
+                scales.set("height", info.height)?;
+                scales.set("width", info.width)?;
+                scales.set("depth", info.depth)?;
+                scales.set("head", info.head)?;
+                scales.set("bodyType", info.body_type)?;
+                scales.set("proportion", info.proportion)?;
+                t.set("playerAvatarType", if info.r15 { "R15" } else { "R6" })?;
+                for a in &info.assets {
+                    let entry = lua.create_table()?;
+                    entry.set("id", a.id as f64)?;
+                    entry.set("name", a.name.as_str())?;
+                    let at = lua.create_table()?;
+                    at.set("id", a.type_id as f64)?;
+                    let type_name = crate::avatar::asset_type_name(&a.type_name, a.type_id);
+                    at.set("name", type_name.as_str())?;
+                    entry.set("assetType", at)?;
+                    let meta = lua.create_table()?;
+                    let pos = lua.create_table()?;
+                    pos.set("X", a.meta.position[0])?;
+                    pos.set("Y", a.meta.position[1])?;
+                    pos.set("Z", a.meta.position[2])?;
+                    meta.set("position", pos)?;
+                    let rot = lua.create_table()?;
+                    rot.set("X", a.meta.rotation[0])?;
+                    rot.set("Y", a.meta.rotation[1])?;
+                    rot.set("Z", a.meta.rotation[2])?;
+                    meta.set("rotation", rot)?;
+                    let sc = lua.create_table()?;
+                    sc.set("X", a.meta.scale[0])?;
+                    sc.set("Y", a.meta.scale[1])?;
+                    sc.set("Z", a.meta.scale[2])?;
+                    meta.set("scale", sc)?;
+                    if let Some(o) = a.meta.order {
+                        meta.set("order", o)?;
+                    }
+                    if let Some(p) = a.meta.puffiness {
+                        meta.set("puffiness", p)?;
+                    }
+                    entry.set("meta", meta)?;
+                    assets.raw_push(entry)?;
                 }
+            } else if let Some(l) = world(lua)?.avatar.clone().filter(|l| l.user_id as i64 == uid) {
+                for (k, c) in [
+                    ("headColorId", l.colors.head),
+                    ("torsoColorId", l.colors.torso),
+                    ("leftArmColorId", l.colors.left_arm),
+                    ("rightArmColorId", l.colors.right_arm),
+                    ("leftLegColorId", l.colors.left_leg),
+                    ("rightLegColorId", l.colors.right_leg),
+                ] {
+                    bc.set(k, nearest_brick(c) as u16 as f64)?;
+                }
+                scales.set("height", l.scales.height)?;
+                scales.set("width", l.scales.width)?;
+                scales.set("depth", l.scales.depth)?;
+                scales.set("head", l.scales.head)?;
+                scales.set("bodyType", l.scales.body_type)?;
+                scales.set("proportion", l.scales.proportion)?;
+                t.set("playerAvatarType", if l.r15 { "R15" } else { "R6" })?;
+                let push_asset = |id: u64, kind: &str| -> mlua::Result<()> {
+                    if id == 0 {
+                        return Ok(());
+                    }
+                    let entry = lua.create_table()?;
+                    entry.set("id", id as f64)?;
+                    entry.set("name", "")?;
+                    let at = lua.create_table()?;
+                    at.set("id", 0.0)?;
+                    at.set("name", kind)?;
+                    entry.set("assetType", at)?;
+                    assets.raw_push(entry)?;
+                    Ok(())
+                };
+                if let Some(id) = l.shirt_id { push_asset(id, "Shirt")?; }
+                if let Some(id) = l.pants_id { push_asset(id, "Pants")?; }
+                if let Some(id) = l.tshirt_id { push_asset(id, "TShirt")?; }
+                if let Some(id) = l.face_id { push_asset(id, "Face")?; }
+                if let Some(id) = l.head_id { push_asset(id, "Head")?; }
+                for (kind, id) in &l.body_part_ids {
+                    push_asset(*id, kind)?;
+                }
+                for (kind, id) in &l.accessory_ids {
+                    push_asset(*id, kind)?;
+                }
+                for (kind, id, _) in &l.animations {
+                    push_asset(*id, kind)?;
+                }
+            } else {
+                t.set("playerAvatarType", "R15")?;
             }
             t.set("assets", assets)?;
             t.set("bodyColors", bc)?;
             t.set("scales", scales)?;
-            t.set("emotes", lua.create_table()?)?;
+            t.set("emotes", emotes)?;
             t.set("defaultShirtApplied", false)?;
             t.set("defaultPantsApplied", false)?;
             one(Value::Table(t))
@@ -666,6 +785,190 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
         }
         _ => none(),
     }
+}
+
+/// Builds the Roblox `CharacterAppearance` `Model` returned by
+/// `Players:GetCharacterAppearanceAsync(userId)`:
+/// `IsR15` (BoolValue), `Body Colors` (BodyColors), R15 scale `NumberValue`s,
+/// and all worn `Accessory` / `Shirt` / `Pants` / `Shirt Graphic` / `face` /
+/// `Mesh` / `R15ArtistIntent` / `R6` instances.
+fn character_appearance_model(lua: &Lua, uid: u64) -> mlua::Result<Ref> {
+    use rbx_dom_weak::types::{BrickColor, Color3};
+    use rbx_dom_weak::{ustr, InstanceBuilder};
+
+    let own = world(lua)?.avatar.clone().filter(|l| l.user_id == uid);
+    let mut r15 = own.as_ref().map(|l| l.r15).unwrap_or(true);
+    let mut colors: [[u8; 3]; 6] = own
+        .as_ref()
+        .map(|l| {
+            let c = &l.colors;
+            [c.head, c.torso, c.left_arm, c.right_arm, c.left_leg, c.right_leg]
+        })
+        .unwrap_or([[245, 205, 48], [13, 105, 172], [245, 205, 48], [245, 205, 48], [164, 189, 71], [164, 189, 71]]);
+    let mut scales: [(&'static str, f64); 6] = own
+        .as_ref()
+        .map(|l| {
+            [
+                ("BodyHeightScale", f64::from(l.scales.height)),
+                ("BodyWidthScale", f64::from(l.scales.width)),
+                ("BodyDepthScale", f64::from(l.scales.depth)),
+                ("HeadScale", f64::from(l.scales.head)),
+                ("BodyProportionScale", f64::from(l.proportion)),
+                ("BodyTypeScale", f64::from(l.body_type)),
+            ]
+        })
+        .unwrap_or([
+            ("BodyHeightScale", 1.0),
+            ("BodyWidthScale", 1.0),
+            ("BodyDepthScale", 1.0),
+            ("HeadScale", 1.0),
+            ("BodyProportionScale", 0.0),
+            ("BodyTypeScale", 0.0),
+        ]);
+
+    let mut fetched_assets: Vec<(String, Vec<u8>)> = Vec::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    if uid >= 1 {
+        let info_opt = crate::runtime::outside_budget(lua, || -> Option<rustudio_account::avatar::AvatarInfo> {
+            let json = if let Some(s) = crate::runtime::domains::avatar::web::session() {
+                rustudio_account::characters::user_avatar(&s, uid).ok()
+            } else {
+                None
+            }
+            .or_else(|| {
+                let url = format!("https://avatar.roblox.com/v2/avatar/users/{uid}/avatar");
+                let mut resp = rustudio_account::api::agent().get(&url).call().ok()?;
+                if resp.status().as_u16() != 200 {
+                    return None;
+                }
+                let text = resp.body_mut().read_to_string().ok()?;
+                serde_json::from_str::<serde_json::Value>(&text).ok()
+            })?;
+            Some(crate::avatar::info_from_json(uid, &json))
+        });
+        if let Some(info) = info_opt {
+            r15 = info.r15;
+            colors = info.colors;
+            scales = [
+                ("BodyHeightScale", f64::from(info.height)),
+                ("BodyWidthScale", f64::from(info.width)),
+                ("BodyDepthScale", f64::from(info.depth)),
+                ("HeadScale", f64::from(info.head)),
+                ("BodyProportionScale", f64::from(info.proportion)),
+                ("BodyTypeScale", f64::from(info.body_type)),
+            ];
+            let wanted: Vec<(String, u64)> = info
+                .assets
+                .iter()
+                .filter_map(|a| {
+                    let kind = crate::avatar::asset_type_name(&a.type_name, a.type_id);
+                    if crate::avatar::is_animation_pack(&kind) {
+                        None
+                    } else {
+                        Some((kind, a.id))
+                    }
+                })
+                .collect();
+            fetched_assets = crate::runtime::outside_budget(lua, || {
+                let mut out = Vec::new();
+                for (kind, id) in wanted {
+                    if let Ok(bytes) = rustudio_core::assets::remote_cached(id) {
+                        out.push((kind, (*bytes).clone()));
+                    }
+                }
+                out
+            });
+        }
+    }
+
+    let model = crate::runtime::ext::create_any(lua, "Model")?;
+    let mut w = world(lua)?;
+    let d = w.dm();
+    if let Some(m) = d.dom.get_by_ref_mut(model) {
+        m.name = "CharacterAppearance".into();
+    }
+    d.insert(
+        model,
+        InstanceBuilder::new("BoolValue")
+            .with_name("IsR15")
+            .with_property("Value", Variant::Bool(r15)),
+    );
+    let col3 = |rgb: [u8; 3]| {
+        Variant::Color3(Color3::new(
+            f32::from(rgb[0]) / 255.0,
+            f32::from(rgb[1]) / 255.0,
+            f32::from(rgb[2]) / 255.0,
+        ))
+    };
+    let bc = |rgb: [u8; 3]| Variant::BrickColor(nearest_brick(rgb));
+    d.insert(
+        model,
+        InstanceBuilder::new("BodyColors")
+            .with_name("Body Colors")
+            .with_property("HeadColor3", col3(colors[0]))
+            .with_property("TorsoColor3", col3(colors[1]))
+            .with_property("LeftArmColor3", col3(colors[2]))
+            .with_property("RightArmColor3", col3(colors[3]))
+            .with_property("LeftLegColor3", col3(colors[4]))
+            .with_property("RightLegColor3", col3(colors[5]))
+            .with_property("HeadColor", bc(colors[0]))
+            .with_property("TorsoColor", bc(colors[1]))
+            .with_property("LeftArmColor", bc(colors[2]))
+            .with_property("RightArmColor", bc(colors[3]))
+            .with_property("LeftLegColor", bc(colors[4]))
+            .with_property("RightLegColor", bc(colors[5])),
+    );
+    for (name, val) in scales {
+        d.insert(
+            model,
+            InstanceBuilder::new("NumberValue")
+                .with_name(name)
+                .with_property("Value", Variant::Float64(val)),
+        );
+    }
+
+    const R15_PARTS: &[&str] = &[
+        "Head", "UpperTorso", "LowerTorso", "LeftUpperArm", "LeftLowerArm", "LeftHand",
+        "RightUpperArm", "RightLowerArm", "RightHand", "LeftUpperLeg", "LeftLowerLeg",
+        "LeftFoot", "RightUpperLeg", "RightLowerLeg", "RightFoot",
+    ];
+    let mut loose_r15_folder: Option<Ref> = None;
+    for (kind, bytes) in fetched_assets {
+        let Ok(mut tmp) = rustudio_core::doc::Document::decode(&bytes) else {
+            continue;
+        };
+        let top = tmp.root().children().to_vec();
+        for c in top {
+            let (class, cname, child_count) = match tmp.get_by_ref(c) {
+                Some(inst) => (inst.class.as_str().to_string(), inst.name.clone(), inst.children().len()),
+                None => continue,
+            };
+            if class == "Folder" && cname == "R6" && child_count == 0 {
+                continue;
+            }
+            if class == "MeshPart" {
+                if R15_PARTS.contains(&cname.as_str()) {
+                    let folder = *loose_r15_folder.get_or_insert_with(|| {
+                        d.insert(model, InstanceBuilder::new("Folder").with_name("R15ArtistIntent"))
+                    });
+                    tmp.transfer(c, &mut d.dom, folder);
+                }
+                continue;
+            }
+            if let Some(ti) = tmp.get_by_ref_mut(c) {
+                match class.as_str() {
+                    "Shirt" => ti.name = "Shirt".into(),
+                    "Pants" => ti.name = "Pants".into(),
+                    "ShirtGraphic" => ti.name = "Shirt Graphic".into(),
+                    "Decal" if kind == "Face" => ti.name = "face".into(),
+                    "SpecialMesh" if kind == "Head" => ti.name = "Mesh".into(),
+                    _ => {}
+                }
+            }
+            tmp.transfer(c, &mut d.dom, model);
+        }
+    }
+    Ok(model)
 }
 
 /// Teams:RebalanceTeams: players of AutoAssignable teams spread so the
@@ -902,7 +1205,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                         .unwrap_or(0) as i64
                 }
             };
-            Ok(Some(Value::Integer(idx)))
+            Ok(Some(crate::lua_int(idx)))
         }
         ("TextChannel", "DirectChatRequester") => Ok(Some(lua_prop(lua, r, key)?.unwrap_or(Value::Nil))),
         ("TextChannel", "IsDefaultTextChannel") => {
@@ -1352,8 +1655,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     r.set(
         "kick",
         lua.create_function(|lua, (p, msg): (Value, String)| {
+            let pref = opt_inst(&p);
             if let Ok(mut k) = KICKS.lock() {
-                k.push(msg.clone());
+                k.push((pref, msg.clone()));
             }
             world(lua)?.output.push((
                 rustudio_core::log::Level::Info,
@@ -1389,7 +1693,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, (kind, a, b): (String, Value, Value)| {
             let int = |v: &Value| match v {
                 Value::Number(n) => *n as i64,
-                Value::Integer(n) => *n,
+                Value::Integer(n) => *n as i64,
                 _ => 0,
             };
             let text = |v: &Value| match v {
@@ -1408,16 +1712,16 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 }
                 _ => {}
             }
-            let (key, job) = match kind.as_str() {
-                "groups" => (format!("groups:{}", int(&a)), web::groups(int(&a))),
-                "friend" => (format!("friend:{}:{}", int(&a), int(&b)), web::friend_status(int(&a), int(&b))),
-                "friends_online" => (format!("online:{}", int(&a)), web::friends_online(int(&a))),
-                "friends" => (format!("friends:{}", int(&a)), web::friends(int(&a))),
-                "id_by_name" => (format!("id:{}", text(&a).to_lowercase()), web::user_id_from_name(text(&a))),
-                "name_by_id" => (format!("name:{}", int(&a)), web::name_from_user_id(int(&a))),
+            let poll_res = match kind.as_str() {
+                "groups" => web::poll(&format!("groups:{}", int(&a)), web::groups(int(&a))),
+                "friend" => web::poll(&format!("friend:{}:{}", int(&a), int(&b)), web::friend_status(int(&a), int(&b))),
+                "friends_online" => web::poll(&format!("online:{}", int(&a)), web::friends_online(int(&a))),
+                "friends" => web::poll(&format!("friends:{}", int(&a)), web::friends(int(&a))),
+                "id_by_name" => web::poll_public(&format!("id:{}", text(&a).to_lowercase()), web::user_id_from_name(text(&a))),
+                "name_by_id" => web::poll_public(&format!("name:{}", int(&a)), web::name_from_user_id(int(&a))),
                 _ => return Err(rt_err(format!("unknown lookup {kind}"))),
             };
-            Ok(match web::poll(&key, job) {
+            Ok(match poll_res {
                 web::Poll::Ready(v) => (0, json_to_lua(lua, &v)?),
                 web::Poll::Failed(e) => (1, Value::String(lua.create_string(e)?)),
                 web::Poll::Pending => (2, Value::Nil),
@@ -1472,6 +1776,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     r.set(
         "core_scripts_active",
         lua.create_function(|lua, ()| Ok(world(lua).is_ok_and(|w| !w.core_scripts.scripts.is_empty())))?,
+    )?;
+    r.set(
+        "mark_dirty",
+        lua.create_function(|lua, ()| {
+            if let Some(mut st) = lua.app_data_mut::<PlayersChatStep>() {
+                st.dirty = true;
+            }
+            Ok(())
+        })?,
     )?;
     r.set(
         "toggle_pause_menu",
@@ -1543,16 +1856,190 @@ end
     Ok(())
 }
 
+struct PlayersChatStep {
+    step_fn: Option<mlua::RegistryKey>,
+    /// True while client fallback UI, pending whisper, or initial setup/sync
+    /// requires per-frame stepping even with no DOM marks.
+    wants_tick: bool,
+    /// Explicitly dirtied from Luau (e.g., pending whisper queued).
+    dirty: bool,
+    doc_id: u64,
+    last_core_scripts: bool,
+    /// Snapshot of `Players` / `Teams` direct children so raw `dom.destroy` or
+    /// `dom.insert` calls that bypass `mark_tree` are still detected immediately.
+    players_ref: Option<Ref>,
+    teams_ref: Option<Ref>,
+    last_players_children: Vec<Ref>,
+    last_teams_children: Vec<Ref>,
+    scratch_marks: Vec<doc::Mark>,
+}
+
+impl Default for PlayersChatStep {
+    fn default() -> Self {
+        Self {
+            step_fn: None,
+            wants_tick: true,
+            dirty: true,
+            doc_id: 0,
+            last_core_scripts: false,
+            players_ref: None,
+            teams_ref: None,
+            last_players_children: Vec::new(),
+            last_teams_children: Vec::new(),
+            scratch_marks: Vec::new(),
+        }
+    }
+}
+
+fn find_service_ref(d: &Document, cached: &mut Option<Ref>, class: &str) -> Option<Ref> {
+    if let Some(r) = *cached {
+        if d.dom.get_by_ref(r).is_some_and(|i| i.class == class && i.parent() == d.dom.root_ref()) {
+            return Some(r);
+        }
+        *cached = None;
+    }
+    let found = d
+        .dom
+        .root()
+        .children()
+        .iter()
+        .copied()
+        .find(|&c| d.dom.get_by_ref(c).is_some_and(|i| i.class == class));
+    *cached = found;
+    found
+}
+
+/// True if `r` is deleted/unparented, the DataModel root, or inside one of the
+/// services `players_chat.luau`'s step inspects (`Players`, `Teams`,
+/// `TextChatService`, `CoreGui`).
+fn is_chat_relevant_ref(d: &Document, r: Ref) -> bool {
+    let root = d.dom.root_ref();
+    if r == root {
+        return true;
+    }
+    let Some(mut cur) = d.dom.get_by_ref(r) else {
+        return true;
+    };
+    for _ in 0..128 {
+        let parent = cur.parent();
+        if parent == root {
+            return matches!(
+                cur.class.as_str(),
+                "Players" | "Teams" | "TextChatService" | "CoreGui"
+            );
+        }
+        let Some(p) = d.dom.get_by_ref(parent) else {
+            return true;
+        };
+        cur = p;
+    }
+    true
+}
+
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     // No chat session in the edit DataModel (the plugin host's VM): the
     // channels, commands and TextSources are made by Play.
     if world(lua).map_or(true, |w| w.mode == RunMode::Edit) {
         return Ok(());
     }
-    let f: Option<Function> = lua.globals().get("__rs_pc_step").ok();
+    if lua.app_data_ref::<PlayersChatStep>().is_none() {
+        lua.set_app_data(PlayersChatStep::default());
+    }
+    let should_run = {
+        let mut st = lua.app_data_mut::<PlayersChatStep>().expect("players_chat step state");
+        let mut w = world(lua)?;
+        let core_scripts = !w.core_scripts.scripts.is_empty();
+        let d = w.dm();
+        let mut dirty = st.dirty || st.doc_id != d.id || st.last_core_scripts != core_scripts;
+        if st.doc_id != d.id {
+            st.players_ref = None;
+            st.teams_ref = None;
+            st.last_players_children.clear();
+            st.last_teams_children.clear();
+        }
+        st.doc_id = d.id;
+        st.last_core_scripts = core_scripts;
+        let players_children: &[Ref] = find_service_ref(d, &mut st.players_ref, "Players")
+            .and_then(|r| d.dom.get_by_ref(r))
+            .map_or(&[], |i| i.children());
+        if players_children != st.last_players_children.as_slice() {
+            st.last_players_children.clear();
+            st.last_players_children.extend_from_slice(players_children);
+            dirty = true;
+        }
+        let teams_children: &[Ref] = find_service_ref(d, &mut st.teams_ref, "Teams")
+            .and_then(|r| d.dom.get_by_ref(r))
+            .map_or(&[], |i| i.children());
+        if teams_children != st.last_teams_children.as_slice() {
+            st.last_teams_children.clear();
+            st.last_teams_children.extend_from_slice(teams_children);
+            dirty = true;
+        }
+        st.scratch_marks.clear();
+        let ok = d.visit_marks_for(doc::Reader::PlayersChat, |&m| st.scratch_marks.push(m));
+        if !ok {
+            dirty = true;
+        } else if !dirty && !st.wants_tick {
+            for &m in &st.scratch_marks {
+                match m {
+                    doc::Mark::Prop(r, name) => {
+                        if name.as_str() != "Name" || is_chat_relevant_ref(d, r) {
+                            dirty = true;
+                            break;
+                        }
+                    }
+                    doc::Mark::Tree(r) => {
+                        if is_chat_relevant_ref(d, r) {
+                            dirty = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        st.scratch_marks.clear();
+        if st.scratch_marks.capacity() > 1024 {
+            st.scratch_marks.shrink_to(1024);
+        }
+        st.dirty = false;
+        dirty || st.wants_tick
+    };
+    if !should_run {
+        return Ok(());
+    }
+    let f: Option<Function> = {
+        let cached = lua
+            .app_data_ref::<PlayersChatStep>()
+            .and_then(|st| st.step_fn.as_ref().and_then(|k| lua.registry_value::<Function>(k).ok()));
+        match cached {
+            Some(f) => Some(f),
+            None => match lua.globals().get::<Function>("__rs_pc_step") {
+                Ok(f) => {
+                    if let Ok(key) = lua.create_registry_value(f.clone()) {
+                        if let Some(mut st) = lua.app_data_mut::<PlayersChatStep>() {
+                            st.step_fn = Some(key);
+                        }
+                    }
+                    Some(f)
+                }
+                Err(_) => None,
+            },
+        }
+    };
     if let Some(f) = f {
-        if let Err(e) = f.call::<()>(dt) {
-            world(lua)?.output.push((rustudio_core::log::Level::Error, crate::runtime::error_message(&e)));
+        match f.call::<Value>(dt) {
+            Ok(v) => {
+                let wants_tick = matches!(v, Value::Boolean(true));
+                if let Some(mut st) = lua.app_data_mut::<PlayersChatStep>() {
+                    st.wants_tick = wants_tick;
+                }
+            }
+            Err(e) => {
+                if let Some(mut st) = lua.app_data_mut::<PlayersChatStep>() {
+                    st.wants_tick = true;
+                }
+                world(lua)?.output.push((rustudio_core::log::Level::Error, crate::runtime::error_message(&e)));
+            }
         }
     }
     Ok(())

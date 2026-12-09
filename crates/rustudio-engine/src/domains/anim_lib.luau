@@ -628,11 +628,59 @@ function HUM.RemoveCustomStatus() return false end
 function HUM.HasCustomStatus() return false end
 function HUM.GetStatuses() return {} end
 -- A copy of the HumanoidDescription the Humanoid keeps as a child (made
--- with the class defaults on first use).
+-- on first use, seeded from the character's current BodyColors / parts /
+-- scales / clothing so ApplyDescription(GetAppliedDescription()) preserves
+-- the avatar instead of blacking out body colors).
 function HUM.GetAppliedDescription(self)
     local d = self:FindFirstChildOfClass("HumanoidDescription")
     if not d then
         d = create("HumanoidDescription")
+        local char = self.Parent
+        if char then
+            local bc = char:FindFirstChildOfClass("BodyColors")
+            local color_map = {
+                { "HeadColor", "HeadColor3", { "Head" } },
+                { "TorsoColor", "TorsoColor3", { "Torso", "UpperTorso", "LowerTorso" } },
+                { "LeftArmColor", "LeftArmColor3", { "Left Arm", "LeftUpperArm" } },
+                { "RightArmColor", "RightArmColor3", { "Right Arm", "RightUpperArm" } },
+                { "LeftLegColor", "LeftLegColor3", { "Left Leg", "LeftUpperLeg" } },
+                { "RightLegColor", "RightLegColor3", { "Right Leg", "RightUpperLeg" } },
+            }
+            for _, entry in ipairs(color_map) do
+                local col = nil
+                if bc then
+                    local ok, c = pcall(function() return bc[entry[2]] end)
+                    if ok and typeof(c) == "Color3" then
+                        col = c
+                    end
+                end
+                if not col then
+                    for _, pname in ipairs(entry[3]) do
+                        local p = char:FindFirstChild(pname)
+                        if p and p:IsA("BasePart") then
+                            col = p.Color
+                            break
+                        end
+                    end
+                end
+                if col then
+                    d[entry[1]] = col
+                end
+            end
+            for _, sc in ipairs({
+                { "HeightScale", "BodyHeightScale" },
+                { "WidthScale", "BodyWidthScale" },
+                { "DepthScale", "BodyDepthScale" },
+                { "HeadScale", "HeadScale" },
+                { "ProportionScale", "BodyProportionScale" },
+                { "BodyTypeScale", "BodyTypeScale" },
+            }) do
+                local nv = self:FindFirstChild(sc[2])
+                if nv and nv:IsA("NumberValue") then
+                    d[sc[1]] = nv.Value
+                end
+            end
+        end
         d.Parent = self
     end
     return d:Clone()

@@ -34,6 +34,40 @@ pub struct HighlightDraw {
     pub include_invisible: bool,
 }
 
+/// Borrowed view of a [`HighlightDraw`] to avoid cloning large item lists per frame.
+#[derive(Clone, Copy)]
+pub struct HighlightDrawRef<'a> {
+    pub items: &'a [rbx_dom_weak::types::Ref],
+    pub fill: [f32; 4],
+    pub outline: [f32; 4],
+    pub on_top: bool,
+    pub outline_px: f32,
+    pub include_invisible: bool,
+}
+
+impl HighlightDraw {
+    #[inline]
+    pub fn as_ref(&self) -> HighlightDrawRef<'_> {
+        HighlightDrawRef {
+            items: &self.items,
+            fill: self.fill,
+            outline: self.outline,
+            on_top: self.on_top,
+            outline_px: self.outline_px,
+            include_invisible: self.include_invisible,
+        }
+    }
+}
+
+/// Prepared per-highlight batch ready for [`HighlightPass::draw`].
+pub(crate) struct PreparedHighlight<'a> {
+    pub draw: HighlightDrawRef<'a>,
+    /// `(mesh_slot, range)` slices into `flat_insts` (indices relative to the start of `flat_insts`).
+    pub runs: std::ops::Range<usize>,
+    /// Precomputed world AABB `(min, max)` across all instances, or `None` for full-screen scissor.
+    pub world_bounds: Option<(glam::Vec3, glam::Vec3)>,
+}
+
 /// Studio draws at most this many Highlights at once.
 pub const MAX: usize = 31;
 /// Extra uniform slots reserved so editor selection/hover outlines can be drawn
@@ -211,6 +245,10 @@ pub struct HighlightPass {
     inst_cap: usize,
     inst_cursor: usize,
     target: Option<HighlightTarget>,
+    /// Reusable per-frame scratch buffers to avoid heap churn on large selections.
+    pub(crate) scratch_entries: Vec<(usize, Inst)>,
+    pub(crate) scratch_insts: Vec<Inst>,
+    pub(crate) scratch_runs: Vec<(usize, std::ops::Range<u32>)>,
 }
 
 pub(crate) const MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg8Unorm;
@@ -389,6 +427,9 @@ impl HighlightPass {
             inst_cap: 64,
             inst_cursor: 0,
             target: None,
+            scratch_entries: Vec::new(),
+            scratch_insts: Vec::new(),
+            scratch_runs: Vec::new(),
         }
     }
 
@@ -431,8 +472,8 @@ impl HighlightPass {
         self.inst_cursor = 0;
     }
 
-    /// Draws the highlights over `display`: per highlight, instanced `(mesh, range)`
-    /// runs over its `Vec<Inst>` slice.
+    /// Draws the highlights over `display` from the shared flat `scratch_insts`
+    /// and `scratch_runs` buffers already populated by the renderer.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw(
         &mut self,
@@ -443,7 +484,8 @@ impl HighlightPass {
         depth: &wgpu::TextureView,
         display: &wgpu::TextureView,
         view_proj: Mat4,
-        list: &[(&HighlightDraw, Vec<(&crate::render::Mesh, std::ops::Range<u32>)>, Vec<Inst>)],
+        meshes: &[crate::render::Mesh],
+        list: &[PreparedHighlight<'_>],
     ) {
         if list.is_empty() {
             return;
@@ -516,7 +558,7 @@ impl HighlightPass {
             }
             self.target = Some(HighlightTarget { size, ms, one, mask_h, dist_h_bg, comp_bg });
         }
-        let n_inst: usize = list.iter().take(n_draws).map(|(_, _, insts)| insts.len()).sum();
+        let n_inst = self.scratch_insts.len();
         if self.inst_cursor + n_inst > self.inst_cap {
             self.inst_cap = (self.inst_cursor + n_inst).max(64).next_power_of_two();
             self.insts = Self::inst_buf(device, self.inst_cap);
@@ -524,16 +566,13 @@ impl HighlightPass {
         }
         let inst_base = self.inst_cursor;
         if n_inst > 0 {
-            let mut flat = Vec::with_capacity(n_inst);
-            for (_, _, insts) in list.iter().take(n_draws) {
-                flat.extend_from_slice(insts);
-            }
             let byte_off = (inst_base * std::mem::size_of::<Inst>()) as u64;
-            queue.write_buffer(&self.insts, byte_off, bytemuck::cast_slice(&flat));
+            queue.write_buffer(&self.insts, byte_off, bytemuck::cast_slice(&self.scratch_insts));
             self.inst_cursor += n_inst;
         }
         let param_base = self.param_cursor;
-        for (i, (h, _, _)) in list.iter().take(n_draws).enumerate() {
+        for (i, item) in list.iter().take(n_draws).enumerate() {
+            let h = &item.draw;
             let p = Params {
                 view_proj: view_proj.to_cols_array_2d(),
                 fill: h.fill,
@@ -545,31 +584,12 @@ impl HighlightPass {
         }
         self.param_cursor += n_draws;
         let Some(tgt) = self.target.as_ref() else { return };
-        // Compute a tight screen-space scissor rect from the combined world AABB
-        // of all highlighted parts (works for any part count in O(N) vector ops);
-        // fall back to full screen only if a box crosses behind the camera or a
-        // mesh is skinned (its deformed vertices can leave its rest box).
-        let rect_of = |runs: &[(&crate::render::Mesh, std::ops::Range<u32>)], insts: &[Inst], outline_px: f32| -> [u32; 4] {
+        // Project the precomputed world AABB (8 corners, O(1)) to a tight
+        // screen-space scissor rect; fall back to full screen if a box crosses
+        // behind the camera or any mesh is skinned (`world_bounds` is `None`).
+        let rect_of = |world_bounds: Option<(glam::Vec3, glam::Vec3)>, outline_px: f32| -> [u32; 4] {
             let full = [0, 0, size[0], size[1]];
-            let (mut wlo, mut whi) = (glam::Vec3::splat(f32::INFINITY), glam::Vec3::splat(f32::NEG_INFINITY));
-            for (mesh, range) in runs {
-                let Some((blo, bhi)) = mesh.screen_bounds() else { return full };
-                let mid = (blo + bhi) * 0.5;
-                let half = (bhi - blo) * 0.5;
-                for inst in &insts[range.start as usize..range.end as usize] {
-                    let rx = glam::Vec3::new(inst.r0[0], inst.r0[1], inst.r0[2]);
-                    let ry = glam::Vec3::new(inst.r1[0], inst.r1[1], inst.r1[2]);
-                    let rz = glam::Vec3::new(inst.r2[0], inst.r2[1], inst.r2[2]);
-                    let origin = glam::Vec3::new(inst.r0[3], inst.r1[3], inst.r2[3]);
-                    let s = glam::Vec3::new(inst.size[0], inst.size[1], inst.size[2]);
-                    let m = mid * s;
-                    let h = (half * s).abs();
-                    let center = origin + rx * m.x + ry * m.y + rz * m.z;
-                    let ext = rx.abs() * h.x + ry.abs() * h.y + rz.abs() * h.z;
-                    wlo = wlo.min(center - ext);
-                    whi = whi.max(center + ext);
-                }
-            }
+            let Some((wlo, whi)) = world_bounds else { return full };
             if !(wlo.is_finite() && whi.is_finite()) {
                 return full;
             }
@@ -602,12 +622,12 @@ impl HighlightPass {
         };
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("highlights") });
         let inst_stride = std::mem::size_of::<Inst>() as u64;
-        let mut first = inst_base as u32;
-        for (i, (h, runs, insts)) in list.iter().take(n_draws).enumerate() {
+        let base = inst_base as u32;
+        for (i, item) in list.iter().take(n_draws).enumerate() {
+            let h = &item.draw;
+            let runs = &self.scratch_runs[item.runs.clone()];
             let off = [((param_base + i) as u64 * PARAMS_STRIDE) as u32];
-            let base = first;
-            first += insts.len() as u32;
-            let [x, y, w, h_rect] = rect_of(runs, insts, h.outline_px);
+            let [x, y, w, h_rect] = rect_of(item.world_bounds, h.outline_px);
             if w == 0 || h_rect == 0 {
                 continue;
             }
@@ -616,24 +636,24 @@ impl HighlightPass {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     pass.set_vertex_buffer(1, self.insts.slice(..));
-                    for (mesh, range) in runs {
+                    for &(mesh_slot, ref range) in runs {
                         let start = base + range.start;
                         let end = base + range.end;
                         if end > start {
-                            mesh.draw(pass, start..end);
+                            meshes[mesh_slot].draw(pass, start..end);
                         }
                     }
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
-                    for (mesh, range) in runs {
+                    for &(mesh_slot, ref range) in runs {
                         let count = range.end - range.start;
                         if count == 0 {
                             continue;
                         }
                         let start_bytes = (base + range.start) as u64 * inst_stride;
                         pass.set_vertex_buffer(1, self.insts.slice(start_bytes..));
-                        mesh.draw(pass, 0..count);
+                        meshes[mesh_slot].draw(pass, 0..count);
                     }
                 }
             };

@@ -706,7 +706,7 @@ fn input_object_changed_and_property_signals_fire_once_per_write() {
     .unwrap();
     frames(&mut h, &mut doc, 2);
     let out = lines(&mut h);
-    assert!(has(&out, "io 1 UserInputState,Position false user_IoSignals.rbxmx.Main:9: Nope is not a valid property name."), "{out:#?}");
+    assert!(has(&out, "io 1 UserInputState,Position false Nope is not a valid property name."), "{out:#?}");
 }
 
 #[test]

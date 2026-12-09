@@ -1,5 +1,74 @@
 const VIEWPORT_SAMPLES: i32 = 4;
 
+//#if PIXEL_PROBE
+struct PixelProbeEvent {
+    info: vec4<f32>,
+    albedo_rough: vec4<f32>,
+    normal_f0: vec4<f32>,
+    ambient_sky: vec4<f32>,
+    outdoor_lgsun: vec4<f32>,
+    env_diff_shadow: vec4<f32>,
+    env_spec_fog: vec4<f32>,
+    sun_diff_pad: vec4<f32>,
+    sun_spec_pad: vec4<f32>,
+    local_diff_pad: vec4<f32>,
+    local_spec_pad: vec4<f32>,
+    out_rgb_pad: vec4<f32>,
+};
+struct PixelProbeBuf {
+    target_x: u32,
+    target_y: u32,
+    count: atomic<u32>,
+    _pad: u32,
+    events: array<PixelProbeEvent, 16>,
+};
+@group(3) @binding(0) var<storage, read_write> pixel_probe: PixelProbeBuf;
+
+fn pixel_probe_push(
+    clip_pos: vec4<f32>,
+    stage: f32,
+    flags: u32,
+    alpha: f32,
+    albedo: vec3<f32>,
+    rough: f32,
+    normal: vec3<f32>,
+    f0: f32,
+    ambient: vec3<f32>,
+    sv: f32,
+    outdoor: vec3<f32>,
+    lgy: f32,
+    env_diff: vec3<f32>,
+    shadow: f32,
+    env_spec: vec3<f32>,
+    fog_f: f32,
+    sun_diff: vec3<f32>,
+    sun_spec: vec3<f32>,
+    local_diff: vec3<f32>,
+    local_spec: vec3<f32>,
+    out_rgb: vec3<f32>,
+) {
+    if (u32(clip_pos.x) == pixel_probe.target_x && u32(clip_pos.y) == pixel_probe.target_y) {
+        let idx = atomicAdd(&pixel_probe.count, 1u);
+        if (idx < 16u) {
+            pixel_probe.events[idx] = PixelProbeEvent(
+                vec4<f32>(stage, f32(flags), clip_pos.z, alpha),
+                vec4<f32>(albedo, rough),
+                vec4<f32>(normal, f0),
+                vec4<f32>(ambient, sv),
+                vec4<f32>(outdoor, lgy),
+                vec4<f32>(env_diff, shadow),
+                vec4<f32>(env_spec, fog_f),
+                vec4<f32>(sun_diff, 0.0),
+                vec4<f32>(sun_spec, 0.0),
+                vec4<f32>(local_diff, 0.0),
+                vec4<f32>(local_spec, 0.0),
+                vec4<f32>(out_rgb, 0.0),
+            );
+        }
+    }
+}
+//#endif
+
 // rustudio viewport shader: sky, parts, lines, shadows and the final image.
 //
 // Lighting follows Roblox Studio's own shaders and measurements (see
@@ -67,14 +136,15 @@ struct Light {
 //#endif
 
 //#if FULL_BINDINGS
-// The lights per world cell around the camera (light_cells.rs): a header
-// (box corner, cell size, cells per axis), each cell's start, the end, then
-// the light indices.
+// The lights per world cell (light_cells.rs): 28-word header for three nested
+// cascades (near, mid, and tight-AABB far), cell start tables, concatenated
+// light indices, then cull records.
 @group(0) @binding(23) var<storage, read> light_cells: array<u32>;
 //#endif
 
-/// The lights a surface walks: its cell's listing (`listed`), or every
-/// light (the reduced bindings, no grid, or outside the box).
+/// The lights a surface walks: its cascade cell's listing (`listed`), empty
+/// when outside every light's reach, or every light when reduced bindings or
+/// overflow disable the grid.
 struct LightSpan { start: u32, end: u32, listed: bool, cull: u32 };
 fn light_span(world: vec3<f32>) -> LightSpan {
     var s: LightSpan;
@@ -87,19 +157,53 @@ fn light_span(world: vec3<f32>) -> LightSpan {
     s.end = min(u32(g.params.x), 64u);
 //#endif
 //#if FULL_BINDINGS
-    let size = bitcast<f32>(light_cells[3]);
-    if (size > 0.0) {
-        let origin = vec3<f32>(bitcast<f32>(light_cells[0]), bitcast<f32>(light_cells[1]), bitcast<f32>(light_cells[2]));
-        let dims = vec3<i32>(i32(light_cells[4]), i32(light_cells[5]), i32(light_cells[6]));
-        let c = vec3<i32>(floor((world - origin) / size));
-        if (all(c >= vec3<i32>(0)) && all(c < dims)) {
-            let at = 8u + u32(c.x + dims.x * (c.y + dims.y * c.z));
+    let size0 = bitcast<f32>(light_cells[3]);
+    if (size0 > 0.0) {
+        let first = light_cells[23];
+        let cull_base = light_cells[7];
+        let origin0 = vec3<f32>(bitcast<f32>(light_cells[0]), bitcast<f32>(light_cells[1]), bitcast<f32>(light_cells[2]));
+        let dims0 = vec3<i32>(i32(light_cells[4]), i32(light_cells[5]), i32(light_cells[6]));
+        let c0 = vec3<i32>(floor((world - origin0) / size0));
+        if (all(c0 >= vec3<i32>(0)) && all(c0 < dims0)) {
+            let at = 28u + u32(c0.x + dims0.x * (c0.y + dims0.y * c0.z));
             s.start = light_cells[at];
             s.end = light_cells[at + 1u];
             s.listed = true;
-            let first = 9u + u32(dims.x * dims.y * dims.z);
-            s.cull = light_cells[7] + 8u * (s.start - first);
+            s.cull = cull_base + 8u * (s.start - first);
+            return s;
         }
+        let size1 = bitcast<f32>(light_cells[11]);
+        if (size1 > 0.0) {
+            let origin1 = vec3<f32>(bitcast<f32>(light_cells[8]), bitcast<f32>(light_cells[9]), bitcast<f32>(light_cells[10]));
+            let dims1 = vec3<i32>(i32(light_cells[12]), i32(light_cells[13]), i32(light_cells[14]));
+            let c1 = vec3<i32>(floor((world - origin1) / size1));
+            if (all(c1 >= vec3<i32>(0)) && all(c1 < dims1)) {
+                let at = light_cells[15] + u32(c1.x + dims1.x * (c1.y + dims1.y * c1.z));
+                s.start = light_cells[at];
+                s.end = light_cells[at + 1u];
+                s.listed = true;
+                s.cull = cull_base + 8u * (s.start - first);
+                return s;
+            }
+        }
+        let starts2 = light_cells[19];
+        if (starts2 > 0u) {
+            let origin2 = vec3<f32>(bitcast<f32>(light_cells[16]), bitcast<f32>(light_cells[17]), bitcast<f32>(light_cells[18]));
+            let inv2 = vec3<f32>(bitcast<f32>(light_cells[20]), bitcast<f32>(light_cells[21]), bitcast<f32>(light_cells[22]));
+            let dims2 = vec3<i32>(i32(light_cells[24]), i32(light_cells[25]), i32(light_cells[26]));
+            let c2 = vec3<i32>(floor((world - origin2) * inv2));
+            if (all(c2 >= vec3<i32>(0)) && all(c2 < dims2)) {
+                let at = starts2 + u32(c2.x + dims2.x * (c2.y + dims2.y * c2.z));
+                s.start = light_cells[at];
+                s.end = light_cells[at + 1u];
+                s.listed = true;
+                s.cull = cull_base + 8u * (s.start - first);
+                return s;
+            }
+        }
+        // Grid is active and `world` is outside every light's reach.
+        s.end = 0u;
+        s.listed = true;
     }
 //#endif
     return s;
@@ -582,10 +686,17 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     let px_ang = max(length(dpdx(dir)), length(dpdy(dir)));
     var c = sky_color_lod_k(dir, 0.0, sky_level(dir));
     if (under_water()) {
-        return vec4<f32>(scene_enc(fog_rgb()), 1.0);
+        let uw = fog_rgb();
+//#if PIXEL_PROBE
+        pixel_probe_push(in.pos, 5.0, 128u, 1.0, uw, 0.0, dir, 0.0, vec3<f32>(0.0), 1.0, vec3<f32>(0.0), 1.0, vec3<f32>(0.0), 1.0, vec3<f32>(0.0), 1.0, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), uw);
+//#endif
+        return vec4<f32>(scene_enc(uw), 1.0);
     }
     c += night_stars(dir, px_ang);
     c = add_sun_disc(c, dir);
+//#if PIXEL_PROBE
+    pixel_probe_push(in.pos, 5.0, 0u, 1.0, c, 0.0, dir, 0.0, vec3<f32>(0.0), 1.0, vec3<f32>(0.0), 1.0, vec3<f32>(0.0), 1.0, vec3<f32>(0.0), 0.0, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), c);
+//#endif
     return vec4<f32>(scene_enc(c), 1.0);
 }
 
@@ -1027,7 +1138,14 @@ fn brdf_ab(rough: f32, nv: f32) -> vec2<f32> {
 /// the skylight (HQ part FS).
 fn env_reflect(r: vec3<f32>, rough: f32, sky: f32, sharp: bool) -> vec3<f32> {
     let m = select(rough * ENV_SPEC_MIP_PER_ROUGHNESS, 0.0, sharp);
-    let tint = mix(g.sky_grad[1].rgb, g.sky_grad[0].rgb, clamp(r.y * ENV_REFLECT_UP_GAIN, 0.0, 1.0));
+    // When Atmosphere is active (`atmos_glare.w > 0.5`), `render.rs` already
+    // bakes `sky_grad` (`c0`/`c1`) into the prefiltered Atmosphere cubemap
+    // mips, so don't multiply by `tint` a second time.
+    let tint = select(
+        mix(g.sky_grad[1].rgb, g.sky_grad[0].rgb, clamp(r.y * ENV_REFLECT_UP_GAIN, 0.0, 1.0)),
+        vec3<f32>(1.0),
+        g.atmos_glare.w > 0.5,
+    );
     let outside = env_sky_lod(r, m) * tint;
 //#if STANDARD_BINDINGS
     let top_i = f32(textureNumLevels(indoor_tex)) - 1.0;
@@ -1671,9 +1789,15 @@ fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
     let lobe = low_lobe(in_world, n);
     let ll = low_light(in_world, n, lobe.x, lobe.y, use_shadow_map);
     var color = select(base * ll.light + ll.highlight, base * base * NEON_GLOW, kind > 0.5 && kind < 1.5);
+    var pp_fog = 0.0;
     if (g.fog.z > 0.5) {
-        color = mix(color, fog_rgb_at(in_world), fog_amount(length(in_world - g.cam_pos.xyz)));
+        pp_fog = fog_amount(length(in_world - g.cam_pos.xyz));
+        color = mix(color, fog_rgb_at(in_world), pp_fog);
     }
+//#if PIXEL_PROBE
+    let pp_flags = 2u | select(0u, 32u, kind > 0.5 && kind < 1.5) | select(0u, 64u, mode != 0u) | select(0u, 128u, pp_fog > 0.001) | select(0u, 256u, use_shadow_map);
+    pixel_probe_push(in.clip, 2.0, pp_flags, 1.0, base, 0.5, n, 0.04, g.low_ambient.rgb, lobe.x, g.low_outdoor.rgb * lobe.x, lobe.y, vec3<f32>(0.0), 1.0, vec3<f32>(0.0), pp_fog, ll.light, ll.highlight, vec3<f32>(0.0), vec3<f32>(0.0), color);
+//#endif
     return vec4<f32>(scene_enc(color), 1.0);
 }
 
@@ -1712,9 +1836,15 @@ fn shade_decal_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
     let lobe = low_lobe(pd.world, n);
     let ll = low_light(pd.world, n, lobe.x, lobe.y, use_shadow_map);
     var color = base * ll.light + ll.highlight;
+    var pp_fog = 0.0;
     if (g.fog.z > 0.5) {
-        color = mix(color, fog_rgb_at(pd.world), fog_amount(length(pd.world - g.cam_pos.xyz)));
+        pp_fog = fog_amount(length(pd.world - g.cam_pos.xyz));
+        color = mix(color, fog_rgb_at(pd.world), pp_fog);
     }
+//#if PIXEL_PROBE
+    let pp_flags = 2u | 64u | select(0u, 128u, pp_fog > 0.001) | select(0u, 256u, use_shadow_map) | select(0u, 512u, alpha < 0.999);
+    pixel_probe_push(in.clip, 3.0, pp_flags, alpha, base, 0.5, n, 0.04, g.low_ambient.rgb, lobe.x, g.low_outdoor.rgb * lobe.x, lobe.y, vec3<f32>(0.0), 1.0, vec3<f32>(0.0), pp_fog, ll.light, ll.highlight, vec3<f32>(0.0), vec3<f32>(0.0), color);
+//#endif
     return see_out(color, alpha, alpha);
 }
 
@@ -2088,6 +2218,24 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         return see_out(lit * base, alpha, alpha);
     }
     var c: vec3<f32>;
+//#if PIXEL_PROBE
+    var pp_flags: u32 = select(0u, 64u, mode != 0u) | select(0u, 512u, alpha < 0.999);
+    var pp_albedo = base;
+    var pp_rough = 0.5;
+    var pp_f0 = 0.04;
+    var pp_ambient = vec3<f32>(0.0);
+    var pp_sv = 1.0;
+    var pp_outdoor = vec3<f32>(0.0);
+    var pp_lgy = 1.0;
+    var pp_env_diff = vec3<f32>(0.0);
+    var pp_shadow = 1.0;
+    var pp_env_spec = vec3<f32>(0.0);
+    var pp_sun_diff = vec3<f32>(0.0);
+    var pp_sun_spec = vec3<f32>(0.0);
+    var pp_local_diff = vec3<f32>(0.0);
+    var pp_local_spec = vec3<f32>(0.0);
+    var pp_fog = 0.0;
+//#endif
     if (SPEC_SPECIAL_KINDS && kind > 4.5 && kind < 5.5) {
         // Terrain water (round 21, Studio's SmoothWater FS LQ): WaterColor
         // lit by ambient and the shadowed sun (no N·L), mixed with the sky's
@@ -2122,6 +2270,9 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         // Neon glows at its own colour, unlit (and blooms). See-through
         // Neon blends the same radiance (neon_over_scene below).
         c = base * base * NEON_GLOW;
+//#if PIXEL_PROBE
+        pp_flags |= 32u | 1024u;
+//#endif
     } else if (spec_pred(2u, g.perf.x < 1.5) && kind < 2.5) {
         // Performance > Shading detail "Medium": the same diffuse light as
         // High (sun shadow, sky light grid, ambient), without the
@@ -2133,12 +2284,26 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         let lg = light_grid_channels(in_world, geo_n);
         let sv = lg.x;
         let shadow = select(1.0, sun_visibility_with_voxel(in_world, in_world, lg.y) * sun_cover(), ndl > 0.0);
-        c = base * (g.ambient.rgb + g.outdoor.rgb * sv * sky_gain()
-            + select(vec3<f32>(0.0), env_cube(n, sv), spec_pred(32u, g.env_spec.z > 0.5))
-            + g.sun_color.rgb * g.sun_dir.w * ndl * shadow * sun_cover());
+        let med_env = select(vec3<f32>(0.0), env_cube(n, sv), spec_pred(32u, g.env_spec.z > 0.5));
+        let med_sun = g.sun_color.rgb * g.sun_dir.w * ndl * shadow * sun_cover();
+        let med_out = g.outdoor.rgb * sv * sky_gain();
+        var med_loc = vec3<f32>(0.0);
+        c = base * (g.ambient.rgb + med_out + med_env + med_sun);
         if (spec_pred(4u, g.perf.w > 0.5)) {
-            c += base * local_grid_light(in_world, geo_n);
+            med_loc = local_grid_light(in_world, geo_n);
+            c += base * med_loc;
         }
+//#if PIXEL_PROBE
+        pp_flags |= 2u | select(0u, 256u, g.bloom.z > 0.5);
+        pp_ambient = g.ambient.rgb;
+        pp_sv = sv;
+        pp_outdoor = med_out;
+        pp_lgy = lg.y;
+        pp_env_diff = med_env;
+        pp_shadow = shadow;
+        pp_sun_diff = med_sun;
+        pp_local_diff = med_loc;
+//#endif
     } else {
         let l = normalize(g.sun_dir.xyz);
         let ndl = max(dot(n, l), 0.0);
@@ -2233,9 +2398,34 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             albedo = mix(base, env_reflect(reflect(-v, n), rough, 1.0, true), refl);
         }
         c = light * albedo;
+        var env_spec_term = vec3<f32>(0.0);
         if (!is_glass) {
-            c += env_reflect(reflect(-v, n), rough, sv, reflective) * fe * sS + sun_spec;
-        } else {
+            env_spec_term = env_reflect(reflect(-v, n), rough, sv, reflective) * fe * sS;
+            c += env_spec_term + sun_spec;
+        }
+//#if PIXEL_PROBE
+        pp_flags |= 1u
+            | select(0u, 2u, material_lq)
+            | select(0u, 4u, voxel_sun)
+            | select(0u, 8u, reflective)
+            | select(0u, 16u, is_glass)
+            | select(0u, 256u, g.bloom.z > 0.5);
+        pp_albedo = albedo;
+        pp_rough = rough;
+        pp_f0 = (f0.r + f0.g + f0.b) / 3.0;
+        pp_ambient = g.ambient.rgb;
+        pp_sv = sv;
+        pp_outdoor = g.outdoor.rgb * sv * sky_gain();
+        pp_lgy = lg.y;
+        pp_env_diff = select((kd - fe * sS * kd) * env_cube(n, sv), vec3<f32>(0.0), material_lq);
+        pp_shadow = shadow;
+        pp_env_spec = env_spec_term;
+        pp_sun_diff = (kd - fs * sS * kd) * sun_light + g.lamp1.rgb * kd * back;
+        pp_sun_spec = sun_spec - local.specular;
+        pp_local_diff = local.diffuse;
+        pp_local_spec = local.specular;
+//#endif
+        if (is_glass) {
             // GlassFS.3: premultiplied base plus tinted outdoor reflection
             // at grazing angles. Environment BRDF and sun are additive;
             // Reflectance mixes the base with that same tinted reflection.
@@ -2294,7 +2484,15 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         let f = fog_amount(d);
         visibility = 1.0 - f;
         c = mix(c, fog_rgb_at(in_world), f);
+//#if PIXEL_PROBE
+        pp_fog = f;
+        if (f > 0.001) { pp_flags |= 128u; }
+//#endif
     }
+//#if PIXEL_PROBE
+    if (any(material_emission > vec3<f32>(0.0))) { pp_flags |= 1024u; }
+    pixel_probe_push(in.clip, 1.0, pp_flags, alpha, pp_albedo, pp_rough, n, pp_f0, pp_ambient, pp_sv, pp_outdoor, pp_lgy, pp_env_diff, pp_shadow, pp_env_spec, pp_fog, pp_sun_diff, pp_sun_spec, pp_local_diff, pp_local_spec, c);
+//#endif
     if (see_through_neon) {
         // DefaultUnifiedNeonFS transparent variant (#460): _1033 = vis * alpha.
         let a = visibility * alpha;
@@ -2511,9 +2709,15 @@ fn fs_water(in: PartOut) -> @location(0) vec4<f32> {
         let spec_fade = clamp(1.0 - view_d * wp.view.z, 0.0, 1.0);
         c += fr * dterm * clamp(dot(nm, l) * shadow, 0.0, 1.0) * g.sun_color.rgb * g.sun_dir.w * spec_fade * sun_cover();
     }
+    var pp_w_fog = 0.0;
     if (g.fog.z > 0.5) {
-        c = mix(c, fog_rgb_at(in_world), fog_amount(water_d));
+        pp_w_fog = fog_amount(water_d);
+        c = mix(c, fog_rgb_at(in_world), pp_w_fog);
     }
+//#if PIXEL_PROBE
+    let pp_w_flags = 1u | 8u | select(0u, 128u, pp_w_fog > 0.001) | select(0u, 256u, g.bloom.z > 0.5);
+    pixel_probe_push(in.clip, 6.0, pp_w_flags, 1.0, pd.color.rgb, 0.1, nm, 0.02, g.ambient.rgb, water_sky, g.outdoor.rgb * water_sky * sky_gain(), lg.y, env_cube(nm, water_sky), shadow, vec3<f32>(0.0), pp_w_fog, g.sun_color.rgb * g.sun_dir.w * shadow * WATER_SUN, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), c);
+//#endif
     return vec4<f32>(scene_enc(c), 1.0);
 }
 
@@ -2739,9 +2943,14 @@ fn fs_grass(in: GrassOut) -> @location(0) vec4<f32> {
         let light = g.low_ambient.rgb + g.low_outdoor.rgb * grid.x * sky_gain()
             + local_grid_light(in.world, grid_n) + in.grass_direct * shadow * sun_cover();
         var c = albedo * albedo * light;
+        var pp_g_fog = 0.0;
         if (g.fog.z > 0.5) {
-            c = mix(c, fog_rgb_at(in.world), fog_amount(length(in.world - g.cam_pos.xyz)));
+            pp_g_fog = fog_amount(length(in.world - g.cam_pos.xyz));
+            c = mix(c, fog_rgb_at(in.world), pp_g_fog);
         }
+//#if PIXEL_PROBE
+        pixel_probe_push(in.clip, 7.0, 2u | select(0u, 128u, pp_g_fog > 0.001), 1.0, albedo * albedo, 0.8, grid_n, 0.04, g.low_ambient.rgb, grid.x, g.low_outdoor.rgb * grid.x * sky_gain(), grid.y, vec3<f32>(0.0), shadow, vec3<f32>(0.0), pp_g_fog, in.grass_direct * shadow * sun_cover(), vec3<f32>(0.0), local_grid_light(in.world, grid_n), vec3<f32>(0.0), c);
+//#endif
         return vec4<f32>(scene_enc(c), 1.0);
     }
     // SHQ grass variants 3/7: single light_grid + single sun_shadow, no terrain
@@ -2764,9 +2973,14 @@ fn fs_grass(in: GrassOut) -> @location(0) vec4<f32> {
         let highlight = pow(clamp(in.grass_view.y, 0.0, 1.0), 12.0) * in.grass_view.w;
         grass_c += (albedo * albedo * transmission + vec3<f32>(highlight * sun_cover())) * g.sun_color.rgb * g.sun_dir.w * grass_shadow;
     }
+    var pp_g_fog = 0.0;
     if (g.fog.z > 0.5) {
-        grass_c = mix(grass_c, fog_rgb_at(in.world), fog_amount(length(in.world - g.cam_pos.xyz)));
+        pp_g_fog = fog_amount(length(in.world - g.cam_pos.xyz));
+        grass_c = mix(grass_c, fog_rgb_at(in.world), pp_g_fog);
     }
+//#if PIXEL_PROBE
+    pixel_probe_push(in.clip, 7.0, 1u | select(0u, 128u, pp_g_fog > 0.001) | select(0u, 256u, g.bloom.z > 0.5), 1.0, albedo * albedo, 0.8, in.normal, 0.04, grass_ambient, sv, grass_outdoor * sv, lg.y, vec3<f32>(0.0), grass_shadow, vec3<f32>(0.0), pp_g_fog, in.grass_direct * grass_shadow, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), grass_c);
+//#endif
     return vec4<f32>(scene_enc(grass_c), 1.0);
 }
 
@@ -2990,7 +3204,8 @@ fn terrain_shade(in: TerrainOut) -> vec4<f32> {
     if (g.sun_color.w > 0.5) {
         light += g.lamp1.rgb * max(-dot(n, l), 0.0);
     }
-    light += local_lights(in_world, select(n, n0, g.sun_color.w > 0.5));
+    let terrain_local = local_lights(in_world, select(n, n0, g.sun_color.w > 0.5));
+    light += terrain_local;
     var c = base * light;
     // Sun highlight: GGX (a = roughness⁴), and the prefiltered environment
     // along the reflection at mip roughness × 5.
@@ -3000,13 +3215,20 @@ fn terrain_shade(in: TerrainOut) -> vec4<f32> {
     let spec = fr * (a2 + a2 * a2) / (dd * dd * (vh * 3.0 + 0.5) * (nh * 0.75 + 0.25));
     let cover = sun_cover();
     let spec_cover = cover * select(cover, 1.0, g.sun_color.w > 0.5);
-    c += g.sun_color.rgb * g.sun_dir.w * spec * ndl * shadow * fade * spec_cover;
-    c += env_reflect(reflect(-v, n), rough, sv, false) * fe * sS;
+    let terrain_sun_spec = g.sun_color.rgb * g.sun_dir.w * spec * ndl * shadow * fade * spec_cover;
+    let terrain_env_spec = env_reflect(reflect(-v, n), rough, sv, false) * fe * sS;
+    c += terrain_sun_spec;
+    c += terrain_env_spec;
+    var pp_t_fog = 0.0;
     if (g.fog.z > 0.5) {
         let d = length(in_world - g.cam_pos.xyz);
-        let f = fog_amount(d);
-        c = mix(c, fog_rgb_at(in_world), f);
+        pp_t_fog = fog_amount(d);
+        c = mix(c, fog_rgb_at(in_world), pp_t_fog);
     }
+//#if PIXEL_PROBE
+    let pp_t_flags = 1u | 64u | select(0u, 128u, pp_t_fog > 0.001) | select(0u, 256u, g.bloom.z > 0.5);
+    pixel_probe_push(in.clip, 4.0, pp_t_flags, 1.0, base, rough, n, (f0.r + f0.g + f0.b) / 3.0, g.ambient.rgb, sv, g.outdoor.rgb * sv * sky_gain(), lg.y, sky_diffuse * (1.0 - metal), shadow, terrain_env_spec, pp_t_fog, sun_diffuse * (1.0 - metal), terrain_sun_spec, terrain_local, vec3<f32>(0.0), c);
+//#endif
     if (g.sky_rot.z > 3.5) {
         // RUSTUDIO_SHADE_DEBUG=skylight: the sky a point sees.
         c = vec3<f32>(sv);

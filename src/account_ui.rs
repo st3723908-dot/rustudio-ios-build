@@ -138,6 +138,7 @@ impl Editor {
         enum Do {
             Switch(u64),
             Remove(u64),
+            RefreshAvatar,
             SignOut,
             Retry,
             BrowserSignIn,
@@ -301,7 +302,7 @@ impl Editor {
                                                 }
                                                 if ui
                                                     .add(
-                                                        egui::Button::new(RichText::new("Open Roblox ↗").size(12.0).color(egui::Color32::WHITE))
+                                                        egui::Button::new(RichText::new("Open Roblox ↗").size(12.0).color(theme::text_on(theme::accent())))
                                                             .fill(theme::accent())
                                                             .min_size(egui::vec2(118.0, 28.0)),
                                                     )
@@ -371,7 +372,7 @@ impl Editor {
                     go |= ui
                         .add_enabled(
                             ready,
-                            egui::Button::new(RichText::new(label).color(egui::Color32::WHITE))
+                            egui::Button::new(RichText::new(label).color(theme::text_on(theme::accent())))
                                 .fill(theme::accent())
                                 .min_size(egui::vec2(76.0, 26.0)),
                         )
@@ -415,7 +416,7 @@ impl Editor {
                     let mut on_x = false;
                     if a.confirm_remove == Some(x.id) {
                         let rr = egui::Rect::from_min_max(egui::pos2(r.max.x - 92.0, r.center().y - 12.0), egui::pos2(r.max.x - 14.0, r.center().y + 12.0));
-                        let b = ui.put(rr, egui::Button::new(RichText::new("Remove").size(12.0).color(egui::Color32::WHITE)).fill(theme::error().gamma_multiply(0.8)));
+                        let b = ui.put(rr, egui::Button::new(RichText::new("Remove").size(12.0).color(theme::text_on(theme::error().gamma_multiply(0.8)))).fill(theme::error().gamma_multiply(0.8)));
                         if b.clicked() {
                             todo = Some(Do::Remove(x.id));
                         }
@@ -454,6 +455,11 @@ impl Editor {
             divider(ui);
             ui.add_space(6.0);
             if signed {
+                let refreshing = a.avatar_loading();
+                let refresh_label = if refreshing { "Refreshing avatar…" } else { "Refresh Avatar" };
+                if pop_row(ui, "refresh", refresh_label, !refreshing && !a.busy()).clicked() {
+                    todo = Some(Do::RefreshAvatar);
+                }
                 if pop_row(ui, "logout", "Sign out", !a.busy()).clicked() {
                     todo = Some(Do::SignOut);
                 }
@@ -493,6 +499,7 @@ impl Editor {
                 a.confirm_remove = None;
                 a.remove_account(id);
             }
+            Some(Do::RefreshAvatar) => a.force_refresh_avatar(),
             Some(Do::SignOut) => a.sign_out(),
             Some(Do::Retry) => a.sign_in(),
             Some(Do::BrowserSignIn) => a.browser_sign_in(),

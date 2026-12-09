@@ -74,6 +74,8 @@ const HAS_EFFECT: &[(&str, &str)] = &[
     ("Studio", "PluginsDir"),
     ("Studio", "ReloadLocalPluginsOnChange"),
     ("Studio", "Theme"),
+    ("Studio", "Auto-Recovery Enabled"),
+    ("Studio", "Auto-Recovery Interval (Minutes)"),
     ("Studio", "Clear Output On Start"),
     ("Studio", "Output Font"),
     ("Studio", "Maximum Output Lines"),
@@ -437,6 +439,19 @@ pub fn studio(prop: &str, or: f64) -> f64 {
     num("Studio", prop, or)
 }
 
+/// Studio Settings > Auto-Recovery > Auto-Recovery Enabled.
+pub fn auto_recovery_enabled() -> bool {
+    flag("Studio", "Auto-Recovery Enabled", true)
+}
+
+/// Studio Settings > Auto-Recovery > Auto-Recovery Interval (Minutes),
+/// clamped to 1..=1440 minutes (default 5).
+pub fn auto_recovery_interval_minutes() -> u32 {
+    studio("Auto-Recovery Interval (Minutes)", 5.0)
+        .round()
+        .clamp(1.0, 1440.0) as u32
+}
+
 /// Studio Settings > Camera > Camera Speed: fly studs/s (mech::FLY_SPEED at 1.5).
 pub fn fly_speed() -> f32 {
     rustudio_core::mech::FLY_BASE_STEP * studio("Camera Speed", rustudio_core::mech::CAMERA_SPEED as f64) as f32 * rustudio_core::mech::FLY_TICK_HZ
@@ -625,16 +640,42 @@ mod c {
     #[inline] pub fn search() -> Color32 { theme::panel_alt() }
     #[inline] pub fn row() -> Color32 { theme::panel_dark() }
     #[inline] pub fn row_hover() -> Color32 { theme::hover_bg() }
+    #[inline] pub fn row_disabled() -> Color32 {
+        if theme::is_dark() {
+            theme::panel().lerp_to_gamma(theme::panel_dark(), 0.35)
+        } else {
+            theme::faint_bg()
+        }
+    }
+    #[inline] pub fn row_disabled_hover() -> Color32 {
+        if theme::is_dark() {
+            theme::panel().lerp_to_gamma(theme::panel_dark(), 0.55)
+        } else {
+            theme::bg()
+        }
+    }
+    #[inline] pub fn col_divider() -> Color32 {
+        if theme::is_dark() { theme::panel() } else { theme::divider() }
+    }
+    #[inline] pub fn divider() -> Color32 { theme::divider() }
     #[inline] pub fn button() -> Color32 { theme::panel_alt() }
+    #[inline] pub fn button_hover() -> Color32 { theme::active_tab() }
     #[inline] pub fn text() -> Color32 { theme::text() }
     #[inline] pub fn text_dim() -> Color32 { theme::text_dim() }
     #[inline] pub fn check_on() -> Color32 {
         if theme::is_dark() { theme::text() } else { theme::accent() }
     }
-    #[inline] pub fn check_off() -> Color32 { theme::panel_alt() }
+    #[inline] pub fn check_off() -> Color32 {
+        if theme::is_dark() { theme::panel_alt() } else { theme::panel() }
+    }
     #[inline] pub fn check_mark() -> Color32 {
         if theme::is_dark() { theme::panel_dark() } else { theme::selection_text() }
     }
+    #[inline] pub fn warn() -> Color32 { theme::warn() }
+    #[cfg(target_arch = "wasm32")]
+    #[inline] pub fn select() -> Color32 { theme::select() }
+    #[cfg(target_arch = "wasm32")]
+    #[inline] pub fn success() -> Color32 { theme::success() }
 }
 
 const ROW_H: f32 = 22.0;
@@ -806,7 +847,7 @@ impl Dialog {
             let gap = if i == RUSTUDIO_PAGE && n > 0 { 9.0 } else { 0.0 };
             let r = Rect::from_min_size(Pos2::new(list.min.x, list.min.y + n as f32 * LIST_ROW_H + gap), Vec2::new(list_w, LIST_ROW_H));
             if gap > 0.0 {
-                p.hline(list.min.x + 4.0..=list.max.x - 4.0, r.min.y - gap / 2.0, egui::Stroke::new(1.0, c::text_dim().gamma_multiply(0.6)));
+                p.hline(list.min.x + 4.0..=list.max.x - 4.0, r.min.y - gap / 2.0, egui::Stroke::new(1.0, c::divider()));
             }
             let resp = ui.interact(r, egui::Id::new(("studio_settings_page", i)), Sense::click());
             self.hits.push((Hit::Page(i), r));
@@ -838,8 +879,14 @@ impl Dialog {
         let font = FontId::proportional(FONT);
         let button = |ui: &mut egui::Ui, r: Rect, id: &str, text: &str| {
             let resp = ui.interact(r, egui::Id::new(id), Sense::click());
-            let fill = if resp.hovered() { c::list_hover().gamma_multiply(1.2) } else { c::button() };
-            ui.painter().rect_filled(r, 0.0, fill);
+            let fill = if resp.hovered() { c::button_hover() } else { c::button() };
+            ui.painter().rect(
+                r,
+                2.0,
+                fill,
+                egui::Stroke::new(1.0, c::divider()),
+                egui::StrokeKind::Inside,
+            );
             ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, text, font.clone(), c::text());
             resp.clicked()
         };
@@ -894,7 +941,7 @@ impl Dialog {
             .iter()
             .map(|&i| ui.fonts_mut(|f| f.layout_no_wrap(DEFS[i].label.to_string(), font.clone(), c::text()).size().x))
             .fold(0.0f32, f32::max);
-        let col = 22.0 + label_w + 8.0;
+        let col = (22.0 + label_w + 8.0).min((w * 0.55).max(120.0));
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         let mut cat = "";
         for &i in &rows {
@@ -920,30 +967,45 @@ impl Dialog {
     }
 
     fn row(&mut self, ui: &mut egui::Ui, i: usize, w: f32, col: f32) {
-        let top = ui.cursor().min;
         self.row_inner(ui, i, w, col);
-        if !has_effect(&DEFS[i]) {
-            // Greyed: stored and readable from settings() in Luau, but nothing
-            // in rustudio acts on it yet.
-            let r = Rect::from_min_size(top, Vec2::new(w, ROW_H - 1.0));
-            ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(110));
-            ui.interact(r, egui::Id::new(("studio_settings_noeffect", i)), Sense::hover())
-                .on_hover_text("No effect in rustudio yet (scripts can still read it through settings())");
-        }
     }
 
     fn row_inner(&mut self, ui: &mut egui::Ui, i: usize, w: f32, col: f32) {
+        const NO_EFFECT_TIP: &str = "No effect in rustudio yet (scripts can still read it through settings())";
         let d = &DEFS[i];
+        let no_effect = !has_effect(d);
         let (r, resp) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::click());
         let inner = Rect::from_min_max(r.min, Pos2::new(r.max.x, r.max.y - 1.0));
         let p = ui.painter().clone();
-        p.rect_filled(inner, 0.0, if resp.hovered() { c::row_hover() } else { c::row() });
+        let row_bg = if no_effect {
+            if resp.hovered() { c::row_disabled_hover() } else { c::row_disabled() }
+        } else if resp.hovered() {
+            c::row_hover()
+        } else {
+            c::row()
+        };
+        p.rect_filled(inner, 0.0, row_bg);
+        if !rustudio_engine::theme::is_dark() {
+            p.hline(inner.x_range(), inner.max.y, egui::Stroke::new(1.0, c::col_divider().gamma_multiply(0.55)));
+        }
         // The column divider.
-        p.vline(r.min.x + col - 4.0, inner.y_range(), egui::Stroke::new(1.0, c::bg()));
+        p.vline(r.min.x + col - 4.0, inner.y_range(), egui::Stroke::new(1.0, c::col_divider()));
         let ro = matches!(d.kind, Kind::ReadOnly);
-        let tc = if ro { c::text_dim() } else { c::text() };
+        let dim = ro || no_effect;
+        let tc = if dim { c::text_dim() } else { c::text() };
         let font = FontId::proportional(FONT);
-        p.text(Pos2::new(r.min.x + 22.0, r.center().y), egui::Align2::LEFT_CENTER, d.label, font.clone(), tc);
+        let label_rect = Rect::from_min_max(
+            Pos2::new(r.min.x + 22.0, inner.min.y),
+            Pos2::new((r.min.x + col - 6.0).max(r.min.x + 22.0), inner.max.y),
+        );
+        let label_elided = paint_elided_text(ui, &p, label_rect, d.label, &font, tc);
+        if label_elided && no_effect {
+            resp.on_hover_text(format!("{}\n\n{NO_EFFECT_TIP}", d.label));
+        } else if label_elided {
+            resp.on_hover_text(d.label);
+        } else if no_effect {
+            resp.on_hover_text(NO_EFFECT_TIP);
+        }
         let v = store().read().unwrap().vals[i].clone();
         let vx = r.min.x + col;
         let vr = Rect::from_min_max(Pos2::new(vx, inner.min.y), inner.max);
@@ -957,21 +1019,27 @@ impl Dialog {
         if ui.clip_rect().intersects(vr) {
             self.hits.push((Hit::Value(i), vr.intersect(ui.clip_rect())));
         }
+        let mut value_tip: Option<String> = None;
         match (d.kind, &v) {
             (Kind::Bool, Val::Bool(b)) => {
                 let br = Rect::from_center_size(Pos2::new(vx + 10.0, r.center().y), Vec2::splat(15.0));
                 if *b {
-                    p.rect_filled(br, 2.0, c::check_on());
+                    let on_fill = if dim { c::text_dim() } else { c::check_on() };
+                    p.rect_filled(br, 2.0, on_fill);
                     rustudio_engine::ti::paint(&p, br.shrink(1.0), "check", c::check_mark());
                 } else {
-                    p.rect_filled(br, 2.0, c::check_off());
+                    p.rect(br, 2.0, c::check_off(), egui::Stroke::new(1.0, c::divider()), egui::StrokeKind::Inside);
                 }
                 if vresp.clicked() {
                     set(d.class, d.prop, Val::Bool(!b));
                 }
             }
             (Kind::Enum(_, items), Val::Enum(e)) => {
-                p.text(Pos2::new(vx + 3.0, r.center().y), egui::Align2::LEFT_CENTER, shown(d, &v), font.clone(), tc);
+                let full_val = shown(d, &v);
+                let text_rect = Rect::from_min_max(Pos2::new(vx + 3.0, inner.min.y), Pos2::new(inner.max.x - 2.0, inner.max.y));
+                if paint_elided_text(ui, &p, text_rect, &full_val, &font, tc) {
+                    value_tip = Some(full_val);
+                }
                 let id = egui::Id::new(("studio_settings_enum", i));
                 if vresp.clicked() {
                     egui::Popup::open_id(ui.ctx(), id);
@@ -1005,14 +1073,18 @@ impl Dialog {
                 }
             }
             (Kind::ReadOnly, _) => {
-                p.text(Pos2::new(vx + 3.0, r.center().y), egui::Align2::LEFT_CENTER, shown(d, &v), font.clone(), c::text_dim());
+                let full_val = shown(d, &v);
+                let text_rect = Rect::from_min_max(Pos2::new(vx + 3.0, inner.min.y), Pos2::new(inner.max.x - 2.0, inner.max.y));
+                if paint_elided_text(ui, &p, text_rect, &full_val, &font, c::text_dim()) {
+                    value_tip = Some(full_val);
+                }
             }
             _ => {
                 // Typed values: the text, or a line edit while editing.
                 let mut tx = vx + 3.0;
                 if let Val::Color(cv) = &v {
                     let sw = Rect::from_center_size(Pos2::new(vx + 8.0, r.center().y), Vec2::splat(10.0));
-                    p.rect_filled(sw, 0.0, color32(*cv));
+                    p.rect(sw, 1.0, color32(*cv), egui::Stroke::new(1.0, c::divider()), egui::StrokeKind::Outside);
                     tx = vx + 19.0;
                 }
                 let editing = self.editing.as_ref().is_some_and(|(e, _)| *e == i);
@@ -1040,7 +1112,12 @@ impl Dialog {
                         self.editing = Some((i, text));
                     }
                 } else {
-                    p.text(Pos2::new(tx, r.center().y), egui::Align2::LEFT_CENTER, shown(d, &v), font.clone(), tc);
+                    let full_val = shown(d, &v);
+                    let text_rect = Rect::from_min_max(Pos2::new(tx, inner.min.y), Pos2::new(inner.max.x - 2.0, inner.max.y));
+                    let elided = paint_elided_text(ui, &p, text_rect, &full_val, &font, tc);
+                    if elided || matches!(d.kind, Kind::Dir) {
+                        value_tip = Some(full_val);
+                    }
                     if vresp.clicked() {
                         let start = match &v {
                             Val::Num(_) | Val::Color(_) | Val::Font(..) => shown(d, &v),
@@ -1051,6 +1128,18 @@ impl Dialog {
                     }
                 }
             }
+        }
+        match (value_tip, no_effect) {
+            (Some(val), true) if !val.is_empty() => {
+                vresp.on_hover_text(format!("{val}\n\n{NO_EFFECT_TIP}"));
+            }
+            (Some(val), false) if !val.is_empty() => {
+                vresp.on_hover_text(val);
+            }
+            (_, true) => {
+                vresp.on_hover_text(NO_EFFECT_TIP);
+            }
+            _ => {}
         }
     }
 }
@@ -1072,7 +1161,7 @@ impl Dialog {
             .iter()
             .map(|&i| ui.fonts_mut(|f| f.layout_no_wrap(OPTS[i].label.to_string(), font.clone(), c::text()).size().x))
             .fold(0.0f32, f32::max);
-        let col = 22.0 + label_w + 8.0;
+        let col = (22.0 + label_w + 8.0).min((w * 0.55).max(120.0));
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         let mut cat = "";
         for &i in &rows {
@@ -1146,9 +1235,19 @@ impl Dialog {
             let (r, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
             let inner = Rect::from_min_max(r.min, Pos2::new(r.max.x, r.max.y - 1.0));
             let p = ui.painter().clone();
-            p.rect_filled(inner, 0.0, if resp.hovered() { c::row_hover() } else { c::row() });
+            let row_bg = if disabled {
+                if resp.hovered() { c::row_disabled_hover() } else { c::row_disabled() }
+            } else if resp.hovered() {
+                c::row_hover()
+            } else {
+                c::row()
+            };
+            p.rect_filled(inner, 0.0, row_bg);
+            if !rustudio_engine::theme::is_dark() {
+                p.hline(inner.x_range(), inner.max.y, egui::Stroke::new(1.0, c::col_divider().gamma_multiply(0.55)));
+            }
             let top = Rect::from_min_size(r.min, Vec2::new(w, ROW_H));
-            p.vline(r.min.x + col - 4.0, top.y_range(), egui::Stroke::new(1.0, c::bg()));
+            p.vline(r.min.x + col - 4.0, top.y_range(), egui::Stroke::new(1.0, c::col_divider()));
             let dim = disabled;
             let tc = if dim { c::text_dim() } else { c::text() };
             let label = p.text(Pos2::new(r.min.x + 22.0, top.center().y), egui::Align2::LEFT_CENTER, o.label, font.clone(), tc);
@@ -1158,7 +1257,7 @@ impl Dialog {
                     egui::Align2::LEFT_CENTER,
                     "Restart",
                     font.clone(),
-                    egui::Color32::from_rgb(245, 166, 35),
+                    c::warn(),
                 );
             }
             p.galley(Pos2::new(r.min.x + 22.0, top.max.y + 1.0), galley, c::text_dim());
@@ -1185,7 +1284,7 @@ impl Dialog {
                         p.rect_filled(br, 2.0, on);
                         rustudio_engine::ti::paint(&p, br.shrink(1.0), "check", c::check_mark());
                     } else {
-                        p.rect_filled(br, 2.0, c::check_off());
+                        p.rect(br, 2.0, c::check_off(), egui::Stroke::new(1.0, c::divider()), egui::StrokeKind::Inside);
                     }
                     if vresp.clicked() {
                         if o.key == "debug_logging" {
@@ -1311,7 +1410,10 @@ impl Dialog {
                 }
                 (OptKind::Choice(items), Shown::Choice(sel)) => {
                     let text = items.get(sel).map(|x| x.1).unwrap_or("");
-                    p.text(Pos2::new(vx + 3.0, top.center().y), egui::Align2::LEFT_CENTER, text, font.clone(), tc);
+                    let text_rect = Rect::from_min_max(Pos2::new(vx + 3.0, top.min.y), Pos2::new(top.max.x - 2.0, top.max.y));
+                    if paint_elided_text(ui, &p, text_rect, text, &font, tc) {
+                        vresp.clone().on_hover_text(text);
+                    }
                     let id = egui::Id::new(("rustudio_option_choice", i));
                     if vresp.clicked() {
                         egui::Popup::open_id(ui.ctx(), id);
@@ -1349,11 +1451,14 @@ impl Dialog {
                         .find(|(id, _, _)| *id == current_id)
                         .map(|(_, name, app)| format!("{name} ({})", app.label()))
                         .unwrap_or_else(|| current_id.clone());
-                    p.text(Pos2::new(vx + 3.0, top.center().y), egui::Align2::LEFT_CENTER, label, font.clone(), tc);
                     let arrow = Rect::from_min_max(
                         Pos2::new(top.max.x - 20.0, top.min.y + 1.0),
                         Pos2::new(top.max.x - 2.0, top.max.y - 2.0),
                     );
+                    let text_rect = Rect::from_min_max(Pos2::new(vx + 3.0, top.min.y), Pos2::new(arrow.min.x - 2.0, top.max.y));
+                    if paint_elided_text(ui, &p, text_rect, &label, &font, tc) {
+                        vresp.clone().on_hover_text(&label);
+                    }
                     rustudio_engine::ti::paint(
                         &p,
                         arrow.shrink(3.0),
@@ -1418,11 +1523,14 @@ impl Dialog {
                         .find(|(id, _)| *id == current_id)
                         .map(|(_, name)| name.clone())
                         .unwrap_or_else(|| current_id.clone());
-                    p.text(Pos2::new(vx + 3.0, top.center().y), egui::Align2::LEFT_CENTER, label, font.clone(), tc);
                     let arrow = Rect::from_min_max(
                         Pos2::new(top.max.x - 20.0, top.min.y + 1.0),
                         Pos2::new(top.max.x - 2.0, top.max.y - 2.0),
                     );
+                    let text_rect = Rect::from_min_max(Pos2::new(vx + 3.0, top.min.y), Pos2::new(arrow.min.x - 2.0, top.max.y));
+                    if paint_elided_text(ui, &p, text_rect, &label, &font, tc) {
+                        vresp.clone().on_hover_text(&label);
+                    }
                     rustudio_engine::ti::paint(
                         &p,
                         arrow.shrink(3.0),
@@ -1501,8 +1609,12 @@ impl Dialog {
                             self.editing = Some((ei, text));
                         }
                     } else {
-                        let (t, col) = if path.is_empty() { ("(off)".to_string(), c::text_dim()) } else { (path.clone(), tc) };
-                        p.text(Pos2::new(vx + 3.0, top.center().y), egui::Align2::LEFT_CENTER, t, font.clone(), col);
+                        let (t, col_c) = if path.is_empty() { ("(off)".to_string(), c::text_dim()) } else { (path.clone(), tc) };
+                        let text_rect = Rect::from_min_max(Pos2::new(vx + 3.0, top.min.y), Pos2::new(top.max.x - 2.0, top.max.y));
+                        let elided = paint_elided_text(ui, &p, text_rect, &t, &font, col_c);
+                        if !path.is_empty() && elided {
+                            vresp.clone().on_hover_text(&path);
+                        }
                         if vresp.clicked() {
                             self.editing = Some((ei, path));
                         }
@@ -1588,7 +1700,7 @@ impl Dialog {
                             egui::RichText::new(&sid)
                                 .monospace()
                                 .size(FONT)
-                                .color(Color32::from_rgb(110, 190, 255)),
+                                .color(c::select()),
                         );
                         if ui.small_button("Copy ID").clicked() {
                             copy_id = Some(sid.clone());
@@ -1619,7 +1731,7 @@ impl Dialog {
                     ui.label(
                         egui::RichText::new(msg)
                             .size(DESC_FONT)
-                            .color(Color32::from_rgb(130, 220, 155)),
+                            .color(c::success()),
                     );
                 }
             });
@@ -1671,6 +1783,61 @@ impl Dialog {
     }
 }
 
+/// Truncates `text` with a trailing `…` so its rendered width fits within `max_w`.
+/// Returns `(display_text, was_elided)`.
+fn elide_text(ui: &egui::Ui, text: &str, font: &FontId, color: Color32, max_w: f32) -> (String, bool) {
+    if text.is_empty() || max_w <= 0.0 {
+        return (String::new(), !text.is_empty());
+    }
+    let full_w = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font.clone(), color).size().x);
+    if full_w <= max_w {
+        return (text.to_string(), false);
+    }
+    let ellipsis = "…";
+    let ell_w = ui.fonts_mut(|f| f.layout_no_wrap(ellipsis.to_string(), font.clone(), color).size().x);
+    if ell_w >= max_w {
+        return (ellipsis.to_string(), true);
+    }
+    let boundaries: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let (mut lo, mut hi) = (0usize, boundaries.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let end = if mid == boundaries.len() { text.len() } else { boundaries[mid] };
+        let candidate = format!("{}{ellipsis}", &text[..end]);
+        let w = ui.fonts_mut(|f| f.layout_no_wrap(candidate, font.clone(), color).size().x);
+        if w <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let end = if lo == boundaries.len() { text.len() } else { boundaries[lo] };
+    (format!("{}{ellipsis}", text[..end].trim_end()), true)
+}
+
+/// Paints `text` left-aligned inside `rect`, eliding with `…` and clipping to `rect`.
+/// Returns `true` when the text had to be elided.
+fn paint_elided_text(
+    ui: &egui::Ui,
+    p: &egui::Painter,
+    rect: Rect,
+    text: &str,
+    font: &FontId,
+    color: Color32,
+) -> bool {
+    let max_w = (rect.width() - 4.0).max(0.0);
+    let (shown_text, elided) = elide_text(ui, text, font, color, max_w);
+    let clipped = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    clipped.text(
+        Pos2::new(rect.min.x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        shown_text,
+        font.clone(),
+        color,
+    );
+    elided
+}
+
 /// A grid category header: the caret and the spaced bold name.
 fn paint_category(ui: &egui::Ui, r: Rect, cat: &str, open: bool) {
     let p = ui.painter();
@@ -1704,13 +1871,13 @@ pub fn lua_get(lua: &mlua::Lua, class: &str, key: &str) -> mlua::Result<Option<m
     Ok(Some(match (d.kind, v) {
         (Kind::ReadOnly, _) => match key {
             "RobloxVersion" => Value::String(lua.create_string(version())?),
-            k => Value::Integer(live(k).unwrap_or(0)),
+            k => rustudio_engine::lua_int(live(k).unwrap_or(0)),
         },
         // Qt types have no Luau form (Studio: "Unable to get property Font, type QFont").
         (Kind::Font, _) => return Err(rt_err(format!("Unable to get property {key}, type QFont"))),
         (Kind::Dir, _) => return Err(rt_err(format!("Unable to get property {key}, type QDir"))),
         (Kind::Bool, Val::Bool(b)) => Value::Boolean(b),
-        (Kind::Int, Val::Num(n)) => Value::Integer(n.round() as i64),
+        (Kind::Int, Val::Num(n)) => rustudio_engine::lua_int(n.round() as i64),
         (Kind::Float, Val::Num(n)) => Value::Number(n),
         // Theme is a StudioTheme object and DisplayLanguage a string in
         // Studio; rustudio has neither object, so they're left unanswered.
@@ -2012,5 +2179,24 @@ mod tests {
             .map(|o| o.key)
             .collect();
         assert_eq!(hits, vec!["camera_sensitivity", "play_mouse_sensitivity"]);
+    }
+
+    #[test]
+    fn elide_text_truncates_long_paths_to_fit() {
+        let ctx = egui::Context::default();
+        let long_path = "/home/user/.local/share/rustudio/CustomIconDirectory/extra/nested/folder";
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font = FontId::proportional(FONT);
+            let (short, short_elided) = elide_text(ui, "Default", &font, Color32::WHITE, 200.0);
+            assert_eq!(short, "Default");
+            assert!(!short_elided);
+
+            let (elided, was_elided) = elide_text(ui, long_path, &font, Color32::WHITE, 120.0);
+            assert!(was_elided);
+            assert!(elided.ends_with('…'), "expected trailing ellipsis: {elided:?}");
+            let rendered_w = ui.fonts_mut(|f| f.layout_no_wrap(elided.clone(), font, Color32::WHITE).size().x);
+            assert!(rendered_w <= 120.5, "elided text width {rendered_w} exceeded 120.0: {elided:?}");
+        });
+        out.textures_delta.clear();
     }
 }

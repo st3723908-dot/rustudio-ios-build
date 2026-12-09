@@ -430,14 +430,19 @@ pub(super) fn text_rows_height(rows: usize, size: f32, line_height: f32) -> f32 
 
 /// Applies `UISizeConstraint` and `UIAspectRatioConstraint` children of a
 /// `UIGridLayout` to its computed cell size `(cw, ch)`.
-fn apply_cell_constraints(d: &Document, lay: Ref, mut cw: f32, mut ch: f32, scale: f32) -> (f32, f32) {
+fn apply_cell_constraints(
+    d: &Document,
+    lay: Ref,
+    mut cw: f32,
+    mut ch: f32,
+    scale: f32,
+    container: egui::Vec2,
+) -> (f32, f32) {
     if let Some(c) = child_of_class(d, lay, "UISizeConstraint") {
         let min = vec2(d, c, "MinSize", [0.0, 0.0]);
         let max = vec2(d, c, "MaxSize", [f32::INFINITY, f32::INFINITY]);
-        if min[0] <= max[0] {
+        if min[0] <= max[0] && min[1] <= max[1] {
             cw = cw.clamp(constraint_bound(min[0], scale), constraint_bound(max[0], scale));
-        }
-        if min[1] <= max[1] {
             ch = ch.clamp(constraint_bound(min[1], scale), constraint_bound(max[1], scale));
         }
     }
@@ -449,6 +454,14 @@ fn apply_cell_constraints(d: &Document, lay: Ref, mut cw: f32, mut ch: f32, scal
             } else {
                 ch = cw / ratio;
             }
+            if container.x > 0.0 && cw > container.x {
+                cw = container.x;
+                ch = cw / ratio;
+            }
+            if container.y > 0.0 && ch > container.y {
+                ch = container.y;
+                cw = ch * ratio;
+            }
         } else if cw / ch.max(1e-3) > ratio {
             cw = ch * ratio;
         } else {
@@ -456,6 +469,238 @@ fn apply_cell_constraints(d: &Document, lay: Ref, mut cw: f32, mut ch: f32, scal
         }
     }
     (cw, ch)
+}
+
+/// Sort children of a `UIGridStyleLayout` according to `SortOrder` (0 Name, 1 Custom, 2 LayoutOrder).
+fn sort_layout_order(d: &Document, lay: Ref, sort_order: u32, order: &mut Vec<Ref>) {
+    match sort_order {
+        0 => order.sort_by_key(|k| name_of(d, *k)),
+        1 => {
+            if let Some(custom) = super::share().custom_sorts.get(&lay) {
+                let rank: HashMap<Ref, usize> = custom
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &r)| (r, i))
+                    .collect();
+                let fallback = custom.len();
+                order.sort_by_key(|k| rank.get(k).copied().unwrap_or(fallback));
+            }
+        }
+        2 => order.sort_by_key(|k| num(d, *k, "LayoutOrder", 0.0) as i64),
+        _ => {}
+    }
+}
+
+/// Compute `(span_x, span_y)` in grid cells for a `UIGridLayout` child that has
+/// its own `UISizeConstraint` or `UIAspectRatioConstraint`.
+#[allow(clippy::too_many_arguments)]
+fn grid_item_span(
+    d: &Document,
+    k: Ref,
+    cw: f32,
+    ch: f32,
+    px: f32,
+    py: f32,
+    scale: f32,
+    per_line: usize,
+    vertical: bool,
+) -> (usize, usize) {
+    let k_scale = scale * child_of_class(d, k, "UIScale").map_or(1.0, |s| num(d, s, "Scale", 1.0));
+    let mut want_w = cw;
+    let mut want_h = ch;
+    if let Some(sc) = child_of_class(d, k, "UISizeConstraint") {
+        let min = vec2(d, sc, "MinSize", [0.0, 0.0]);
+        let max = vec2(d, sc, "MaxSize", [f32::INFINITY, f32::INFINITY]);
+        if min[0] <= max[0] && min[1] <= max[1] {
+            let mn_x = constraint_bound(min[0], k_scale);
+            let mn_y = constraint_bound(min[1], k_scale);
+            if mn_x > want_w {
+                want_w = mn_x;
+            }
+            if mn_y > want_h {
+                want_h = mn_y;
+            }
+        }
+    }
+    let mut sx = if want_w > cw + 1e-3 {
+        (((want_w + px) / (cw + px).max(1e-3)) - 1e-3).ceil().max(1.0) as usize
+    } else {
+        1
+    };
+    let mut sy = if want_h > ch + 1e-3 {
+        (((want_h + py) / (ch + py).max(1e-3)) - 1e-3).ceil().max(1.0) as usize
+    } else {
+        1
+    };
+    if let Some(ar) = child_of_class(d, k, "UIAspectRatioConstraint") {
+        let ratio = num(d, ar, "AspectRatio", 1.0).max(1e-3);
+        let cur_w = sx as f32 * cw + sx.saturating_sub(1) as f32 * px;
+        let cur_h = sy as f32 * ch + sy.saturating_sub(1) as f32 * py;
+        if enum_u32(d.prop(ar, "AspectType")) == Some(1) {
+            if enum_u32(d.prop(ar, "DominantAxis")) == Some(1) {
+                let target_w = cur_h * ratio;
+                if target_w > cur_w + 1e-3 {
+                    sx = (((target_w + px) / (cw + px).max(1e-3)) - 1e-3).ceil().max(1.0) as usize;
+                }
+            } else {
+                let target_h = cur_w / ratio;
+                if target_h > cur_h + 1e-3 {
+                    sy = (((target_h + py) / (ch + py).max(1e-3)) - 1e-3).ceil().max(1.0) as usize;
+                }
+            }
+        }
+    }
+    let cap = per_line.max(1);
+    if vertical {
+        sy = sy.min(cap);
+    } else {
+        sx = sx.min(cap);
+    }
+    (sx.max(1), sy.max(1))
+}
+
+/// Pack grid items with per-item `(span_x, span_y)` into a 2D occupancy grid.
+/// Returns `(placements: Vec<(col, row, span_x, span_y)>, total_cols, total_rows)`.
+fn pack_grid_spans(
+    spans: &[(usize, usize)],
+    per_line: usize,
+    vertical: bool,
+) -> (Vec<(usize, usize, usize, usize)>, usize, usize) {
+    let n = spans.len();
+    if n == 0 {
+        return (Vec::new(), 0, 0);
+    }
+    let per_line = per_line.max(1);
+    let mut occ: Vec<Vec<bool>> = Vec::new();
+    let mut out = Vec::with_capacity(n);
+    let mut max_c = 0usize;
+    let mut max_r = 0usize;
+    for &(sx, sy) in spans {
+        let (s_main, s_cross) = if vertical { (sy, sx) } else { (sx, sy) };
+        let s_main = s_main.min(per_line).max(1);
+        let s_cross = s_cross.max(1);
+        let mut line = 0usize;
+        let (line, slot) = 'search: loop {
+            while occ.len() < line + s_cross {
+                occ.push(vec![false; per_line]);
+            }
+            for slot in 0..=(per_line - s_main) {
+                let mut free = true;
+                'chk: for dl in 0..s_cross {
+                    for ds in 0..s_main {
+                        if occ[line + dl][slot + ds] {
+                            free = false;
+                            break 'chk;
+                        }
+                    }
+                }
+                if free {
+                    for dl in 0..s_cross {
+                        for ds in 0..s_main {
+                            occ[line + dl][slot + ds] = true;
+                        }
+                    }
+                    break 'search (line, slot);
+                }
+            }
+            line += 1;
+        };
+        let (c, r) = if vertical { (line, slot) } else { (slot, line) };
+        max_c = max_c.max(c + sx);
+        max_r = max_r.max(r + sy);
+        out.push((c, r, sx, sy));
+    }
+    (out, max_c, max_r)
+}
+
+/// Constrained flex distribution for `UITableLayout` tracks (`FillEmptySpaceRows` /
+/// `FillEmptySpaceColumns`), growing or shrinking tracks to `avail` while respecting
+/// per-track `[min, max]` bounds.
+fn layout_table_tracks(sizes: &mut [f32], mins: &[f32], maxs: &[f32], avail: f32) {
+    let n = sizes.len();
+    if n == 0 || !avail.is_finite() {
+        return;
+    }
+    let base: Vec<f32> = sizes.to_vec();
+    for i in 0..n {
+        if mins[i] <= maxs[i] {
+            sizes[i] = sizes[i].clamp(mins[i], maxs[i]);
+        }
+    }
+    let sum: f32 = sizes.iter().sum();
+    if sum < avail - 1e-4 {
+        let mut frozen = vec![false; n];
+        for _ in 0..n {
+            let cur: f32 = sizes.iter().sum();
+            let rem = avail - cur;
+            if rem <= 1e-4 {
+                break;
+            }
+            let wsum: f32 = (0..n)
+                .filter(|&i| !frozen[i])
+                .map(|i| base[i].max(1e-3))
+                .sum();
+            if wsum <= 0.0 {
+                break;
+            }
+            let mut clamped = false;
+            for i in 0..n {
+                if frozen[i] {
+                    continue;
+                }
+                let want = sizes[i] + rem * base[i].max(1e-3) / wsum;
+                if want > maxs[i] {
+                    sizes[i] = maxs[i];
+                    frozen[i] = true;
+                    clamped = true;
+                }
+            }
+            if !clamped {
+                for i in 0..n {
+                    if !frozen[i] {
+                        sizes[i] += rem * base[i].max(1e-3) / wsum;
+                    }
+                }
+                break;
+            }
+        }
+    } else if sum > avail + 1e-4 {
+        let mut frozen = vec![false; n];
+        for _ in 0..n {
+            let cur: f32 = sizes.iter().sum();
+            let over = cur - avail;
+            if over <= 1e-4 {
+                break;
+            }
+            let wsum: f32 = (0..n)
+                .filter(|&i| !frozen[i] && sizes[i] > mins[i] + 1e-4)
+                .map(|i| sizes[i].max(1e-3))
+                .sum();
+            if wsum <= 0.0 {
+                break;
+            }
+            let mut clamped = false;
+            for i in 0..n {
+                if frozen[i] || sizes[i] <= mins[i] + 1e-4 {
+                    continue;
+                }
+                let want = sizes[i] - over * sizes[i].max(1e-3) / wsum;
+                if want < mins[i] {
+                    sizes[i] = mins[i];
+                    frozen[i] = true;
+                    clamped = true;
+                }
+            }
+            if !clamped {
+                for i in 0..n {
+                    if !frozen[i] && sizes[i] > mins[i] + 1e-4 {
+                        sizes[i] -= over * sizes[i].max(1e-3) / wsum;
+                    }
+                }
+                break;
+            }
+        }
+    }
 }
 
 /// Signed slot offset of page `i` relative to `cur` in a `Circular` `UIPageLayout`
@@ -497,7 +742,7 @@ impl Aff {
         )
     }
     /// `self` first, then `o`.
-    fn then(&self, o: &Aff) -> Aff {
+    pub(super) fn then(&self, o: &Aff) -> Aff {
         let m = [
             o.m[0] * self.m[0] + o.m[1] * self.m[2],
             o.m[0] * self.m[1] + o.m[1] * self.m[3],
@@ -506,6 +751,12 @@ impl Aff {
         ];
         let t = o.apply(Pos2::new(self.t[0], self.t[1]));
         Aff { m, t: [t.x, t.y] }
+    }
+    pub(super) fn translate(delta: egui::Vec2) -> Aff {
+        Aff { m: [1.0, 0.0, 0.0, 1.0], t: [delta.x, delta.y] }
+    }
+    pub(super) fn scale(sx: f32, sy: f32) -> Aff {
+        Aff { m: [sx, 0.0, 0.0, sy], t: [0.0, 0.0] }
     }
     fn rotate_about(c: Pos2, deg: f32) -> Aff {
         let (s, co) = deg.to_radians().sin_cos();
@@ -556,12 +807,15 @@ pub(super) struct LocalHit {
     pub rect: Rect,
     pub aff: Aff,
     pub clip: Option<Rect>,
+    pub corner: [f32; 4],
     pub button: bool,
     pub textbox: bool,
     pub sink: bool,
     pub scrolling: bool,
-    pub page_layout: Option<Ref>,
-    /// Draggable, or holds an enabled UIDragDetector.
+    pub scroll_left: bool,
+    pub scroll_thickness: f32,
+    pub page_layout: Option<(Ref, bool, bool, bool)>,
+    /// Draggable (with Active), or holds an enabled UIDragDetector.
     pub drag: bool,
     /// Drew something of its own (background, image, text, stroke…); an
     /// empty transparent container isn't picked by edit-mode clicks.
@@ -708,12 +962,21 @@ impl Walk<'_, '_> {
         let mut kids = Vec::new();
         gui_children(d, parent, &mut kids, self.gui, self.cur);
         let placed = self.place_children(parent, content, dn.scale, false);
-        // Sibling order: ZIndex, then child order.
+        // Under ZIndexBehavior.Sibling, siblings draw and hit-test in ZIndex
+        // order (ties by child order). Under ZIndexBehavior.Global, items and
+        // hits are stably sorted by ZIndex across the entire root after walking,
+        // so walking children in DOM order preserves equal-ZIndex tree order
+        // (preventing a lower-ZIndex container's higher-ZIndex child buttons
+        // from being pushed behind an earlier sibling with the same ZIndex).
         let mut sorted = kids;
-        sorted.sort_by_key(|k| num(d, *k, "ZIndex", 1.0) as i32);
+        if !self.global_z {
+            sorted.sort_by_key(|k| num(d, *k, "ZIndex", 1.0) as i32);
+        }
         for k in sorted {
             self.object_memo(k, content, placed.get(&k).copied(), dn);
         }
+        // Path2D children of GuiBase2d containers (drawn over siblings in ZIndex order).
+        self.paths2d(parent, content, &dn);
     }
 
     /// Computes layout slots and their content extent without visiting or painting the slots.
@@ -748,11 +1011,7 @@ impl Walk<'_, '_> {
             let mut order: Vec<Ref> = direct_kids;
             // SortOrder: Name 0, Custom 1, LayoutOrder 2.
             let sort_order = enum_u32(d.prop(lay, "SortOrder")).unwrap_or(2);
-            match sort_order {
-                0 => order.sort_by_key(|k| name_of(d, *k)),
-                2 => order.sort_by_key(|k| num(d, *k, "LayoutOrder", 0.0) as i64),
-                _ => {}
-            }
+            sort_layout_order(d, lay, sort_order, &mut order);
             let halign = enum_u32(d.prop(lay, "HorizontalAlignment")).unwrap_or(1); // Center 0, Left 1, Right 2
             let valign = enum_u32(d.prop(lay, "VerticalAlignment")).unwrap_or(1); // Center 0, Top 1, Bottom 2
             let default_dir = if Some(lay) == page_layout { 0 } else { 1 };
@@ -766,26 +1025,50 @@ impl Walk<'_, '_> {
                     cell[0] * content.width() + cell[1] * scale,
                     cell[2] * content.height() + cell[3] * scale,
                     scale,
+                    content.size(),
                 );
                 let px = pad[0] * content.width() + pad[1] * scale;
                 let py = pad[2] * content.height() + pad[3] * scale;
                 let max_cells = num(d, lay, "FillDirectionMaxCells", 0.0) as usize;
                 let start_corner = enum_u32(d.prop(lay, "StartCorner")).unwrap_or(0); // TL 0, TR 1, BL 2, BR 3
                 let fit = if vertical {
-                    ((content.height() + py) / (ch + py).max(1e-3)).floor()
+                    ((content.height() + py) / (ch + py).max(1e-3) + 0.001).floor()
                 } else {
-                    ((content.width() + px) / (cw + px).max(1e-3)).floor()
+                    ((content.width() + px) / (cw + px).max(1e-3) + 0.001).floor()
                 };
                 let mut per_line = (fit as usize).max(1);
                 if max_cells > 0 {
                     per_line = per_line.min(max_cells);
                 }
                 let n = order.len();
-                let lines = n.div_ceil(per_line).max(1);
-                let (cols, rows) = if vertical {
-                    (lines, per_line.min(n.max(1)))
+                let spans: Vec<(usize, usize)> = order
+                    .iter()
+                    .map(|&k| {
+                        self.gui.walk_kids.push(k);
+                        grid_item_span(d, k, cw, ch, px, py, scale, per_line, vertical)
+                    })
+                    .collect();
+                let any_multi = spans.iter().any(|&(sx, sy)| sx > 1 || sy > 1);
+                let (placements, cols, rows) = if any_multi {
+                    pack_grid_spans(&spans, per_line, vertical)
                 } else {
-                    (per_line.min(n.max(1)), lines)
+                    let lines = n.div_ceil(per_line).max(1);
+                    let (cols, rows) = if vertical {
+                        (lines, per_line.min(n.max(1)))
+                    } else {
+                        (per_line.min(n.max(1)), lines)
+                    };
+                    let ps: Vec<(usize, usize, usize, usize)> = (0..n)
+                        .map(|i| {
+                            let (c, r) = if vertical {
+                                (i / per_line, i % per_line)
+                            } else {
+                                (i % per_line, i / per_line)
+                            };
+                            (c, r, 1, 1)
+                        })
+                        .collect();
+                    (ps, cols, rows)
                 };
                 let total_w = cols as f32 * cw + cols.saturating_sub(1) as f32 * px;
                 let total_h = rows as f32 * ch + rows.saturating_sub(1) as f32 * py;
@@ -804,22 +1087,20 @@ impl Walk<'_, '_> {
                 let flip_x = matches!(start_corner, 1 | 3);
                 let flip_y = matches!(start_corner, 2 | 3);
                 for (i, k) in order.iter().enumerate() {
-                    let (mut c, mut r) = if vertical {
-                        (i / per_line, i % per_line)
-                    } else {
-                        (i % per_line, i / per_line)
-                    };
+                    let (mut c, mut r, sx, sy) = placements[i];
                     if flip_x {
-                        c = cols - 1 - c;
+                        c = cols.saturating_sub(c + sx);
                     }
                     if flip_y {
-                        r = rows - 1 - r;
+                        r = rows.saturating_sub(r + sy);
                     }
+                    let w = sx as f32 * cw + sx.saturating_sub(1) as f32 * px;
+                    let h = sy as f32 * ch + sy.saturating_sub(1) as f32 * py;
                     placed.insert(
                         *k,
                         Rect::from_min_size(
                             Pos2::new(x0 + c as f32 * (cw + px), y0 + r as f32 * (ch + py)),
-                            egui::vec2(cw, ch),
+                            egui::vec2(w, h),
                         ),
                     );
                 }
@@ -832,15 +1113,27 @@ impl Walk<'_, '_> {
                 self.gui.layout.insert(lay, lay_box);
                 self.boxes.push((lay, lay_box));
             } else if Some(lay) == table_layout {
-                // MajorAxis: RowMajor 0, ColumnMajor 1.
-                // FillEmptySpaceRows fills along the major (strip) axis;
-                // FillEmptySpaceColumns fills along the minor (within-strip) axis.
-                let major_col = enum_u32(d.prop(lay, "MajorAxis")).unwrap_or(0) == 1;
+                // MajorAxis: RowMajor 0, ColumnMajor 1; XOR with FillDirection (Vertical 1 vs Horizontal 0).
+                let major_col = (enum_u32(d.prop(lay, "MajorAxis")).unwrap_or(0) == 1) ^ !vertical;
                 let fill_cols = boolp(d, lay, "FillEmptySpaceColumns", false);
                 let fill_rows = boolp(d, lay, "FillEmptySpaceRows", false);
                 let pad = udim2(d, lay, "Padding");
                 let pad_x = pad[0] * content.width() + pad[1] * scale;
                 let pad_y = pad[2] * content.height() + pad[3] * scale;
+                let read_sc = |node: Ref| -> ([f32; 2], [f32; 2]) {
+                    let k_scale = scale * child_of_class(d, node, "UIScale").map_or(1.0, |s| num(d, s, "Scale", 1.0));
+                    if let Some(sc) = child_of_class(d, node, "UISizeConstraint") {
+                        let mn = vec2(d, sc, "MinSize", [0.0, 0.0]);
+                        let mx = vec2(d, sc, "MaxSize", [f32::INFINITY, f32::INFINITY]);
+                        if mn[0] <= mx[0] && mn[1] <= mx[1] {
+                            return (
+                                [constraint_bound(mn[0], k_scale).max(0.0), constraint_bound(mn[1], k_scale).max(0.0)],
+                                [constraint_bound(mx[0], k_scale), constraint_bound(mx[1], k_scale)],
+                            );
+                        }
+                    }
+                    ([0.0, 0.0], [f32::INFINITY, f32::INFINITY])
+                };
                 let mut strip_cells: Vec<(Ref, Vec<(Ref, egui::Vec2)>)> = Vec::with_capacity(order.len());
                 let mut max_minor = 0usize;
                 for &strip in &order {
@@ -852,11 +1145,7 @@ impl Walk<'_, '_> {
                                 && boolp(d, *c, "Visible", true)
                         })
                         .collect();
-                    match sort_order {
-                        0 => cells.sort_by_key(|k| name_of(d, *k)),
-                        2 => cells.sort_by_key(|k| num(d, *k, "LayoutOrder", 0.0) as i64),
-                        _ => {}
-                    }
+                    sort_layout_order(d, lay, sort_order, &mut cells);
                     let measured: Vec<(Ref, egui::Vec2)> = cells
                         .into_iter()
                         .map(|c| {
@@ -868,60 +1157,76 @@ impl Walk<'_, '_> {
                     strip_cells.push((strip, measured));
                 }
                 let n_strips = strip_cells.len();
-                let (mut col_w, mut row_h) = if major_col {
-                    let mut cw = vec![0.0f32; n_strips];
-                    let mut rh = vec![0.0f32; max_minor];
-                    for (si, (_, cells)) in strip_cells.iter().enumerate() {
-                        for (ci, (_, sz)) in cells.iter().enumerate() {
-                            cw[si] = cw[si].max(sz.x);
-                            rh[ci] = rh[ci].max(sz.y);
+                let (n_cols, n_rows) = if major_col { (n_strips, max_minor) } else { (max_minor, n_strips) };
+                let mut col_w = vec![0.0f32; n_cols];
+                let mut col_min = vec![0.0f32; n_cols];
+                let mut col_max = vec![f32::INFINITY; n_cols];
+                let mut row_h = vec![0.0f32; n_rows];
+                let mut row_min = vec![0.0f32; n_rows];
+                let mut row_max = vec![f32::INFINITY; n_rows];
+                for (si, (strip, cells)) in strip_cells.iter().enumerate() {
+                    let (smn, smx) = read_sc(*strip);
+                    if major_col {
+                        col_min[si] = col_min[si].max(smn[0]);
+                        col_max[si] = col_max[si].min(smx[0]);
+                    } else {
+                        row_min[si] = row_min[si].max(smn[1]);
+                        row_max[si] = row_max[si].min(smx[1]);
+                    }
+                    for (ci, (cell, sz)) in cells.iter().enumerate() {
+                        let (c_idx, r_idx) = if major_col { (si, ci) } else { (ci, si) };
+                        col_w[c_idx] = col_w[c_idx].max(sz.x);
+                        row_h[r_idx] = row_h[r_idx].max(sz.y);
+                        let (cmn, cmx) = read_sc(*cell);
+                        col_min[c_idx] = col_min[c_idx].max(cmn[0]);
+                        col_max[c_idx] = col_max[c_idx].min(cmx[0]);
+                        row_min[r_idx] = row_min[r_idx].max(cmn[1]);
+                        row_max[r_idx] = row_max[r_idx].min(cmx[1]);
+                    }
+                }
+                let fill_x = if major_col { fill_rows } else { fill_cols };
+                let fill_y = if major_col { fill_cols } else { fill_rows };
+                if fill_x && n_cols > 0 {
+                    let avail = (content.width() - pad_x * n_cols.saturating_sub(1) as f32).max(0.0);
+                    layout_table_tracks(&mut col_w, &col_min, &col_max, avail);
+                }
+                if fill_y && n_rows > 0 {
+                    let avail = (content.height() - pad_y * n_rows.saturating_sub(1) as f32).max(0.0);
+                    layout_table_tracks(&mut row_h, &row_min, &row_max, avail);
+                }
+                // Second pass: cells with UIAspectRatioConstraint constrain opposite track size.
+                let mut re_solve_x = false;
+                let mut re_solve_y = false;
+                for (si, (_, cells)) in strip_cells.iter().enumerate() {
+                    for (ci, (cell, _)) in cells.iter().enumerate() {
+                        if let Some(ar) = child_of_class(d, *cell, "UIAspectRatioConstraint") {
+                            let ratio = num(d, ar, "AspectRatio", 1.0).max(1e-3);
+                            let (c_idx, r_idx) = if major_col { (si, ci) } else { (ci, si) };
+                            let dom = enum_u32(d.prop(ar, "DominantAxis")).unwrap_or(0);
+                            if dom == 1 {
+                                let w = row_h[r_idx] * ratio;
+                                if w > col_w[c_idx] + 1e-3 {
+                                    col_w[c_idx] = w.clamp(col_min[c_idx], col_max[c_idx].max(col_min[c_idx]));
+                                    re_solve_x = true;
+                                }
+                            } else {
+                                let h = col_w[c_idx] / ratio;
+                                if h > row_h[r_idx] + 1e-3 {
+                                    row_h[r_idx] = h.clamp(row_min[r_idx], row_max[r_idx].max(row_min[r_idx]));
+                                    re_solve_y = true;
+                                }
+                            }
                         }
                     }
-                    if fill_rows && n_strips > 0 {
-                        let avail = content.width() - pad_x * n_strips.saturating_sub(1) as f32;
-                        let sum: f32 = cw.iter().sum();
-                        if sum > 0.0 && sum < avail {
-                            let f = avail / sum;
-                            for w in &mut cw { *w *= f; }
-                        }
-                    }
-                    if fill_cols && max_minor > 0 {
-                        let avail = content.height() - pad_y * max_minor.saturating_sub(1) as f32;
-                        let sum: f32 = rh.iter().sum();
-                        if sum > 0.0 && sum < avail {
-                            let f = avail / sum;
-                            for h in &mut rh { *h *= f; }
-                        }
-                    }
-                    (cw, rh)
-                } else {
-                    let mut cw = vec![0.0f32; max_minor];
-                    let mut rh = vec![0.0f32; n_strips];
-                    for (si, (_, cells)) in strip_cells.iter().enumerate() {
-                        for (ci, (_, sz)) in cells.iter().enumerate() {
-                            cw[ci] = cw[ci].max(sz.x);
-                            rh[si] = rh[si].max(sz.y);
-                        }
-                    }
-                    if fill_cols && max_minor > 0 {
-                        let avail = content.width() - pad_x * max_minor.saturating_sub(1) as f32;
-                        let sum: f32 = cw.iter().sum();
-                        if sum > 0.0 && sum < avail {
-                            let f = avail / sum;
-                            for w in &mut cw { *w *= f; }
-                        }
-                    }
-                    if fill_rows && n_strips > 0 {
-                        let avail = content.height() - pad_y * n_strips.saturating_sub(1) as f32;
-                        let sum: f32 = rh.iter().sum();
-                        if sum > 0.0 && sum < avail {
-                            let f = avail / sum;
-                            for h in &mut rh { *h *= f; }
-                        }
-                    }
-                    (cw, rh)
-                };
-                let _ = (&mut col_w, &mut row_h);
+                }
+                if re_solve_x && fill_x && n_cols > 0 {
+                    let avail = (content.width() - pad_x * n_cols.saturating_sub(1) as f32).max(0.0);
+                    layout_table_tracks(&mut col_w, &col_min, &col_max, avail);
+                }
+                if re_solve_y && fill_y && n_rows > 0 {
+                    let avail = (content.height() - pad_y * n_rows.saturating_sub(1) as f32).max(0.0);
+                    layout_table_tracks(&mut row_h, &row_min, &row_max, avail);
+                }
                 let total_w = col_w.iter().sum::<f32>() + pad_x * col_w.len().saturating_sub(1) as f32;
                 let total_h = row_h.iter().sum::<f32>() + pad_y * row_h.len().saturating_sub(1) as f32;
                 let x0 = content.left()
@@ -1105,8 +1410,17 @@ impl Walk<'_, '_> {
                     .iter()
                     .map(|k| self.layout_item_size(*k, content, scale, reading))
                     .collect();
-                // Per-item flex metadata: (grow_ratio, shrink_ratio, item_line_align, min_main, max_main).
-                let flex_items: Vec<(f32, f32, u32, f32, f32)> = order.iter().map(|k| {
+                struct FlexItemMeta {
+                    gr: f32,
+                    sr: f32,
+                    ila: u32,
+                    min_main: f32,
+                    max_main: f32,
+                    min_cross: f32,
+                    max_cross: f32,
+                    aspect: Option<(f32, u32, u32)>, // (ratio, aspect_type, dominant_axis)
+                }
+                let flex_items: Vec<FlexItemMeta> = order.iter().map(|k| {
                     self.gui.walk_kids.push(*k);
                     let (gr, sr, ila) = match child_of_class(d, *k, "UIFlexItem") {
                         Some(item) => {
@@ -1121,98 +1435,97 @@ impl Walk<'_, '_> {
                         .map(|s| num(d, s, "Scale", 1.0))
                         .unwrap_or(1.0);
                     let sc_factor = scale * own_scale;
-                    let (mn, mx) = match child_of_class(d, *k, "UISizeConstraint") {
+                    let (mut mn_m, mut mx_m, mn_c, mx_c) = match child_of_class(d, *k, "UISizeConstraint") {
                         Some(sc) => {
                             self.gui.walk_reads.push((sc, self.cur));
                             let min_v = vec2(d, sc, "MinSize", [0.0, 0.0]);
                             let max_v = vec2(d, sc, "MaxSize", [f32::INFINITY, f32::INFINITY]);
-                            let axis = usize::from(vertical);
-                            if min_v[axis] <= max_v[axis] {
-                                ((min_v[axis] * sc_factor).max(0.0), max_v[axis] * sc_factor)
+                            if min_v[0] <= max_v[0] && min_v[1] <= max_v[1] {
+                                let (am, ac) = if vertical { (1, 0) } else { (0, 1) };
+                                (
+                                    constraint_bound(min_v[am], sc_factor).max(0.0),
+                                    constraint_bound(max_v[am], sc_factor),
+                                    constraint_bound(min_v[ac], sc_factor).max(0.0),
+                                    constraint_bound(max_v[ac], sc_factor),
+                                )
                             } else {
-                                (0.0, f32::INFINITY)
+                                (0.0, f32::INFINITY, 0.0, f32::INFINITY)
                             }
                         }
-                        None => (0.0, f32::INFINITY),
+                        None => (0.0, f32::INFINITY, 0.0, f32::INFINITY),
                     };
-                    (gr, sr, ila, mn, mx)
+                    let aspect = child_of_class(d, *k, "UIAspectRatioConstraint").map(|ar| {
+                        self.gui.walk_reads.push((ar, self.cur));
+                        let ratio = num(d, ar, "AspectRatio", 1.0).max(1e-3);
+                        let at = enum_u32(d.prop(ar, "AspectType")).unwrap_or(0);
+                        let dom = enum_u32(d.prop(ar, "DominantAxis")).unwrap_or(0);
+                        // Couple cross constraints into main bounds when aspect ratio links axes.
+                        let cross_to_main = |c: f32| if vertical { c / ratio } else { c * ratio };
+                        if mn_c > 0.0 {
+                            mn_m = mn_m.max(cross_to_main(mn_c));
+                        }
+                        if mx_c.is_finite() {
+                            mx_m = mx_m.min(cross_to_main(mx_c)).max(mn_m);
+                        }
+                        (ratio, at, dom)
+                    });
+                    FlexItemMeta { gr, sr, ila, min_main: mn_m, max_main: mx_m, min_cross: mn_c, max_cross: mx_c, aspect }
                 }).collect();
-                // An item that grows along a row and on Y is as tall as it
-                // is at the width it grows to (Sizer::flex_heights), before
-                // the lines and their heights are worked out.
+                // An item that grows or shrinks along a row and grows on Y is as tall as it
+                // is at the width it flexes to, before the lines and their heights are worked out.
                 if !vertical && !wraps {
                     let used = sizes.iter().map(|s| s.x).sum::<f32>() + gap * sizes.len().saturating_sub(1) as f32;
                     let free = room_main - used;
-                    let gsum: f32 = flex_items.iter().map(|f| f.0).sum();
-                    if free > 0.0 && gsum > 0.0 {
-                        for (i, k) in order.iter().enumerate() {
-                            let (gr, _, _, _, mx) = flex_items[i];
-                            if gr > 0.0 && enum_u32(d.prop(*k, "AutomaticSize")).unwrap_or(0) & 2 != 0 {
-                                let w = (sizes[i].x + free * gr / gsum).min(mx);
-                                sizes[i].y = if reading {
-                                    Sizer::new(d, super::FaceText).height_at_width(*k, w, content, scale, 0)
-                                } else {
-                                    Sizer::new(d, &mut *self).height_at_width(*k, w, content, scale, 0)
-                                };
+                    if free > 0.0 {
+                        let gsum: f32 = flex_items.iter().map(|f| f.gr).sum();
+                        if gsum > 0.0 {
+                            for (i, k) in order.iter().enumerate() {
+                                let fi = &flex_items[i];
+                                if fi.gr > 0.0 && enum_u32(d.prop(*k, "AutomaticSize")).unwrap_or(0) & 2 != 0 {
+                                    let w = (sizes[i].x + free * fi.gr / gsum).clamp(fi.min_main, fi.max_main);
+                                    sizes[i].y = if reading {
+                                        Sizer::new(d, super::FaceText).height_at_width(*k, w, content, scale, 0)
+                                    } else {
+                                        Sizer::new(d, &mut *self).height_at_width(*k, w, content, scale, 0)
+                                    };
+                                }
+                            }
+                        }
+                    } else if free < 0.0 {
+                        let wsum: f32 = flex_items.iter().enumerate().map(|(i, f)| sizes[i].x * f.sr).sum();
+                        if wsum > 0.0 {
+                            for (i, k) in order.iter().enumerate() {
+                                let fi = &flex_items[i];
+                                if fi.sr > 0.0 && enum_u32(d.prop(*k, "AutomaticSize")).unwrap_or(0) & 2 != 0 {
+                                    let w = (sizes[i].x + free * (sizes[i].x * fi.sr) / wsum).clamp(fi.min_main, fi.max_main);
+                                    sizes[i].y = if reading {
+                                        Sizer::new(d, super::FaceText).height_at_width(*k, w, content, scale, 0)
+                                    } else {
+                                        Sizer::new(d, &mut *self).height_at_width(*k, w, content, scale, 0)
+                                    };
+                                }
                             }
                         }
                     }
                 }
                 let lines = list_lines(&sizes, vertical, wraps, room_main, gap);
-                // Across the fill axis: the lines, their gaps and the room
-                // left, shared by the lines (Fill), spread between them, or
-                // put before / after the block (the alignment).
-                let n_lines = lines.len() as f32;
-                let lines_sum: f32 = lines.iter().map(|l| l.across).sum();
-                let cross_gaps = gap * lines.len().saturating_sub(1) as f32;
-                let cross_total = lines_sum + cross_gaps;
-                let cross_room = room_cross - cross_total;
-                let cross_raw = room_cross - lines_sum;
-                let (mut cross_at, cross_gap, line_grow) = match cross_flex {
-                    1 if cross_room > 0.0 && n_lines > 0.0 => (0.0, gap, cross_room / n_lines),
-                    1 => (0.0, gap, 0.0),
-                    2 if cross_room > 0.0 && n_lines > 0.0 => {
-                        let each = cross_raw / n_lines;
-                        if each >= gap { (each * 0.5, each, 0.0) } else { (cross_room * 0.5, gap, 0.0) }
-                    }
-                    2 => (cross_room * 0.5, gap, 0.0),
-                    3 if cross_room > 0.0 && lines.len() > 1 => (0.0, cross_raw / (n_lines - 1.0), 0.0),
-                    3 => (0.0, gap, 0.0),
-                    4 if cross_room > 0.0 && n_lines > 0.0 => {
-                        let each = cross_raw / (n_lines + 1.0);
-                        if each >= gap { (each, each, 0.0) } else { (cross_room * 0.5, gap, 0.0) }
-                    }
-                    4 => (cross_room * 0.5, gap, 0.0),
-                    _ => (
-                        match cross_align {
-                            0 => cross_room * 0.5,
-                            2 => cross_room,
-                            _ => 0.0,
-                        },
-                        gap,
-                        0.0,
-                    ),
-                };
-                let mut acs_main = 0.0f32;
-                let mut acs_cross = 0.0f32;
-                for (li, line) in lines.iter().enumerate() {
-                    let line_across = line.across + line_grow;
-                    if li > 0 {
-                        acs_cross += gap;
-                    }
-                    acs_cross += line_across;
+                // First pass per line: flex items along the main axis (and update
+                // cross sizes for aspect-ratio-constrained items so line heights are exact).
+                let mut line_main_sizes: Vec<Vec<f32>> = Vec::with_capacity(lines.len());
+                let mut line_across_vec: Vec<f32> = Vec::with_capacity(lines.len());
+                let mut line_min_cross: Vec<f32> = Vec::with_capacity(lines.len());
+                let mut line_max_cross: Vec<f32> = Vec::with_capacity(lines.len());
+                for line in &lines {
                     let idx = line.items.clone();
                     let line_len = idx.len();
-                    let count = line_len as f32;
                     let line_gaps = gap * line_len.saturating_sub(1) as f32;
                     let mut main_sizes: Vec<f32> = idx
                         .clone()
                         .map(|i| if vertical { sizes[i].y } else { sizes[i].x })
                         .collect();
-                    let base_main = main_sizes.clone();
                     let room = room_main - line.along;
-                    let grow_sum: f32 = idx.clone().map(|i| flex_items[i].0).sum();
-                    let shrink_sum: f32 = idx.clone().map(|i| flex_items[i].1).sum();
+                    let grow_sum: f32 = idx.clone().map(|i| flex_items[i].gr).sum();
+                    let shrink_sum: f32 = idx.clone().map(|i| flex_items[i].sr).sum();
                     if room > 0.0 && grow_sum > 0.0 {
                         let mut frozen = vec![false; line_len];
                         for _ in 0..line_len {
@@ -1223,7 +1536,7 @@ impl Walk<'_, '_> {
                             }
                             let gsum: f32 = (0..line_len)
                                 .filter(|&j| !frozen[j])
-                                .map(|j| flex_items[idx.start + j].0)
+                                .map(|j| flex_items[idx.start + j].gr)
                                 .sum();
                             if gsum <= 0.0 {
                                 break;
@@ -1233,11 +1546,11 @@ impl Walk<'_, '_> {
                                 if frozen[j] {
                                     continue;
                                 }
-                                let (gr, _, _, _, mx) = flex_items[idx.start + j];
-                                if gr > 0.0 {
-                                    let want = main_sizes[j] + rem * gr / gsum;
-                                    if want > mx {
-                                        main_sizes[j] = mx;
+                                let fi = &flex_items[idx.start + j];
+                                if fi.gr > 0.0 {
+                                    let want = main_sizes[j] + rem * fi.gr / gsum;
+                                    if want > fi.max_main {
+                                        main_sizes[j] = fi.max_main;
                                         frozen[j] = true;
                                         any_clamped = true;
                                     }
@@ -1248,7 +1561,7 @@ impl Walk<'_, '_> {
                                     if frozen[j] {
                                         continue;
                                     }
-                                    let gr = flex_items[idx.start + j].0;
+                                    let gr = flex_items[idx.start + j].gr;
                                     if gr > 0.0 {
                                         main_sizes[j] += rem * gr / gsum;
                                     }
@@ -1266,7 +1579,7 @@ impl Walk<'_, '_> {
                             }
                             let wsum: f32 = (0..line_len)
                                 .filter(|&j| !frozen[j])
-                                .map(|j| base_main[j] * flex_items[idx.start + j].1)
+                                .map(|j| main_sizes[j] * flex_items[idx.start + j].sr)
                                 .sum();
                             if wsum <= 0.0 {
                                 break;
@@ -1276,12 +1589,12 @@ impl Walk<'_, '_> {
                                 if frozen[j] {
                                     continue;
                                 }
-                                let (_, sr, _, mn, _) = flex_items[idx.start + j];
-                                let w = base_main[j] * sr;
+                                let fi = &flex_items[idx.start + j];
+                                let w = main_sizes[j] * fi.sr;
                                 if w > 0.0 {
                                     let want = main_sizes[j] - overflow * w / wsum;
-                                    if want < mn {
-                                        main_sizes[j] = mn;
+                                    if want < fi.min_main {
+                                        main_sizes[j] = fi.min_main;
                                         frozen[j] = true;
                                         any_clamped = true;
                                     }
@@ -1292,7 +1605,7 @@ impl Walk<'_, '_> {
                                     if frozen[j] {
                                         continue;
                                     }
-                                    let w = base_main[j] * flex_items[idx.start + j].1;
+                                    let w = main_sizes[j] * flex_items[idx.start + j].sr;
                                     if w > 0.0 {
                                         main_sizes[j] -= overflow * w / wsum;
                                     }
@@ -1301,20 +1614,200 @@ impl Walk<'_, '_> {
                             }
                         }
                     }
+                    let mut across = 0.0f32;
+                    let mut lmin = 0.0f32;
+                    let mut lmax = 0.0f32;
                     for (j, i) in idx.clone().enumerate() {
+                        let old_m = if vertical { sizes[i].y } else { sizes[i].x };
                         if vertical {
                             sizes[i].y = main_sizes[j];
                         } else {
                             sizes[i].x = main_sizes[j];
                         }
+                        if let Some((ratio, _, _)) = flex_items[i].aspect {
+                            if (main_sizes[j] - old_m).abs() > 1e-3 {
+                                let derived_c = if vertical {
+                                    main_sizes[j] * ratio
+                                } else {
+                                    main_sizes[j] / ratio
+                                }
+                                .clamp(flex_items[i].min_cross, flex_items[i].max_cross);
+                                if vertical {
+                                    sizes[i].x = derived_c;
+                                } else {
+                                    sizes[i].y = derived_c;
+                                }
+                            }
+                        }
+                        let item_c = if vertical { sizes[i].x } else { sizes[i].y };
+                        across = across.max(item_c);
+                        let item_la = match flex_items[i].ila {
+                            0 => line_align,
+                            a => a,
+                        };
+                        if item_la == 4 {
+                            lmin = lmin.max(flex_items[i].min_cross);
+                            lmax = lmax.max(flex_items[i].max_cross);
+                        } else {
+                            lmin = lmin.max(item_c);
+                            lmax = lmax.max(f32::INFINITY);
+                        }
                     }
+                    line_main_sizes.push(main_sizes);
+                    line_across_vec.push(across);
+                    line_min_cross.push(lmin);
+                    line_max_cross.push(if lmax > 0.0 { lmax.max(lmin) } else { f32::INFINITY });
+                }
+                // Across the fill axis: distribute lines (Fill grows AND shrinks respecting
+                // per-line min/max constraints; Space* spreads; else cross_align).
+                let n_lines_usize = lines.len();
+                let n_lines = n_lines_usize as f32;
+                let cross_gaps = gap * n_lines_usize.saturating_sub(1) as f32;
+                let lines_sum: f32 = line_across_vec.iter().sum();
+                let cross_total = lines_sum + cross_gaps;
+                let cross_room = room_cross - cross_total;
+                let cross_raw = room_cross - lines_sum;
+                let (mut cross_at, cross_gap) = if cross_flex == 1 && n_lines_usize > 0 {
+                    let avail_cross = (room_cross - cross_gaps).max(0.0);
+                    if cross_room > 1e-4 {
+                        // Iterative grow across lines respecting per-line max_cross.
+                        let mut frozen = vec![false; n_lines_usize];
+                        for _ in 0..n_lines_usize {
+                            let cur: f32 = line_across_vec.iter().sum();
+                            let rem = avail_cross - cur;
+                            if rem <= 1e-4 {
+                                break;
+                            }
+                            let active = frozen.iter().filter(|&&f| !f).count();
+                            if active == 0 {
+                                break;
+                            }
+                            let share = rem / active as f32;
+                            let mut any_clamped = false;
+                            for li in 0..n_lines_usize {
+                                if frozen[li] {
+                                    continue;
+                                }
+                                let want = line_across_vec[li] + share;
+                                if want > line_max_cross[li] {
+                                    line_across_vec[li] = line_max_cross[li];
+                                    frozen[li] = true;
+                                    any_clamped = true;
+                                }
+                            }
+                            if !any_clamped {
+                                for li in 0..n_lines_usize {
+                                    if !frozen[li] {
+                                        line_across_vec[li] += share;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    } else if cross_room < -1e-4 {
+                        // Iterative shrink across lines respecting per-line min_cross.
+                        let mut frozen = vec![false; n_lines_usize];
+                        for _ in 0..n_lines_usize {
+                            let cur: f32 = line_across_vec.iter().sum();
+                            let over = cur - avail_cross;
+                            if over <= 1e-4 {
+                                break;
+                            }
+                            let wsum: f32 = (0..n_lines_usize)
+                                .filter(|&li| !frozen[li] && line_across_vec[li] > line_min_cross[li] + 1e-4)
+                                .map(|li| line_across_vec[li])
+                                .sum();
+                            if wsum <= 0.0 {
+                                break;
+                            }
+                            let mut any_clamped = false;
+                            for li in 0..n_lines_usize {
+                                if frozen[li] || line_across_vec[li] <= line_min_cross[li] + 1e-4 {
+                                    continue;
+                                }
+                                let want = line_across_vec[li] - over * line_across_vec[li] / wsum;
+                                if want < line_min_cross[li] {
+                                    line_across_vec[li] = line_min_cross[li];
+                                    frozen[li] = true;
+                                    any_clamped = true;
+                                }
+                            }
+                            if !any_clamped {
+                                for li in 0..n_lines_usize {
+                                    if !frozen[li] && line_across_vec[li] > line_min_cross[li] + 1e-4 {
+                                        line_across_vec[li] -= over * line_across_vec[li] / wsum;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    let final_cross_rem = room_cross - (line_across_vec.iter().sum::<f32>() + cross_gaps);
+                    let start = if final_cross_rem > 1e-4 {
+                        match cross_align {
+                            0 => final_cross_rem * 0.5,
+                            2 => final_cross_rem,
+                            _ => 0.0,
+                        }
+                    } else {
+                        0.0
+                    };
+                    (start, gap)
+                } else {
+                    match cross_flex {
+                        2 if cross_room > 0.0 && n_lines > 0.0 => {
+                            let each = cross_raw / n_lines;
+                            if each >= gap { (each * 0.5, each) } else { (cross_room * 0.5, gap) }
+                        }
+                        2 => (cross_room * 0.5, gap),
+                        3 if cross_room > 0.0 && n_lines_usize > 1 => (0.0, cross_raw / (n_lines - 1.0)),
+                        3 => (0.0, gap),
+                        4 if cross_room > 0.0 && n_lines > 0.0 => {
+                            let each = cross_raw / (n_lines + 1.0);
+                            if each >= gap { (each, each) } else { (cross_room * 0.5, gap) }
+                        }
+                        4 => (cross_room * 0.5, gap),
+                        _ => (
+                            match cross_align {
+                                0 => cross_room * 0.5,
+                                2 => cross_room,
+                                _ => 0.0,
+                            },
+                            gap,
+                        ),
+                    }
+                };
+                let mut acs_main = 0.0f32;
+                let mut acs_cross = 0.0f32;
+                for (li, line) in lines.iter().enumerate() {
+                    let line_across = line_across_vec[li];
+                    if li > 0 {
+                        acs_cross += gap;
+                    }
+                    acs_cross += line_across;
+                    let idx = line.items.clone();
+                    let line_len = idx.len();
+                    let count = line_len as f32;
+                    let line_gaps = gap * line_len.saturating_sub(1) as f32;
+                    let main_sizes = &line_main_sizes[li];
                     let final_items_sum: f32 = main_sizes.iter().sum();
                     let final_along = final_items_sum + line_gaps;
                     acs_main = acs_main.max(final_along);
                     let final_room = room_main - final_along;
                     let raw_free = room_main - final_items_sum;
                     let (main_at, main_gap) = match main_flex {
-                        1 => (0.0, gap),
+                        1 => (
+                            if final_room > 1e-4 {
+                                match main_align {
+                                    0 => final_room * 0.5,
+                                    2 => final_room,
+                                    _ => 0.0,
+                                }
+                            } else {
+                                0.0
+                            },
+                            gap,
+                        ),
                         2 if final_room > 0.0 && count > 0.0 => {
                             let each = raw_free / count;
                             if each >= gap { (each * 0.5, each) } else { (final_room * 0.5, gap) }
@@ -1340,12 +1833,25 @@ impl Walk<'_, '_> {
                     for i in idx {
                         let s = sizes[i];
                         let (along, across) = if vertical { (s.y, s.x) } else { (s.x, s.y) };
-                        let item_la = match flex_items[i].2 {
+                        let fi = &flex_items[i];
+                        let item_la = match fi.ila {
                             0 => line_align,
                             a => a,
                         };
                         let (off, size) = match item_la {
-                            4 => (0.0, line_across),
+                            4 => {
+                                let stretched = line_across.clamp(fi.min_cross, fi.max_cross.max(fi.min_cross));
+                                let o = if (line_across - stretched).abs() > 1e-4 {
+                                    match cross_align {
+                                        0 => (line_across - stretched) * 0.5,
+                                        2 => line_across - stretched,
+                                        _ => 0.0,
+                                    }
+                                } else {
+                                    0.0
+                                };
+                                (o, stretched)
+                            }
                             2 => ((line_across - across) * 0.5, across),
                             3 => (line_across - across, across),
                             _ => (0.0, across),
@@ -1415,7 +1921,8 @@ impl Walk<'_, '_> {
         if is_placeholder {
             text = text_prop(d, r, "PlaceholderText");
         }
-        let rich = boolp(d, r, "RichText", false);
+        let rich = boolp(d, r, "RichText", false) && !(self.gui.focus == Some(r) && d.class_of(r).as_deref() == Some("TextBox"));
+        let max_vis = num(d, r, "MaxVisibleGraphemes", -1.0) as i32;
         let font = font_of(d, r);
         let legacy_scale = legacy_text_scale(&font);
         let mut size = num(d, r, "TextSize", 14.0) * scale * legacy_scale;
@@ -1437,54 +1944,30 @@ impl Walk<'_, '_> {
         let mut job = LayoutJob::default();
         let mut has_custom_size = false;
         if rich {
-            let runs = rich_runs(&text);
+            let mut runs = rich_runs(&text);
+            if !is_placeholder && max_vis >= 0 {
+                runs = truncate_runs_graphemes(runs, max_vis);
+            }
             if runs.iter().all(|run| run.text.is_empty()) {
                 return egui::vec2(0.0, size);
             }
-            let bold_face = font.1 >= 600;
-            let italic_face = font.2;
-            let bold_family = if !bold_face && runs.iter().any(|r| r.bold && !r.italic) {
-                let bf = (font.0.clone(), 700, font.2);
-                let fam = self.gui.family(self.ctx, self.input.store, &bf);
-                let em = self.em_per_size(&fam);
-                note_text_face(self.ctx, &bf, &fam, em);
-                Some((fam, em))
-            } else {
-                None
-            };
-            let italic_family = if !italic_face && runs.iter().any(|r| r.italic && !r.bold) {
-                let itf = (font.0.clone(), font.1, true);
-                let fam = self.gui.family(self.ctx, self.input.store, &itf);
-                let em = self.em_per_size(&fam);
-                note_text_face(self.ctx, &itf, &fam, em);
-                Some((fam, em))
-            } else {
-                None
-            };
-            let bold_italic_family = if !(bold_face && italic_face) && runs.iter().any(|r| r.bold && r.italic) {
-                let bif = (font.0.clone(), 700, true);
-                let fam = self.gui.family(self.ctx, self.input.store, &bif);
-                let em = self.em_per_size(&fam);
-                note_text_face(self.ctx, &bif, &fam, em);
-                Some((fam, em))
-            } else {
-                None
-            };
             for run in &runs {
                 if run.size.is_some() {
                     has_custom_size = true;
                 }
-                let rs = safe_font_size(run.size.map(|s| s * scale * legacy_scale).unwrap_or(size));
-                let (fam, em) = match (run.bold, run.italic) {
-                    (true, true) => bold_italic_family
-                        .as_ref()
-                        .or(bold_family.as_ref())
-                        .or(italic_family.as_ref())
-                        .cloned()
-                        .unwrap_or_else(|| (family.clone(), k)),
-                    (true, false) => bold_family.clone().unwrap_or_else(|| (family.clone(), k)),
-                    (false, true) => italic_family.clone().unwrap_or_else(|| (family.clone(), k)),
-                    (false, false) => (family.clone(), k),
+                let mut rs = run.size.map(|s| s * scale * legacy_scale).unwrap_or(size);
+                if run.smallcaps {
+                    rs *= 0.78;
+                }
+                let rs = safe_font_size(rs);
+                let rf = resolve_run_font(&font, run);
+                let (fam, em) = if rf == font {
+                    (family.clone(), k)
+                } else {
+                    let fam = self.gui.family(self.ctx, self.input.store, &rf);
+                    let em = self.em_per_size(&fam);
+                    note_text_face(self.ctx, &rf, &fam, em);
+                    (fam, em)
                 };
                 let shaped = apply_font_ligatures(&fam, &run.text);
                 let mut f = TextFormat::simple(FontId::new(safe_font_size(rs * em), fam), Color32::WHITE);
@@ -1493,6 +1976,9 @@ impl Walk<'_, '_> {
                 job.append(shaped.as_ref(), 0.0, f);
             }
         } else {
+            if !is_placeholder && max_vis >= 0 {
+                text = textbox::limit_visible_graphemes(&text, max_vis).to_string();
+            }
             let shaped = apply_font_ligatures(&family, &text);
             let mut f = TextFormat::simple(FontId::new(safe_font_size(size * k), family), Color32::WHITE);
             f.studio_text_size = Some(size);
@@ -1703,6 +2189,7 @@ impl<M: AutoText> Sizer<'_, M> {
                 cell[0] * inner.width() + cell[1] * scale,
                 cell[2] * inner.height() + cell[3] * scale,
                 scale,
+                inner.size(),
             );
             let px = cp[0] * inner.width() + cp[1] * scale;
             let py = cp[2] * inner.height() + cp[3] * scale;
@@ -1710,7 +2197,7 @@ impl<M: AutoText> Sizer<'_, M> {
             if n > 0 {
                 let fits = |room: f32, c: f32, p: f32| -> usize {
                     if room.is_finite() && room > 0.0 {
-                        (((room + p) / (c + p).max(1e-3)).floor() as usize).max(1)
+                        (((room + p) / (c + p).max(1e-3) + 0.001).floor() as usize).max(1)
                     } else {
                         n
                     }
@@ -1727,11 +2214,23 @@ impl<M: AutoText> Sizer<'_, M> {
                 if max_cells > 0 {
                     per_line = per_line.min(max_cells);
                 }
-                let lines = n.div_ceil(per_line);
-                let (cols, rows) = if vertical {
-                    (lines, per_line.min(n))
+                let sort_order = enum_u32(d.prop(lay, "SortOrder")).unwrap_or(2);
+                let mut ordered = kids;
+                sort_layout_order(d, lay, sort_order, &mut ordered);
+                let spans: Vec<(usize, usize)> = ordered
+                    .iter()
+                    .map(|&k| grid_item_span(d, k, cw, ch, px, py, scale, per_line, vertical))
+                    .collect();
+                let (cols, rows) = if spans.iter().any(|&(sx, sy)| sx > 1 || sy > 1) {
+                    let (_, c, rr) = pack_grid_spans(&spans, per_line, vertical);
+                    (c, rr)
                 } else {
-                    (per_line.min(n), lines)
+                    let lines = n.div_ceil(per_line);
+                    if vertical {
+                        (lines, per_line.min(n))
+                    } else {
+                        (per_line.min(n), lines)
+                    }
                 };
                 ext = ext.max(egui::vec2(
                     cols as f32 * cw + cols.saturating_sub(1) as f32 * px,
@@ -1739,17 +2238,14 @@ impl<M: AutoText> Sizer<'_, M> {
                 ));
             }
         } else if let Some(lay) = child_of_class(d, r, "UITableLayout") {
-            let major_col = enum_u32(d.prop(lay, "MajorAxis")).unwrap_or(0) == 1;
+            let vertical = enum_u32(d.prop(lay, "FillDirection")).unwrap_or(1) == 1;
+            let major_col = (enum_u32(d.prop(lay, "MajorAxis")).unwrap_or(0) == 1) ^ !vertical;
             let sort_order = enum_u32(d.prop(lay, "SortOrder")).unwrap_or(2);
             let pad = udim2(d, lay, "Padding");
             let pad_x = pad[0] * inner.width() + pad[1] * scale;
             let pad_y = pad[2] * inner.height() + pad[3] * scale;
             let mut strips = kids;
-            match sort_order {
-                0 => strips.sort_by_key(|k| name_of(d, *k)),
-                2 => strips.sort_by_key(|k| num(d, *k, "LayoutOrder", 0.0) as i64),
-                _ => {}
-            }
+            sort_layout_order(d, lay, sort_order, &mut strips);
             let mut max_minor = 0usize;
             let mut rows_cells: Vec<Vec<egui::Vec2>> = Vec::with_capacity(strips.len());
             for strip in &strips {
@@ -1760,11 +2256,7 @@ impl<M: AutoText> Sizer<'_, M> {
                             && boolp(d, *c, "Visible", true)
                     })
                     .collect();
-                match sort_order {
-                    0 => cells.sort_by_key(|k| name_of(d, *k)),
-                    2 => cells.sort_by_key(|k| num(d, *k, "LayoutOrder", 0.0) as i64),
-                    _ => {}
-                }
+                sort_layout_order(d, lay, sort_order, &mut cells);
                 let szs: Vec<egui::Vec2> = cells
                     .iter()
                     .map(|c| self.auto_child_size(*c, inner, kid_room, scale, auto, depth + 1))
@@ -1849,11 +2341,9 @@ impl<M: AutoText> Sizer<'_, M> {
         s
     }
 
-    /// A horizontal row's items grown by `room` (UIFlexItem's grow ratio, or
-    /// every item when the layout's HorizontalFlex is Fill), and those
-    /// growing on Y made as tall as their content is at the new width (an
-    /// item sized 0 wide measured first at 0: ExpChat's TextContainer wrapped
-    /// the typed text a word per line, the chat input over 200 px tall).
+    /// A horizontal row's items grown or shrunk by `room` (UIFlexItem's grow/shrink
+    /// ratio, or every item when the layout's HorizontalFlex is Fill), and those
+    /// growing on Y made as tall as their content is at the new width.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn flex_heights(
         &mut self,
@@ -1866,27 +2356,52 @@ impl<M: AutoText> Sizer<'_, M> {
         depth: usize,
     ) {
         let d = self.d;
-        if !room.is_finite() || room <= 0.0 || kids.is_empty() || depth >= 24 {
+        if !room.is_finite() || room.abs() <= 1e-4 || kids.is_empty() || depth >= 24 {
             return;
         }
-        let ratios: Vec<f32> = kids
+        let ratios: Vec<(f32, f32)> = kids
             .iter()
             .map(|k| match child_of_class(d, *k, "UIFlexItem") {
-                Some(item) => flex_ratios(d, item).0,
-                None => if fill { 1.0 } else { 0.0 },
+                Some(item) => flex_ratios(d, item),
+                None => if fill { (1.0, 1.0) } else { (0.0, 0.0) },
             })
             .collect();
-        let sum: f32 = ratios.iter().sum();
-        if sum <= 0.0 {
-            return;
-        }
-        for ((k, s), r) in kids.iter().zip(sizes.iter_mut()).zip(&ratios) {
-            if *r > 0.0 {
-                let mx = child_of_class(d, *k, "UISizeConstraint")
-                    .map_or(f32::INFINITY, |c| vec2(d, c, "MaxSize", [f32::INFINITY, f32::INFINITY])[0] * scale);
-                s.x = (s.x + room * r / sum).min(mx);
-                if enum_u32(d.prop(*k, "AutomaticSize")).unwrap_or(0) & 2 != 0 {
-                    s.y = self.height_at_width(*k, s.x, parent, scale, depth);
+        let bounds = |k: Ref| -> (f32, f32) {
+            if let Some(c) = child_of_class(d, k, "UISizeConstraint") {
+                let mn = vec2(d, c, "MinSize", [0.0, 0.0]);
+                let mx = vec2(d, c, "MaxSize", [f32::INFINITY, f32::INFINITY]);
+                if mn[0] <= mx[0] && mn[1] <= mx[1] {
+                    return (constraint_bound(mn[0], scale).max(0.0), constraint_bound(mx[0], scale));
+                }
+            }
+            (0.0, f32::INFINITY)
+        };
+        if room > 0.0 {
+            let sum: f32 = ratios.iter().map(|r| r.0).sum();
+            if sum <= 0.0 {
+                return;
+            }
+            for ((k, s), &(gr, _)) in kids.iter().zip(sizes.iter_mut()).zip(&ratios) {
+                if gr > 0.0 {
+                    let (mn, mx) = bounds(*k);
+                    s.x = (s.x + room * gr / sum).clamp(mn, mx);
+                    if enum_u32(d.prop(*k, "AutomaticSize")).unwrap_or(0) & 2 != 0 {
+                        s.y = self.height_at_width(*k, s.x, parent, scale, depth);
+                    }
+                }
+            }
+        } else {
+            let wsum: f32 = sizes.iter().zip(&ratios).map(|(s, &(_, sr))| s.x * sr).sum();
+            if wsum <= 0.0 {
+                return;
+            }
+            for ((k, s), &(_, sr)) in kids.iter().zip(sizes.iter_mut()).zip(&ratios) {
+                if sr > 0.0 {
+                    let (mn, mx) = bounds(*k);
+                    s.x = (s.x + room * (s.x * sr) / wsum).clamp(mn, mx);
+                    if enum_u32(d.prop(*k, "AutomaticSize")).unwrap_or(0) & 2 != 0 {
+                        s.y = self.height_at_width(*k, s.x, parent, scale, depth);
+                    }
                 }
             }
         }
@@ -1896,17 +2411,18 @@ impl<M: AutoText> Sizer<'_, M> {
     pub(super) fn height_at_width(&mut self, r: Ref, width: f32, parent: Rect, scale: f32, depth: usize) -> f32 {
         let d = self.d;
         let s = udim2(d, r, "Size");
-        let mut base = s[2] * parent.height() + s[3] * scale;
-        if let Some(c) = child_of_class(d, r, "UISizeConstraint") {
-            let min = vec2(d, c, "MinSize", [0.0, 0.0]);
-            let max = vec2(d, c, "MaxSize", [f32::INFINITY, f32::INFINITY]);
-            if min[1] <= max[1] {
-                base = base.clamp(constraint_bound(min[1], scale), constraint_bound(max[1], scale));
+        let base = s[2] * parent.height() + s[3] * scale;
+        let c = self.content_size_in(r, egui::vec2(width, base), scale, 2, depth, width);
+        let mut h = base.max(c.y);
+        if let Some(sc) = child_of_class(d, r, "UISizeConstraint") {
+            let min = vec2(d, sc, "MinSize", [0.0, 0.0]);
+            let max = vec2(d, sc, "MaxSize", [f32::INFINITY, f32::INFINITY]);
+            if min[0] <= max[0] && min[1] <= max[1] {
+                h = h.clamp(constraint_bound(min[1], scale), constraint_bound(max[1], scale));
             }
         }
-        let c = self.content_size_in(r, egui::vec2(width, base), scale, 2, depth, width);
         let ui_scale = child_of_class(d, r, "UIScale").map_or(1.0, |sc| num(d, sc, "Scale", 1.0));
-        base.max(c.y) * ui_scale
+        h * ui_scale
     }
 
     /// A GuiObject's size from Size, AutomaticSize and its constraints (and UIScale).
@@ -1925,70 +2441,63 @@ impl<M: AutoText> Sizer<'_, M> {
     fn own_size_in_auto(&mut self, r: Ref, parent: Rect, scale: f32, depth: usize, parent_auto: u32, parent_room: f32) -> egui::Vec2 {
         let d = self.d;
         let s = udim2(d, r, "Size");
-        // SizeConstraint (RelativeXY 0, RelativeXX 1, RelativeYY 2): the
-        // Size's scales both take the parent's width, or both its height
-        // (DataStore Editor's square check boxes: 0.6 of the row's height).
+        // SizeConstraint (RelativeXY 0, RelativeXX 1, RelativeYY 2).
         let (sw, sh) = match enum_u32(d.prop(r, "SizeConstraint")) {
             Some(1) => (parent.width(), parent.width()),
             Some(2) => (parent.height(), parent.height()),
             _ => (parent.width(), parent.height()),
         };
         let mut size = egui::vec2(s[0] * sw + s[1] * scale, s[2] * sh + s[3] * scale);
-        // Evaluation order verified against Studio:
-        // Base Size (with SizeConstraint) -> UISizeConstraint -> UIAspectRatioConstraint
-        // -> AutomaticSize -> own UIScale.
-        if let Some(c) = child_of_class(d, r, "UISizeConstraint") {
-            let min = vec2(d, c, "MinSize", [0.0, 0.0]);
-            let max = vec2(d, c, "MaxSize", [f32::INFINITY, f32::INFINITY]);
-            if min[0] <= max[0] {
-                size.x = size.x.clamp(constraint_bound(min[0], scale), constraint_bound(max[0], scale));
+        let apply_constraints = |size: &mut egui::Vec2| {
+            if let Some(c) = child_of_class(d, r, "UISizeConstraint") {
+                let min = vec2(d, c, "MinSize", [0.0, 0.0]);
+                let max = vec2(d, c, "MaxSize", [f32::INFINITY, f32::INFINITY]);
+                if min[0] <= max[0] && min[1] <= max[1] {
+                    size.x = size.x.clamp(constraint_bound(min[0], scale), constraint_bound(max[0], scale));
+                    size.y = size.y.clamp(constraint_bound(min[1], scale), constraint_bound(max[1], scale));
+                }
             }
-            if min[1] <= max[1] {
-                size.y = size.y.clamp(constraint_bound(min[1], scale), constraint_bound(max[1], scale));
-            }
-        }
-        if let Some(c) = child_of_class(d, r, "UIAspectRatioConstraint") {
-            let ratio = num(d, c, "AspectRatio", 1.0).max(1e-3);
-            // AspectType: FitWithinMaxSize 0, ScaleWithParentSize 1; DominantAxis: Width 0, Height 1.
-            // When measuring inside an AutomaticSize parent, a Scale on the parent's
-            // auto-growing axis isn't constrained yet (e.g. a 1:1 square thumbnail
-            // with Size {1,0},{1,0} in an AutomaticSize.Y card), so derive that axis
-            // from the known fixed axis instead of collapsing to 0.
-            let auto_gx = parent_auto & 1 != 0 && s[0] != 0.0;
-            let auto_gy = parent_auto & 2 != 0 && s[2] != 0.0;
-            if enum_u32(d.prop(c, "AspectType")) == Some(1) {
-                if enum_u32(d.prop(c, "DominantAxis")) == Some(1) {
-                    size.x = size.y * ratio;
+            if let Some(c) = child_of_class(d, r, "UIAspectRatioConstraint") {
+                let ratio = num(d, c, "AspectRatio", 1.0).max(1e-3);
+                let auto_gx = parent_auto & 1 != 0 && s[0] != 0.0;
+                let auto_gy = parent_auto & 2 != 0 && s[2] != 0.0;
+                let sx = if size.x < 0.0 { -1.0 } else { 1.0 };
+                let sy = if size.y < 0.0 { -1.0 } else { 1.0 };
+                let (mut ax, mut ay) = (size.x.abs(), size.y.abs());
+                if enum_u32(d.prop(c, "AspectType")) == Some(1) {
+                    if enum_u32(d.prop(c, "DominantAxis")) == Some(1) {
+                        ax = ay * ratio;
+                    } else {
+                        ay = ax / ratio;
+                    }
+                    if parent.width() > 0.0 && parent_auto & 1 == 0 && ax > parent.width() {
+                        ax = parent.width();
+                        ay = ax / ratio;
+                    }
+                    if parent.height() > 0.0 && parent_auto & 2 == 0 && ay > parent.height() {
+                        ay = parent.height();
+                        ax = ay * ratio;
+                    }
+                } else if auto_gy && !auto_gx {
+                    ay = ax / ratio;
+                } else if auto_gx && !auto_gy {
+                    ax = ay * ratio;
+                } else if ax / ay.max(1e-3) > ratio {
+                    ax = ay * ratio;
                 } else {
-                    size.y = size.x / ratio;
+                    ay = ax / ratio;
                 }
-                if parent.width() > 0.0 && parent_auto & 1 == 0 && size.x > parent.width() {
-                    size.x = parent.width();
-                    size.y = size.x / ratio;
-                }
-                if parent.height() > 0.0 && parent_auto & 2 == 0 && size.y > parent.height() {
-                    size.y = parent.height();
-                    size.x = size.y * ratio;
-                }
-            } else if auto_gy && !auto_gx {
-                size.y = size.x / ratio;
-            } else if auto_gx && !auto_gy {
-                size.x = size.y * ratio;
-            } else if size.x / size.y.max(1e-3) > ratio {
-                size.x = size.y * ratio;
-            } else {
-                size.y = size.x / ratio;
+                size.x = ax * sx;
+                size.y = ay * sy;
             }
-        }
-        // AutomaticSize: None 0, X 1, Y 2, XY 3.
+        };
+        apply_constraints(&mut size);
+        // AutomaticSize: None 0, X 1, Y 2, XY 3 (runs after UISizeConstraint/AspectRatio, matching Studio).
         let auto = enum_u32(d.prop(r, "AutomaticSize")).unwrap_or(0);
         if auto != 0 && depth < 24 {
             let px = udim2(d, r, "Position");
             let anchor = anchor_point(d, r);
             let pos_x = px[0] * parent.width() + px[1] * scale;
-            // In a parent growing on X, the room is what it may grow to (a
-            // game details page's title: an AutomaticSize XY label in an
-            // AutomaticSize XY row of no width wrapped a character per line).
             let room = if anchor[0] > 0.5 {
                 pos_x / anchor[0]
             } else {
@@ -1996,12 +2505,16 @@ impl<M: AutoText> Sizer<'_, M> {
             }
             .min(parent_room)
             .max(0.0);
-            // A UISizeConstraint's MaxSize is as wide as wrapped content
-            // grows (what doesn't wrap still grows past it, as above):
-            // ExpChat's translation notice, an XY bubble of MaxSize 300
-            // holding two wrapped labels, wraps them at 300 less its padding.
             let room = match child_of_class(d, r, "UISizeConstraint") {
-                Some(c) if auto & 1 != 0 => room.min(vec2(d, c, "MaxSize", [f32::INFINITY, f32::INFINITY])[0] * scale),
+                Some(c) if auto & 1 != 0 => {
+                    let min = vec2(d, c, "MinSize", [0.0, 0.0]);
+                    let max = vec2(d, c, "MaxSize", [f32::INFINITY, f32::INFINITY]);
+                    if min[0] <= max[0] && min[1] <= max[1] {
+                        room.min(constraint_bound(max[0], scale))
+                    } else {
+                        room
+                    }
+                }
                 _ => room,
             };
             let old_x = size.x;
@@ -2010,11 +2523,6 @@ impl<M: AutoText> Sizer<'_, M> {
                 size.x = size.x.max(c.x);
             }
             if auto == 3 && size.x > old_x {
-                // Growing on both axes, the content is laid out again at the
-                // width it settled on: children sized by Scale on X and
-                // wrapped text take that width, and the height is what they
-                // need there. Freezing X (auto = 2) keeps nested XY containers
-                // bounded together with the per-Sizer memo.
                 let c = self.content_size_in(r, size, scale, 2, depth, size.x);
                 size.y = size.y.max(c.y);
             } else if auto & 2 != 0 {
@@ -2149,10 +2657,12 @@ impl Walk<'_, '_> {
             }
         }
         let signed = self.own_size_signed(r, parent, dn.scale, 0);
-        let size = signed.max(egui::Vec2::ZERO);
-        let rect = match laid {
+        // Normalize negative Size axes for painting and hit-testing (e.g.
+        // Load Character Lite's Exit button uses Size = UDim2.new(0, -30, 0, 30))
+        // while preserving signed `AbsoluteSize` / `AbsolutePosition` below.
+        let (rect, abs_min, abs_size) = match laid {
             // Layouts own both position and size (UIGridLayout overrides Size).
-            Some(l) => l,
+            Some(l) => (l, l.min, l.size()),
             None => {
                 let p = udim2(d, r, "Position");
                 let anchor = anchor_point(d, r);
@@ -2160,10 +2670,11 @@ impl Walk<'_, '_> {
                     parent.left() + p[0] * parent.width() + p[1] * dn.scale,
                     parent.top() + p[2] * parent.height() + p[3] * dn.scale,
                 );
-                Rect::from_min_size(
-                    Pos2::new(at.x - anchor[0] * size.x, at.y - anchor[1] * size.y),
-                    size,
-                )
+                let origin = Pos2::new(
+                    at.x - anchor[0] * signed.x,
+                    at.y - anchor[1] * signed.y,
+                );
+                (Rect::from_two_pos(origin, origin + signed), origin, signed)
             }
         };
         // An object a UIListLayout / UIGridLayout places doesn't turn
@@ -2182,11 +2693,10 @@ impl Walk<'_, '_> {
             me.aff = Aff::rotate_about(rect.center(), rot).then(&dn.aff);
         }
         me.turn += rot;
-        if class == "CanvasGroup" {
-            me.alpha *= 1.0 - num(d, r, "GroupTransparency", 0.0);
-            let c = color(d, r, "GroupColor3", [1.0, 1.0, 1.0]);
-            me.tint = [me.tint[0] * c[0], me.tint[1] * c[1], me.tint[2] * c[2]];
-        }
+        let is_canvas_group = class == "CanvasGroup";
+        let group_t = if is_canvas_group { num(d, r, "GroupTransparency", 0.0).clamp(0.0, 1.0) } else { 0.0 };
+        let group_c = if is_canvas_group { color(d, r, "GroupColor3", [1.0, 1.0, 1.0]) } else { [1.0, 1.0, 1.0] };
+        let outer_me = me;
         // Wholly outside its clip (and unturned): nothing of its own shows,
         // so its own drawing is skipped; its box, hits, text bounds and
         // children are still worked out (mech::GUI_CULL_MARGIN leaves room
@@ -2197,17 +2707,6 @@ impl Walk<'_, '_> {
         // Studio's box under turned ancestors: its centre turned with them,
         // the size unturned; AbsoluteRotation is every Rotation summed.
         // (a negative size is reported, and places the box, as in Studio)
-        let (abs_min, abs_size) = match laid {
-            Some(_) => (rect.min, rect.size()),
-            None => {
-                let anchor = anchor_point(d, r);
-                let shift = egui::vec2(
-                    anchor[0] * (size.x - signed.x),
-                    anchor[1] * (size.y - signed.y),
-                );
-                (rect.min + shift, signed)
-            }
-        };
         let centre = dn.aff.apply(abs_min + abs_size * 0.5);
         let mut gb = GuiBox {
             pos: [
@@ -2220,65 +2719,133 @@ impl Walk<'_, '_> {
         };
 
         let items_before = self.items.len();
-        // UIBlur: what's behind, blurred, under the object's own background.
-        if !culled {
-            self.blur(r, rect, &me);
-        }
-        // Background (buttons darken while hovered / pressed: AutoButtonColor).
-        // (each corner's radius when set, else CornerRadius: Foundation's
-        // StyleSheets set the four; drawn with one radius, the corners'
-        // largest, as the rounded paths here take one)
-        let mut corner = child_of_class(d, r, "UICorner").map(|c| {
+        // Per-corner UICorner radii `[TL, TR, BR, BL]` in canvas pixels.
+        let mut corner: Option<[f32; 4]> = child_of_class(d, r, "UICorner").map(|c| {
             let base = udim(d, c, "CornerRadius");
-            crate::runtime::UICORNER_RADII
-                .iter()
-                .map(|k| match d.prop(c, k) {
+            let short = rect.width().min(rect.height());
+            let keys = ["TopLeftRadius", "TopRightRadius", "BottomRightRadius", "BottomLeftRadius"];
+            std::array::from_fn(|i| {
+                let u = match d.prop(c, keys[i]) {
                     Some(Variant::UDim(u)) => [u.scale, u.offset as f32],
                     _ => base,
-                })
-                .map(|u| u[0] * rect.width().min(rect.height()) + u[1] * me.scale)
-                .fold(0.0f32, f32::max)
+                };
+                (u[0] * short + u[1] * me.scale).max(0.0)
+            })
         });
-        // Frame.Style RobloxSquare (2) / RobloxRound (3): Studio's
-        // blackBkg_square/_round.png, black at 179/255 with an 8 px
-        // corner, in place of the frame's own colour and border.
+        let is_button = doc::is_a(&class, "GuiButton");
         let frame_style = if class == "Frame" {
             rustudio_render::scene::enum_u32(d.prop(r, "Style")).unwrap_or(0)
         } else {
             0
         };
-        let styled = matches!(frame_style, 2 | 3);
-        if frame_style == 3 {
-            corner = Some(8.0 * me.scale);
+        let button_style = if is_button {
+            rustudio_render::scene::enum_u32(d.prop(r, "Style")).unwrap_or(0)
+        } else {
+            0
+        };
+        if frame_style == 3 && corner.is_none() {
+            corner = Some([8.0 * me.scale; 4]);
         }
-        // UIShadow: the box's drop shadow, under its background.
-        if !culled {
-            self.shadow(r, rect, corner.unwrap_or(0.0), &me);
-        }
+        let corner_arr = corner.unwrap_or([0.0; 4]);
+        let has_corner = corner_arr.iter().any(|&rad| rad >= 0.5);
         let gradient = child_of_class(d, r, "UIGradient");
-        let is_button = doc::is_a(&class, "GuiButton");
+        // CanvasGroup offscreen compositing: composite background + children at
+        // full opacity into a single buffer when GroupTransparency > 0, UICorner
+        // clips children, or a UIGradient tints the group as a whole.
+        let offscreen_canvas = is_canvas_group
+            && !culled
+            && rect.width() > 0.0
+            && rect.height() > 0.0
+            && (group_t > 1e-3 || has_corner || gradient.is_some());
+        if is_canvas_group && !offscreen_canvas {
+            me.alpha *= 1.0 - group_t;
+            me.tint = [me.tint[0] * group_c[0], me.tint[1] * group_c[1], me.tint[2] * group_c[2]];
+        }
+        // UIBlur: what's behind, blurred, under the object's own background.
+        if !culled {
+            self.blur(r, rect, &me);
+        }
+        // UIShadow: outer drop shadows, behind the background.
+        if !culled {
+            let shadow_me = if offscreen_canvas {
+                Down {
+                    alpha: outer_me.alpha * (1.0 - group_t),
+                    tint: [outer_me.tint[0] * group_c[0], outer_me.tint[1] * group_c[1], outer_me.tint[2] * group_c[2]],
+                    ..outer_me
+                }
+            } else {
+                me
+            };
+            self.shadow(r, rect, corner_arr, &shadow_me);
+        }
+        // Start recording offscreen CanvasGroup sub-items if needed, isolating
+        // `self.items` and `self.rec` so child memos never invalidate outer `Rec` offsets.
+        let cg_saved = offscreen_canvas.then(|| {
+            (
+                std::mem::take(&mut self.items),
+                std::mem::take(&mut self.rec),
+                self.gui.walk_reads.len(),
+                self.gui.walk_kids.len(),
+            )
+        });
+        let cg_hits_start = self.hits.len();
+        let draw_me = if offscreen_canvas {
+            Down {
+                aff: Aff::ID,
+                clip: rect,
+                alpha: 1.0,
+                tint: [1.0; 3],
+                scale: me.scale,
+                z: me.z,
+                turn: 0.0,
+            }
+        } else {
+            me
+        };
         let mut bg_t = num(d, r, "BackgroundTransparency", 0.0);
         let mut bg = color(d, r, "BackgroundColor3", [1.0, 1.0, 1.0]);
-        if styled {
-            bg_t = 1.0 - 179.0 / 255.0;
-            bg = [0.0, 0.0, 0.0];
+        let has_drag_detector = child_of_class(d, r, "UIDragDetector")
+            .is_some_and(|dd| boolp(d, dd, "Enabled", true));
+        let btn_pressed = is_button && self.gui.pressed.is_some_and(|(p, _)| p == r);
+        let btn_hovered = is_button && self.gui.hovered.contains(&r);
+        if is_button && button_style == 0 && !has_drag_detector && boolp(d, r, "AutoButtonColor", true) {
+            if btn_pressed {
+                let k = mech::GUI_BUTTON_PRESS_LIGHTEN;
+                bg = [
+                    bg[0] + (1.0 - bg[0]) * k,
+                    bg[1] + (1.0 - bg[1]) * k,
+                    bg[2] + (1.0 - bg[2]) * k,
+                ];
+            } else if btn_hovered {
+                let k = mech::GUI_BUTTON_HOVER_DARKEN;
+                bg = [bg[0] * (1.0 - k), bg[1] * (1.0 - k), bg[2] * (1.0 - k)];
+            }
         }
-        if is_button && boolp(d, r, "AutoButtonColor", true) {
-            let k = if self.gui.pressed.is_some_and(|(p, _)| p == r) {
-                mech::GUI_BUTTON_PRESS_DARKEN
-            } else if self.gui.hovered.contains(&r) {
-                mech::GUI_BUTTON_HOVER_DARKEN
-            } else {
-                0.0
-            };
-            bg = [bg[0] * (1.0 - k), bg[1] * (1.0 - k), bg[2] * (1.0 - k)];
-        }
-        // Frame.Style ChatBlue (1) / ChatGreen (4) / ChatRed (5): Studio's
-        // dialog_*.png 9-sliced over the box (gui_fx.rs), not the colour.
+        // Frame.Style 1..=6 (ChatBlue, RobloxSquare, RobloxRound, ChatGreen, ChatRed, DropShadow):
+        // 9-sliced textures replace BackgroundColor3 and BorderSizePixel.
         let chat_style = matches!(frame_style, 1 | 4 | 5);
-        if chat_style {
+        let drop_shadow_style = frame_style == 6;
+        let has_frame_style = matches!(frame_style, 1..=6);
+        if has_frame_style {
             if !culled {
-                self.chat_frame(frame_style, rect, &me);
+                self.styled_frame(frame_style, rect, &draw_me);
+            }
+            bg_t = 1.0;
+        }
+        if matches!(button_style, 1..=5) && !has_drag_detector {
+            if !culled {
+                let auto_color = boolp(d, r, "AutoButtonColor", true);
+                let btn_active = boolp(d, r, "Active", true);
+                let btn_selected = boolp(d, r, "Selected", false);
+                self.styled_button(
+                    button_style,
+                    rect,
+                    btn_active,
+                    btn_selected,
+                    auto_color && btn_hovered,
+                    auto_color && btn_pressed,
+                    &draw_me,
+                );
             }
             bg_t = 1.0;
         }
@@ -2287,10 +2854,8 @@ impl Walk<'_, '_> {
             bg_t = 1.0;
         }
         let text_class = matches!(class.as_str(), "TextLabel" | "TextButton" | "TextBox");
-        // UIStrokes [verified: Studio 0.747 MultiBorderStrokeModifier,
-        // TextStrokeModifier]: a text object's first Contextual stroke
-        // outlines its text; every other stroke borders the box (any number
-        // of them, ZIndex ascending). Enabled ones with Transparency < 1 draw.
+        // UIStrokes: a text object's first Contextual stroke outlines its text;
+        // every other stroke borders the box (ZIndex ascending).
         let mut text_stroke = None;
         let mut border_strokes: Vec<BorderStroke> = Vec::new();
         for s in children(d, r) {
@@ -2307,13 +2872,24 @@ impl Walk<'_, '_> {
         }
         border_strokes.sort_by_key(|b| b.z);
         let feather = 1.0 / self.ctx.pixels_per_point().max(1e-3);
-        let has_corner = corner.is_some_and(|c| c >= 0.5);
+        let border = num(d, r, "BorderSizePixel", 0.0) * me.scale;
+        // BorderMode: Outline 0, Middle 1, Inset 2.
+        let border_mode = enum_u32(d.prop(r, "BorderMode")).unwrap_or(0);
+        let border_active = border > 0.0 && corner.is_none() && !has_frame_style && !matches!(button_style, 1..=5);
+        let border_inset = if border_active {
+            match border_mode {
+                1 => border * 0.5,
+                2 => border,
+                _ => 0.0,
+            }
+        } else {
+            0.0
+        };
         if !culled && bg_t < 1.0 && rect.width() > 0.0 && rect.height() > 0.0 {
-            let a = (1.0 - bg_t) * me.alpha;
-            let tint = me.tint;
-            // When an opaque outer UIStroke borders the fill, extend the fill under the stroke's
-            // inner AA edge by half a pixel so the backdrop never bleeds through the seam.
-            let seam_overlap = if has_corner || !me.aff.is_id() {
+            let a = (1.0 - bg_t) * draw_me.alpha;
+            let tint = draw_me.tint;
+            let bg_has_corner = has_corner && !offscreen_canvas;
+            let seam_overlap = if bg_has_corner || !draw_me.aff.is_id() {
                 border_strokes
                     .iter()
                     .filter(|b| b.transparency <= 0.01 && (b.shift - b.th * 0.5).abs() < 0.01)
@@ -2323,11 +2899,9 @@ impl Walk<'_, '_> {
                 0.0
             };
             let mut fill_rect = if seam_overlap > 0.0 { rect.expand(seam_overlap) } else { rect };
-            let mut bg_me = me;
-            // SafeAreaCompatibility.FullscreenExtension: a full-safe-area backdrop
-            // (SettingsHub shield, PlayerList scrim, etc.) extends behind notches/home bars
-            // even when ClipToDeviceSafeArea is true.
-            if me.aff.is_id() && !has_corner {
+            let mut bg_me = draw_me;
+            // SafeAreaCompatibility.FullscreenExtension.
+            if draw_me.aff.is_id() && !has_corner && !offscreen_canvas {
                 if let Some((safe_c, screen_c)) = self.fullscreen_ext {
                     if rect.min.x <= safe_c.min.x + 1.0
                         && rect.min.y <= safe_c.min.y + 1.0
@@ -2335,16 +2909,20 @@ impl Walk<'_, '_> {
                         && rect.max.y >= safe_c.max.y - 1.0
                     {
                         fill_rect = fill_rect.union(screen_c);
-                        bg_me.clip = me.clip.union(screen_c);
+                        bg_me.clip = draw_me.clip.union(screen_c);
                     }
                 }
             }
-            let fill_r = corner.map(|c| {
-                let base = c.min(rect.width() * 0.5).min(rect.height() * 0.5).max(0.0);
-                if base >= 0.5 { base + seam_overlap } else { 0.0 }
-            }).unwrap_or(0.0);
-            let fill_feather = if has_corner || !me.aff.is_id() { feather } else { 0.0 };
-            let mesh = match gradient {
+            let fill_r = if bg_has_corner {
+                clamp_corner_radii(rect, corner_arr).map(|base| {
+                    if base >= 0.5 { base + seam_overlap } else { 0.0 }
+                })
+            } else {
+                [0.0; 4]
+            };
+            let fill_feather = if bg_has_corner || !draw_me.aff.is_id() { feather } else { 0.0 };
+            let bg_grad = if offscreen_canvas { None } else { gradient };
+            let mesh = match bg_grad {
                 Some(g) => {
                     let gr = Grad::new(d, g, rect);
                     let f = |p: Pos2| {
@@ -2358,10 +2936,8 @@ impl Walk<'_, '_> {
                             a * (1.0 - t),
                         )
                     };
-                    // The shape in white (alpha = coverage), then cut and
-                    // coloured along the gradient's keypoints.
-                    let shape = if has_corner {
-                        fill_rounded_aa_mesh(
+                    let shape = if bg_has_corner {
+                        fill_rounded_aa_mesh_radii(
                             fill_rect,
                             fill_r,
                             fill_feather,
@@ -2383,7 +2959,7 @@ impl Walk<'_, '_> {
                 }
                 None => {
                     let c = rgba([bg[0] * tint[0], bg[1] * tint[1], bg[2] * tint[2]], a);
-                    fill_rounded_aa_mesh(
+                    fill_rounded_aa_mesh_radii(
                         fill_rect,
                         fill_r,
                         fill_feather,
@@ -2395,80 +2971,87 @@ impl Walk<'_, '_> {
                 }
             };
             self.push(Shape::Mesh(mesh.into()), &bg_me);
-            // BorderSizePixel draws outside the box (BorderMode Outline), not with a UICorner.
-            let border = num(d, r, "BorderSizePixel", 0.0) * me.scale;
-            if border > 0.0 && corner.is_none() && !styled && !chat_style {
-                let bc = rgba(color(d, r, "BorderColor3", [0.0, 0.0, 0.0]), a);
-                let o = rect.expand(border);
+            // BorderSizePixel with BorderMode (Outline 0, Middle 1, Inset 2), tinted by me.tint.
+            if border_active {
+                let bc_raw = color(d, r, "BorderColor3", [0.0, 0.0, 0.0]);
+                let bc = rgba([bc_raw[0] * tint[0], bc_raw[1] * tint[1], bc_raw[2] * tint[2]], a);
+                let (inner_b, outer_b) = match border_mode {
+                    1 => (collapse_inverted(rect.shrink(border * 0.5)), rect.expand(border * 0.5)),
+                    2 => (collapse_inverted(rect.shrink(border)), rect),
+                    _ => (rect, rect.expand(border)),
+                };
                 for s in [
-                    Rect::from_min_max(o.min, Pos2::new(o.max.x, rect.min.y)),
-                    Rect::from_min_max(Pos2::new(o.min.x, rect.max.y), o.max),
+                    Rect::from_min_max(outer_b.min, Pos2::new(outer_b.max.x, inner_b.min.y)),
+                    Rect::from_min_max(Pos2::new(outer_b.min.x, inner_b.max.y), outer_b.max),
                     Rect::from_min_max(
-                        Pos2::new(o.min.x, rect.min.y),
-                        Pos2::new(rect.min.x, rect.max.y),
+                        Pos2::new(outer_b.min.x, inner_b.min.y),
+                        Pos2::new(inner_b.min.x, inner_b.max.y),
                     ),
                     Rect::from_min_max(
-                        Pos2::new(rect.max.x, rect.min.y),
-                        Pos2::new(o.max.x, rect.max.y),
+                        Pos2::new(inner_b.max.x, inner_b.min.y),
+                        Pos2::new(outer_b.max.x, inner_b.max.y),
                     ),
                 ] {
-                    self.push(
-                        Shape::Mesh(
-                            fill_mesh(
-                                &[
-                                    s.left_top(),
-                                    s.right_top(),
-                                    s.right_bottom(),
-                                    s.left_bottom(),
-                                ],
-                                &|_| bc,
-                            )
-                            .into(),
-                        ),
-                        &me,
-                    );
+                    if s.width() > 0.0 && s.height() > 0.0 {
+                        self.push(
+                            Shape::Mesh(
+                                fill_mesh(
+                                    &[
+                                        s.left_top(),
+                                        s.right_top(),
+                                        s.right_bottom(),
+                                        s.left_bottom(),
+                                    ],
+                                    &|_| bc,
+                                )
+                                .into(),
+                            ),
+                            &draw_me,
+                        );
+                    }
                 }
             }
         }
         if !culled && matches!(class.as_str(), "ImageLabel" | "ImageButton") {
-            self.image(r, rect, &me, gradient, corner);
+            self.image(r, rect, &draw_me, gradient, corner, btn_hovered, btn_pressed);
         }
         // VideoFrame / VideoDisplay: the video's current frame (media domain).
         if !culled && matches!(class.as_str(), "VideoFrame" | "VideoDisplay") {
-            self.image(r, rect, &me, gradient, corner);
+            self.image(r, rect, &draw_me, gradient, corner, false, false);
         }
         if !culled && class == "ViewportFrame" {
-            self.viewport_frame(r, rect, &me);
+            self.viewport_frame(r, rect, &draw_me, corner, gradient);
         }
         if text_class {
-            // Text is laid out inside the object's UIPadding (Studio: Laser
-            // Tag's right-aligned timer sits 16 px in from the box's right).
-            let text_rect = padded(d, r, rect, me.scale);
-            // A UIGradient on a text object colours its text over the
-            // object's box (its Contextual UIStroke keeps its own colour,
-            // or its own UIGradient's).
+            let text_base = if border_inset > 0.0 { collapse_inverted(rect.shrink(border_inset)) } else { rect };
+            let text_rect = padded(d, r, text_base, me.scale);
             let fill_grad = gradient.map(|g| GradLut::new(d, g, rect));
             let drawn_before = self.items.len();
-            let (tb, fits) = self.text(r, &class, text_rect, &me, text_stroke, fill_grad, rect);
-            // (laid out for its TextBounds, not drawn)
+            let (tb, fits) = self.text(r, &class, text_rect, &draw_me, text_stroke, fill_grad, rect);
             if culled {
                 self.items.truncate(drawn_before);
             }
             gb.text = tb;
             gb.text_fits = fits;
         }
-        // Border strokes go over the object's own content (image, text)
-        // and under its children [verified: Studio 0.747 TextLabel /
-        // ImageLabel::render2d end with render2dUIStrokesOnTop].
-        for b in &border_strokes {
-            self.border_stroke(b, rect, corner.unwrap_or(0.0), feather, &me);
+        // UIShadow with Inset = true: inner shadows over background/content, clipped to rounded rect.
+        if !culled {
+            self.shadow_inset(r, rect, corner_arr, &draw_me);
+        }
+        // Border strokes go over the object's own content (image, text) and under its children.
+        if !offscreen_canvas {
+            for b in &border_strokes {
+                self.border_stroke(b, rect, corner_arr, feather, &me);
+            }
         }
         // ParticleEmitter2D children, over the object, under its children.
-        self.particles(r, rect, &me);
+        self.particles(r, rect, &draw_me);
         // GuiService.SelectedCoreObject / SelectedObject (keyboard / gamepad selection).
-        if let Some((sel, is_core)) = self.selected_object() {
-            if sel == r {
-                self.draw_selection_cursor(r, is_core, rect, corner, feather, &me);
+        if !offscreen_canvas {
+            if let Some((sel, is_core)) = self.selected_object() {
+                if sel == r {
+                    self.draw_selection_cursor(r, is_core, rect, corner, feather, &me);
+                }
             }
         }
 
@@ -2478,11 +3061,27 @@ impl Walk<'_, '_> {
         let scrolling_enabled = interactable && scrolling && boolp(d, r, "ScrollingEnabled", true);
         let page_layout = interactable
             .then(|| {
-                child_of_class(d, r, "UIPageLayout")
-                    .filter(|pl| boolp(d, *pl, "ScrollWheelInputEnabled", true))
+                child_of_class(d, r, "UIPageLayout").and_then(|pl| {
+                    let wheel = boolp(d, pl, "ScrollWheelInputEnabled", true);
+                    let touch = boolp(d, pl, "TouchInputEnabled", true);
+                    let vertical = enum_u32(d.prop(pl, "FillDirection")).unwrap_or(0) == 1;
+                    (wheel || touch).then_some((pl, wheel, touch, vertical))
+                })
             })
             .flatten();
         let active = boolp(d, r, "Active", false);
+        let draggable = interactable && active && boolp(d, r, "Draggable", false);
+        let scroll_vpos = if scrolling { enum_u32(d.prop(r, "VerticalScrollBarPosition")).unwrap_or(0) } else { 0 };
+        let scroll_th = if scrolling {
+            let th_raw = num(d, r, "ScrollBarThickness", 12.0);
+            if (me.scale - 1.0).abs() > 1e-4 && th_raw > 0.0 {
+                (th_raw * me.scale).round().max(1.0)
+            } else {
+                th_raw * me.scale
+            }
+        } else {
+            0.0
+        };
         if !self.input.playing || interactable || active {
             self.hits.push(LocalHit {
                 z: me.z,
@@ -2490,16 +3089,16 @@ impl Walk<'_, '_> {
                 rect,
                 aff: me.aff,
                 clip: (dn.clip != Rect::EVERYTHING).then_some(dn.clip),
+                corner: clamp_corner_radii(rect, corner_arr),
                 button: interactable && is_button,
                 textbox,
                 sink: (interactable && (is_button || textbox)) || active,
                 scrolling: scrolling_enabled,
+                scroll_left: scroll_vpos == 1,
+                scroll_thickness: scroll_th,
                 page_layout,
-                drag: interactable
-                    && (boolp(d, r, "Draggable", false)
-                        || child_of_class(d, r, "UIDragDetector")
-                            .is_some_and(|dd| boolp(d, dd, "Enabled", true))),
-                painted: self.items.len() > items_before,
+                drag: draggable || (interactable && has_drag_detector),
+                painted: self.items.len() > items_before || offscreen_canvas,
             });
         }
         if textbox {
@@ -2508,25 +3107,33 @@ impl Walk<'_, '_> {
         self.gui.layout.insert(r, gb);
         self.boxes.push((r, gb));
 
-        // Children: inside the padding; clipped by ClipsDescendants (not when turned).
-        let mut content = padded(d, r, rect, me.scale);
-        // Chat-styled frames hold their children 17 px in (Studio: a
-        // child at (-11, -8) of a ChatBlue frame lands at (+6, +9)).
+        // Children: inside the border inset + padding; clipped by ClipsDescendants (not when turned).
+        let child_base = if border_inset > 0.0 { collapse_inverted(rect.shrink(border_inset)) } else { rect };
+        let mut content = padded(d, r, child_base, me.scale);
         if chat_style {
             content = content.shrink(17.0 * me.scale);
+        } else if drop_shadow_style {
+            content = content.shrink(8.0 * me.scale);
+        } else if matches!(button_style, 3..=5) {
+            content = content.shrink2(egui::vec2(8.0 * me.scale, 4.0 * me.scale));
+        } else if matches!(button_style, 1 | 2) {
+            content = content.shrink(6.0 * me.scale);
         }
-        if (boolp(d, r, "ClipsDescendants", false) || scrolling || class == "CanvasGroup") && me.aff.is_id() {
+        let mut child_me = draw_me;
+        if (boolp(d, r, "ClipsDescendants", false) || scrolling || is_canvas_group) && child_me.aff.is_id() {
             let mut clip_box = rect;
-            if let Some((safe_c, screen_c)) = self.fullscreen_ext {
-                if rect.min.x <= safe_c.min.x + 1.0
-                    && rect.min.y <= safe_c.min.y + 1.0
-                    && rect.max.x >= safe_c.max.x - 1.0
-                    && rect.max.y >= safe_c.max.y - 1.0
-                {
-                    clip_box = clip_box.union(screen_c);
+            if !offscreen_canvas {
+                if let Some((safe_c, screen_c)) = self.fullscreen_ext {
+                    if rect.min.x <= safe_c.min.x + 1.0
+                        && rect.min.y <= safe_c.min.y + 1.0
+                        && rect.max.x >= safe_c.max.x - 1.0
+                        && rect.max.y >= safe_c.max.y - 1.0
+                    {
+                        clip_box = clip_box.union(screen_c);
+                    }
                 }
             }
-            me.clip = me.clip.intersect(clip_box);
+            child_me.clip = child_me.clip.intersect(clip_box);
         }
         if scrolling {
             // CanvasSize.Scale multiplies the ScrollingFrame's parent content size.
@@ -2538,8 +3145,6 @@ impl Walk<'_, '_> {
                 cs[0] * parent.width() + cs[1] * me.scale,
                 cs[2] * parent.height() + cs[3] * me.scale,
             );
-            // AutomaticCanvasSize (None 0, X 1, Y 2, XY 3) grows the canvas to hold
-            // its children + UIPadding.
             let acs = enum_u32(d.prop(r, "AutomaticCanvasSize")).unwrap_or(0);
             let held = if acs != 0 {
                 self.content_size_in(r, rect.size(), me.scale, acs, 0, rect.width())
@@ -2552,21 +3157,36 @@ impl Walk<'_, '_> {
             if acs & 2 != 0 {
                 raw.y = raw.y.max(held.y);
             }
-            let th = num(d, r, "ScrollBarThickness", 12.0) * me.scale;
-            // Studio reserves a 1 px separator beside a non-zero scrollbar.
-            let gutter = if th > 0.0 { th + 1.0 * me.scale } else { 0.0 };
+            let th = scroll_th;
+            // ScrollingFrame reserves ScrollBarThickness + BorderSizePixel (default 1 px).
+            let sf_border = num(d, r, "BorderSizePixel", 1.0).max(0.0);
+            let gutter = if th > 0.0 { th + sf_border * me.scale } else { 0.0 };
             // ScrollingDirection: X 1, Y 2, XY 4 (default).
             let sd = enum_u32(d.prop(r, "ScrollingDirection")).unwrap_or(4);
             let can_x = sd != 2;
             let can_y = sd != 1;
-            let show_v = can_y && raw.y > rect.height() + 0.5;
-            let show_h = can_x && raw.x > rect.width() + 0.5;
+            // Coupled scrollbar visibility: showing one bar shrinks the orthogonal window
+            // by `gutter`, which can push the other axis over its window too.
+            let mut show_v = can_y && raw.y > rect.height() + 0.5;
+            let mut show_h = can_x && raw.x > rect.width() + 0.5;
+            if show_v && !show_h && can_x && raw.x > (rect.width() - gutter).max(0.0) + 0.5 {
+                show_h = true;
+            }
+            if show_h && !show_v && can_y && raw.y > (rect.height() - gutter).max(0.0) + 0.5 {
+                show_v = true;
+            }
             // ScrollBarInset: None 0, ScrollBar 1, Always 2.
             let vi = enum_u32(d.prop(r, "VerticalScrollBarInset")).unwrap_or(0);
             let hi = enum_u32(d.prop(r, "HorizontalScrollBarInset")).unwrap_or(0);
-            let vpos = enum_u32(d.prop(r, "VerticalScrollBarPosition")).unwrap_or(0); // Right 0, Left 1
+            let vpos = scroll_vpos; // Right 0, Left 1
             let inset_v = if vi == 2 || (vi == 1 && show_v) { gutter } else { 0.0 };
             let inset_h = if hi == 2 || (hi == 1 && show_h) { gutter } else { 0.0 };
+            let held = if acs != 0 && (inset_v > 0.0 || inset_h > 0.0) {
+                let inset_sz = egui::vec2((rect.width() - inset_v).max(0.0), (rect.height() - inset_h).max(0.0));
+                self.content_size_in(r, inset_sz, me.scale, acs, 0, inset_sz.x)
+            } else {
+                held
+            };
             let auto_x = if acs & 1 != 0 { held.x + if inset_v > 0.0 { th } else { 0.0 } } else { 0.0 };
             let auto_y = if acs & 2 != 0 { held.y + if inset_h > 0.0 { th } else { 0.0 } } else { 0.0 };
             if acs & 1 != 0 {
@@ -2580,8 +3200,6 @@ impl Walk<'_, '_> {
                 (rect.height() - inset_h).max(0.0).max(auto_y),
             );
             let canvas = raw.max(floor);
-            // AbsoluteWindowSize subtracts the gutter whenever a scrollbar shows,
-            // independent of VerticalScrollBarInset / HorizontalScrollBarInset.
             let window = egui::vec2(
                 (rect.width() - if show_v { gutter } else { 0.0 }).max(0.0),
                 (rect.height() - if show_h { gutter } else { 0.0 }).max(0.0),
@@ -2604,32 +3222,93 @@ impl Walk<'_, '_> {
                 b.window = Some([window.x, window.y]);
                 b.canvas_fit = Some(fit);
             }
+            let left_shift = if vpos == 1 {
+                if inset_v > 0.0 { inset_v } else if show_v { gutter } else { 0.0 }
+            } else {
+                0.0
+            };
             let origin = Pos2::new(
-                rect.left() + if vpos == 1 { inset_v } else { 0.0 } - cp[0],
+                rect.left() + left_shift - cp[0],
                 rect.top() - cp[1],
             );
             let canvas_rect = Rect::from_min_size(origin, canvas);
-            // UIPadding pads inside the canvas (not added on top of CanvasSize).
             let mut inner_canvas = padded(d, r, canvas_rect, me.scale);
             if chat_style {
                 inner_canvas = inner_canvas.shrink(17.0 * me.scale);
             }
-            self.children(r, inner_canvas, me);
+            // On an AutomaticCanvasSize axis, children and layouts resolve Scale
+            // against the ScrollingFrame's window/frame axis size rather than the
+            // expanded canvas (matching Roblox's circular-dependency break).
+            if acs & 1 != 0 {
+                let auto_w = (rect.width() - inset_v).max(0.0);
+                inner_canvas.max.x = inner_canvas.min.x + auto_w;
+            }
+            if acs & 2 != 0 {
+                let auto_h = (rect.height() - inset_h).max(0.0);
+                inner_canvas.max.y = inner_canvas.min.y + auto_h;
+            }
+            self.children(r, inner_canvas, child_me);
             let st = num(d, r, "ScrollBarImageTransparency", 0.0);
+            let div_w = sf_border * me.scale;
+            if div_w > 0.0 && bg_t < 1.0 {
+                let bc = color(d, r, "BorderColor3", [0.106, 0.165, 0.208]);
+                let bcol = rgba([bc[0] * child_me.tint[0], bc[1] * child_me.tint[1], bc[2] * child_me.tint[2]], (1.0 - bg_t) * child_me.alpha);
+                if show_v && th > 0.0 {
+                    let dx = if vpos == 1 { rect.left() + th } else { rect.right() - th - div_w };
+                    let div = Rect::from_min_size(Pos2::new(dx, rect.top()), egui::vec2(div_w, rect.height()));
+                    self.push(Shape::rect_filled(div, 0.0, bcol), &child_me);
+                }
+                if show_h && th > 0.0 {
+                    let dy = rect.bottom() - th - div_w;
+                    let div = Rect::from_min_size(Pos2::new(rect.left(), dy), egui::vec2(rect.width(), div_w));
+                    self.push(Shape::rect_filled(div, 0.0, bcol), &child_me);
+                }
+            }
             if th > 0.0 && st < 1.0 {
                 if show_v {
                     let bar_x = if vpos == 1 { rect.left() } else { rect.right() - th };
                     let track = Rect::from_min_size(Pos2::new(bar_x, rect.top()), egui::vec2(th, window.y));
-                    self.scroll_bar(r, track, canvas.y, cp[1], th, st, &me, true);
+                    self.scroll_bar(r, track, canvas.y, cp[1], th, st, &child_me, true);
                 }
                 if show_h {
                     let bar_x = rect.left() + if vpos == 1 && show_v { gutter } else { 0.0 };
                     let track = Rect::from_min_size(Pos2::new(bar_x, rect.bottom() - th), egui::vec2(window.x, th));
-                    self.scroll_bar(r, track, canvas.x, cp[0], th, st, &me, false);
+                    self.scroll_bar(r, track, canvas.x, cp[0], th, st, &child_me, false);
                 }
             }
         } else {
-            self.children(r, content, me);
+            self.children(r, content, child_me);
+        }
+        if let Some((saved_items, saved_rec, reads_from, kids_from)) = cg_saved {
+            let sub_items = std::mem::replace(&mut self.items, saved_items);
+            self.rec = saved_rec;
+            let extra_reads: Vec<(Ref, Ref)> = self.gui.walk_reads[reads_from..]
+                .iter()
+                .map(|&(x, _)| (x, r))
+                .chain(self.gui.walk_kids[kids_from..].iter().map(|&k| (k, r)))
+                .collect();
+            self.gui.walk_reads.extend(extra_reads);
+            if !outer_me.aff.is_id() {
+                for h in &mut self.hits[cg_hits_start..] {
+                    if h.r != r {
+                        h.aff = h.aff.then(&outer_me.aff);
+                    }
+                }
+            }
+            self.composite_canvas_group(r, rect, corner_arr, group_c, group_t, gradient, sub_items, &outer_me);
+            let stroke_me = Down {
+                alpha: outer_me.alpha * (1.0 - group_t),
+                tint: [outer_me.tint[0] * group_c[0], outer_me.tint[1] * group_c[1], outer_me.tint[2] * group_c[2]],
+                ..outer_me
+            };
+            for b in &border_strokes {
+                self.border_stroke(b, rect, corner_arr, feather, &stroke_me);
+            }
+            if let Some((sel, is_core)) = self.selected_object() {
+                if sel == r {
+                    self.draw_selection_cursor(r, is_core, rect, corner, feather, &stroke_me);
+                }
+            }
         }
     }
 
@@ -2641,7 +3320,7 @@ impl Walk<'_, '_> {
         if view <= 0.0 || canvas_len <= view {
             return;
         }
-        let len = (view * view / canvas_len).max(2.0 * th).min(view);
+        let len = (view * view / canvas_len).max(2.0 * th + 1.0).min(view);
         let travel = (canvas_len - view).max(1e-3);
         let off = (cp / travel).clamp(0.0, 1.0) * (view - len);
         let bar = if vertical {
@@ -2737,18 +3416,15 @@ impl Walk<'_, '_> {
         }
     }
 
-    /// One Border UIStroke around `rect` (corner: its UICorner radius).
-    fn border_stroke(&mut self, b: &BorderStroke, rect: Rect, corner: f32, feather: f32, me: &Down) {
+    /// One Border UIStroke around `rect` (corner: per-corner UICorner radii).
+    fn border_stroke(&mut self, b: &BorderStroke, rect: Rect, corner: [f32; 4], feather: f32, me: &Down) {
         let d = self.input.doc;
-        let (inner, outer) = stroke_band(rect, corner, b.th, b.shift, b.join, b.outside);
+        let (inner, outer) = stroke_band_radii(rect, corner, b.th, b.shift, b.join, b.outside);
         let crisp = me.aff.is_id();
         let tint = me.tint;
         let col = [b.color[0] * tint[0], b.color[1] * tint[1], b.color[2] * tint[2]];
         let a = (1.0 - b.transparency) * me.alpha;
         let mesh = match child_of_class(d, b.stroke, "UIGradient") {
-            // Its UIGradient spans the stroke's outer box [verified: Studio
-            // 0.747 renderBorderStroke: GradientModifier::update on the box
-            // grown by the centre shift + th/2].
             Some(g) => {
                 let gr = Grad::new(d, g, rect.expand(b.shift + b.th * 0.5));
                 let f = |p: Pos2| {
@@ -2763,15 +3439,13 @@ impl Walk<'_, '_> {
     }
 
     /// Draws the keyboard / gamepad selection cursor around `r`, honoring
-    /// `GuiObject.SelectionImageObject` (e.g. CoreScripts' transparent
-    /// `noSelectionObject` suppresses the outline; a custom `UIStroke` cursor
-    /// styles it).
+    /// `GuiObject.SelectionImageObject`.
     fn draw_selection_cursor(
         &mut self,
         r: Ref,
         is_core: bool,
         rect: Rect,
-        corner: Option<f32>,
+        corner: Option<[f32; 4]>,
         feather: f32,
         me: &Down,
     ) {
@@ -2801,9 +3475,9 @@ impl Walk<'_, '_> {
                     let c = rgba(color(d, s, "Color", [1.0, 1.0, 1.0]), (1.0 - st) * me.alpha);
                     let expand = th;
                     let sel_rect = rect.expand(expand);
-                    let sel_corner = corner.map(|rad| rad + expand);
+                    let sel_corner = corner.map(|rads| rads.map(|rad| if rad >= 0.5 { rad + expand } else { 0.0 }));
                     self.push(
-                        Shape::Mesh(stroke_rounded_aa_mesh(sel_rect, sel_corner, th, feather, &|_| c).into()),
+                        Shape::Mesh(stroke_rounded_aa_mesh_radii(sel_rect, sel_corner, th, feather, &|_| c).into()),
                         me,
                     );
                     return;
@@ -2821,7 +3495,6 @@ impl Walk<'_, '_> {
                     })
                 });
                 if !bg_vis && !img_vis && !child_vis {
-                    // Explicit transparent placeholder (e.g. SettingsHub's noSelectionObject).
                     return;
                 }
             }
@@ -2833,47 +3506,86 @@ impl Walk<'_, '_> {
             (Color32::from_rgb(cr, cg, cb), 2.0, 2.0)
         };
         let sel_rect = rect.expand(expand);
-        let sel_corner = corner.map(|rad| rad + expand);
+        let sel_corner = corner.map(|rads| rads.map(|rad| if rad >= 0.5 { rad + expand } else { 0.0 }));
         self.push(
-            Shape::Mesh(stroke_rounded_aa_mesh(sel_rect, sel_corner, th, feather, &|_| c).into()),
+            Shape::Mesh(stroke_rounded_aa_mesh_radii(sel_rect, sel_corner, th, feather, &|_| c).into()),
             me,
         );
     }
 
-    /// ImageLabel / ImageButton with ImageRect*, ScaleType and UIGradient.
-    fn image(&mut self, r: Ref, rect: Rect, me: &Down, gradient: Option<Ref>, corner: Option<f32>) {
+    /// ImageLabel / ImageButton with HoverImage/PressedImage, ImageRect* (including
+    /// negative flip), ResampleMode, ScaleType, UICorner, and UIGradient.
+    #[allow(clippy::too_many_arguments)]
+    fn image(
+        &mut self,
+        r: Ref,
+        rect: Rect,
+        me: &Down,
+        gradient: Option<Ref>,
+        corner: Option<[f32; 4]>,
+        btn_hovered: bool,
+        btn_pressed: bool,
+    ) {
         let d = self.input.doc;
-        let video = matches!(d.class_of(r).as_deref(), Some("VideoFrame" | "VideoDisplay"));
+        let cls = d.class_of(r);
+        let video = matches!(cls.as_deref(), Some("VideoFrame" | "VideoDisplay"));
         let id = if video {
             self.gui.no_cache = Some("video");
             crate::runtime::domains::media::video::surface_uri(r).unwrap_or_default()
         } else {
-            text_prop(d, r, "Image")
+            let mut img_id = String::new();
+            if cls.as_deref() == Some("ImageButton") {
+                if btn_pressed {
+                    img_id = text_prop(d, r, "PressedImage");
+                }
+                if img_id.is_empty() && btn_hovered {
+                    img_id = text_prop(d, r, "HoverImage");
+                }
+            }
+            if img_id.is_empty() {
+                img_id = text_prop(d, r, "Image");
+            }
+            img_id
         };
         let it = num(d, r, if video { "VideoTransparency" } else { "ImageTransparency" }, 0.0);
         if id.is_empty() || it >= 1.0 {
             return;
         }
-        let Some((tex, [tw, th])) =
-            self.gui
-                .texture(self.ctx, self.input.store, self.input.doc_dir, &id)
-        else {
+        let pixelated = !video && enum_u32(d.prop(r, "ResampleMode")).unwrap_or(0) == 1;
+        let tex_res = if pixelated {
+            self.gui.texture_nearest(self.ctx, self.input.store, self.input.doc_dir, &id)
+        } else {
+            self.gui.texture(self.ctx, self.input.store, self.input.doc_dir, &id)
+        };
+        let Some((tex, [tw, th])) = tex_res else {
             return;
         };
         let ic = color(d, r, if video { "VideoColor3" } else { "ImageColor3" }, [1.0, 1.0, 1.0]);
         let (tw, th) = (tw as f32, th as f32);
         let off = vec2(d, r, if video { "VideoRectOffset" } else { "ImageRectOffset" }, [0.0, 0.0]);
         let sz = vec2(d, r, if video { "VideoRectSize" } else { "ImageRectSize" }, [0.0, 0.0]);
-        let src = if sz[0] > 0.0 && sz[1] > 0.0 {
-            Rect::from_min_size(Pos2::new(off[0], off[1]), egui::vec2(sz[0], sz[1]))
+        // ImageRectSize supports negative axes for horizontal/vertical flipping;
+        // clamp both endpoints into [0, tex_size] while preserving flip orientation.
+        let (src_min, src_max) = if sz[0] != 0.0 || sz[1] != 0.0 {
+            let x0 = off[0].clamp(0.0, tw);
+            let y0 = off[1].clamp(0.0, th);
+            let x1 = if sz[0] != 0.0 { (off[0] + sz[0]).clamp(0.0, tw) } else { tw };
+            let y1 = if sz[1] != 0.0 { (off[1] + sz[1]).clamp(0.0, th) } else { th };
+            (Pos2::new(x0, y0), Pos2::new(x1, y1))
         } else {
-            Rect::from_min_size(Pos2::ZERO, egui::vec2(tw, th))
+            (Pos2::ZERO, Pos2::new(tw, th))
         };
-        let uv_of = |s: Rect| {
-            Rect::from_min_max(
-                Pos2::new(s.min.x / tw, s.min.y / th),
-                Pos2::new(s.max.x / tw, s.max.y / th),
-            )
+        let src_w = src_max.x - src_min.x;
+        let src_h = src_max.y - src_min.y;
+        if src_w.abs() < 1e-4 || src_h.abs() < 1e-4 {
+            return;
+        }
+        let src_uv = Rect::from_min_max(
+            Pos2::new(src_min.x / tw, src_min.y / th),
+            Pos2::new(src_max.x / tw, src_max.y / th),
+        );
+        let uv_of = |x0: f32, y0: f32, x1: f32, y1: f32| {
+            Rect::from_min_max(Pos2::new(x0 / tw, y0 / th), Pos2::new(x1 / tw, y1 / th))
         };
         let alpha = (1.0 - it) * me.alpha;
         let tint = me.tint;
@@ -2892,139 +3604,123 @@ impl Walk<'_, '_> {
             }
             None => rgba([ic[0] * tint[0], ic[1] * tint[1], ic[2] * tint[2]], alpha),
         };
-        // Under a UIGradient the shapes are built in white (alpha =
-        // coverage), then cut along its keypoints and coloured (Grad::mesh).
         let col = |p: Pos2| if grad.is_some() { Color32::WHITE } else { paint(p) };
         let mut meshes: Vec<Mesh> = Vec::new();
         // ScaleType: Stretch 0, Slice 1, Tile 2, Fit 3, Crop 4.
         let scale_type = enum_u32(d.prop(r, "ScaleType")).unwrap_or(0);
-        // Minified Stretch / Fit / Crop images sample a smaller copy (gui.rs `mip`).
-        let tex = if matches!(scale_type, 0 | 3 | 4) && rect.width() > 0.0 && rect.height() > 0.0 {
+        // Minified Stretch / Fit / Crop images sample a mip copy (skipped for Pixelated).
+        let tex = if !pixelated && matches!(scale_type, 0 | 3 | 4) && rect.width() > 0.0 && rect.height() > 0.0 {
             let ppp = self.ctx.pixels_per_point();
-            let m = (src.width() / (rect.width() * ppp)).min(src.height() / (rect.height() * ppp));
+            let m = (src_w.abs() / (rect.width() * ppp)).min(src_h.abs() / (rect.height() * ppp));
             self.gui.mip(&id, tex, m)
         } else {
             tex
         };
-        // UICorner rounds the image too (Stretch, Fit, Crop).
+        let corner_arr = corner.unwrap_or([0.0; 4]);
+        let has_corner = corner_arr.iter().any(|&rad| rad >= 0.5);
         let feather = 1.0 / self.ctx.pixels_per_point().max(1e-3);
-        let quad = |dst: Rect, uv: Rect| match corner.filter(|c| *c >= 0.5) {
-            Some(c) => rounded_quad_mesh(dst, uv, tex, &col, c, feather),
-            None => quad_mesh(dst, uv, tex, &col, 1),
+        let quad = |dst: Rect, uv: Rect| {
+            if has_corner {
+                rounded_quad_mesh_radii(dst, uv, tex, &col, corner_arr, feather)
+            } else {
+                quad_mesh(dst, uv, tex, &col, 1)
+            }
         };
         match scale_type {
             1 => {
+                let abs_w = src_w.abs();
+                let abs_h = src_h.abs();
                 let sc = match d.prop(r, "SliceCenter") {
                     Some(Variant::Rect(rc)) => Rect::from_min_max(
                         Pos2::new(rc.min.x, rc.min.y),
                         Pos2::new(rc.max.x, rc.max.y),
                     ),
-                    _ => Rect::from_min_size(Pos2::ZERO, src.size()),
+                    _ => Rect::from_min_size(Pos2::ZERO, egui::vec2(abs_w, abs_h)),
                 };
                 let k = num(d, r, "SliceScale", 1.0) * me.scale;
-                let xs = [
-                    src.left(),
-                    src.left() + sc.left(),
-                    src.left() + sc.right(),
-                    src.right(),
-                ];
-                let ys = [
-                    src.top(),
-                    src.top() + sc.top(),
-                    src.top() + sc.bottom(),
-                    src.bottom(),
-                ];
-                // A target smaller than its corners shrinks them in
-                // proportion (each axis on its own); the middle gets nothing.
+                let fx = |v: f32| src_min.x + v * src_w.signum();
+                let fy = |v: f32| src_min.y + v * src_h.signum();
+                let xs = [fx(0.0), fx(sc.left()), fx(sc.right()), fx(abs_w)];
+                let ys = [fy(0.0), fy(sc.top()), fy(sc.bottom()), fy(abs_h)];
                 let fit = |a: f32, b: f32, room: f32| {
                     let (a, b) = (a.max(0.0), b.max(0.0));
                     let f = if a + b > room && a + b > 0.0 { room.max(0.0) / (a + b) } else { 1.0 };
                     (a * f, b * f)
                 };
-                let (dl, dr) = fit(sc.left() * k, (src.width() - sc.right()) * k, rect.width());
-                let (dt, db) = fit(sc.top() * k, (src.height() - sc.bottom()) * k, rect.height());
-                let dx = [
-                    rect.left(),
-                    rect.left() + dl,
-                    rect.right() - dr,
-                    rect.right(),
-                ];
-                let dy = [
-                    rect.top(),
-                    rect.top() + dt,
-                    rect.bottom() - db,
-                    rect.bottom(),
-                ];
+                let (dl, dr) = fit(sc.left() * k, (abs_w - sc.right()) * k, rect.width());
+                let (dt, db) = fit(sc.top() * k, (abs_h - sc.bottom()) * k, rect.height());
+                let dx = [rect.left(), rect.left() + dl, rect.right() - dr, rect.right()];
+                let dy = [rect.top(), rect.top() + dt, rect.bottom() - db, rect.bottom()];
                 for j in 0..3 {
                     for i in 0..3 {
-                        let dst = Rect::from_min_max(
-                            Pos2::new(dx[i], dy[j]),
-                            Pos2::new(dx[i + 1], dy[j + 1]),
-                        );
+                        let dst = Rect::from_min_max(Pos2::new(dx[i], dy[j]), Pos2::new(dx[i + 1], dy[j + 1]));
                         if dst.width() > 0.0 && dst.height() > 0.0 {
-                            meshes.push(quad_mesh(
-                                dst,
-                                uv_of(Rect::from_min_max(
-                                    Pos2::new(xs[i], ys[j]),
-                                    Pos2::new(xs[i + 1], ys[j + 1]),
-                                )),
-                                tex,
-                                &col,
-                                1,
-                            ));
+                            let mut m = quad_mesh(dst, uv_of(xs[i], ys[j], xs[i + 1], ys[j + 1]), tex, &col, 1);
+                            if has_corner {
+                                m = clip_mesh_rounded(m, rect, corner_arr);
+                            }
+                            if !m.indices.is_empty() {
+                                meshes.push(m);
+                            }
                         }
                     }
                 }
             }
             2 => {
                 let ts = udim2(d, r, "TileSize");
-                let tsz = egui::vec2(
+                let mut tsz = egui::vec2(
                     (ts[0] * rect.width() + ts[1] * me.scale).max(1.0),
                     (ts[2] * rect.height() + ts[3] * me.scale).max(1.0),
                 );
-                let (nx, ny) = (
-                    (rect.width() / tsz.x).ceil() as usize,
-                    (rect.height() / tsz.y).ceil() as usize,
-                );
-                if nx * ny <= 4096 {
-                    for j in 0..ny {
-                        for i in 0..nx {
-                            let dst = Rect::from_min_size(
-                                Pos2::new(
-                                    rect.left() + i as f32 * tsz.x,
-                                    rect.top() + j as f32 * tsz.y,
-                                ),
-                                tsz,
-                            );
-                            let vis = dst.intersect(rect);
-                            let s = Rect::from_min_max(
-                                Pos2::new(
-                                    src.left() + (vis.left() - dst.left()) / tsz.x * src.width(),
-                                    src.top() + (vis.top() - dst.top()) / tsz.y * src.height(),
-                                ),
-                                Pos2::new(
-                                    src.left() + (vis.right() - dst.left()) / tsz.x * src.width(),
-                                    src.top() + (vis.bottom() - dst.top()) / tsz.y * src.height(),
-                                ),
-                            );
-                            meshes.push(quad_mesh(vis, uv_of(s), tex, &col, 1));
+                let mut nx = (rect.width() / tsz.x).ceil().max(1.0) as usize;
+                let mut ny = (rect.height() / tsz.y).ceil().max(1.0) as usize;
+                if nx.saturating_mul(ny) > 4096 {
+                    let scale_up = ((nx as f32 * ny as f32) / 4096.0).sqrt();
+                    tsz *= scale_up;
+                    nx = (rect.width() / tsz.x).ceil().max(1.0) as usize;
+                    ny = (rect.height() / tsz.y).ceil().max(1.0) as usize;
+                }
+                for j in 0..ny {
+                    for i in 0..nx {
+                        let dst = Rect::from_min_size(
+                            Pos2::new(rect.left() + i as f32 * tsz.x, rect.top() + j as f32 * tsz.y),
+                            tsz,
+                        );
+                        let vis = dst.intersect(rect);
+                        if vis.width() <= 0.0 || vis.height() <= 0.0 {
+                            continue;
+                        }
+                        let u0 = src_min.x + (vis.left() - dst.left()) / tsz.x * src_w;
+                        let v0 = src_min.y + (vis.top() - dst.top()) / tsz.y * src_h;
+                        let u1 = src_min.x + (vis.right() - dst.left()) / tsz.x * src_w;
+                        let v1 = src_min.y + (vis.bottom() - dst.top()) / tsz.y * src_h;
+                        let mut m = quad_mesh(vis, uv_of(u0, v0, u1, v1), tex, &col, 1);
+                        if has_corner {
+                            m = clip_mesh_rounded(m, rect, corner_arr);
+                        }
+                        if !m.indices.is_empty() {
+                            meshes.push(m);
                         }
                     }
                 }
             }
             3 => {
-                let k = (rect.width() / src.width()).min(rect.height() / src.height());
-                meshes.push(quad(Rect::from_center_size(rect.center(), src.size() * k), uv_of(src)));
+                let k = (rect.width() / src_w.abs()).min(rect.height() / src_h.abs());
+                let dst = Rect::from_center_size(rect.center(), egui::vec2(src_w.abs(), src_h.abs()) * k);
+                meshes.push(quad(dst, src_uv));
             }
             4 => {
-                let k = (rect.width() / src.width()).max(rect.height() / src.height());
-                let shown = Rect::from_center_size(
-                    src.center(),
-                    egui::vec2(rect.width() / k, rect.height() / k),
-                );
-                meshes.push(quad(rect, uv_of(shown)));
+                let k = (rect.width() / src_w.abs()).max(rect.height() / src_h.abs());
+                let shown_w = (rect.width() / k) * src_w.signum();
+                let shown_h = (rect.height() / k) * src_h.signum();
+                let cx = (src_min.x + src_max.x) * 0.5;
+                let cy = (src_min.y + src_max.y) * 0.5;
+                meshes.push(quad(
+                    rect,
+                    uv_of(cx - shown_w * 0.5, cy - shown_h * 0.5, cx + shown_w * 0.5, cy + shown_h * 0.5),
+                ));
             }
-            _ => meshes.push(quad(rect, uv_of(src))),
+            _ => meshes.push(quad(rect, src_uv)),
         }
         for m in meshes {
             let m = match &grad {
@@ -3064,121 +3760,98 @@ impl Walk<'_, '_> {
             raw_text.clone()
         };
         let max_vis = num(d, r, "MaxVisibleGraphemes", -1.0) as i32;
-        if !is_placeholder && max_vis >= 0 {
-            text = textbox::limit_visible_graphemes(&text, max_vis).to_string();
-        }
         let font = font_of(d, r);
         let family = self.gui.family(self.ctx, self.input.store, &font);
-        let bold_face = font.1 >= 600;
-        let rich = boolp(d, r, "RichText", false);
+        // Disable RichText while a TextBox is actively focused for editing.
+        let rich = boolp(d, r, "RichText", false) && !(is_textbox && focused);
         let wrapped = boolp(d, r, "TextWrapped", false);
         let scaled = boolp(d, r, "TextScaled", false);
         let line_height = num(d, r, "LineHeight", 1.0);
         let tsc = child_of_class(d, r, "UITextSizeConstraint");
-        let truncate = enum_u32(d.prop(r, "TextTruncate")).unwrap_or(0) != 0;
+        // TextTruncate: None 0, AtEnd 1, SplitWord 2.
+        let trunc_mode = enum_u32(d.prop(r, "TextTruncate")).unwrap_or(0);
+        let truncate = trunc_mode != 0;
         // TextXAlignment: Left 0, Right 1, Center 2. TextYAlignment: Top 0, Center 1, Bottom 2.
         let xa = enum_u32(d.prop(r, "TextXAlignment")).unwrap_or(2);
         let ya = enum_u32(d.prop(r, "TextYAlignment")).unwrap_or(1);
         let tint = me.tint;
         let alpha = me.alpha;
         let ui_scale = me.scale;
-        // Roblox sizes a font so a line (ascent + descent) is TextSize tall;
-        // egui sizes by the em. This family's line height per em, measured once.
         let em_per_size = self.em_per_size(&family);
         note_text_face(self.ctx, &font, &family, em_per_size);
         let mut runs = if rich {
-            rich_runs(&text)
+            let mut rlist = rich_runs(&text);
+            if !is_placeholder && max_vis >= 0 {
+                rlist = truncate_runs_graphemes(rlist, max_vis);
+            }
+            rlist
         } else {
+            if !is_placeholder && max_vis >= 0 {
+                text = textbox::limit_visible_graphemes(&text, max_vis).to_string();
+            }
             vec![Run {
                 text: apply_font_ligatures(&family, &text).into_owned(),
-                bold: false,
                 italic: font.2,
-                underline: false,
-                strike: false,
-                color: None,
-                size: None,
-                transparency: None,
-                stroke_transparency: None,
+                ..Default::default()
             }]
         };
-        if rich {
-            for run in &mut runs {
-                if let Cow::Owned(s) = apply_font_ligatures(&family, &run.text) {
+        // Resolve per-run egui font family + em ratio (supports <font face/family/weight>, <b>, <i>).
+        let base_is_italic_file = matches!(&family, FontFamily::Name(n) if n.contains("Italic") || n.contains("Oblique"));
+        let mut run_fonts: Vec<(FontFamily, f32, bool, bool)> = Vec::with_capacity(runs.len());
+        for run in &mut runs {
+            if rich {
+                let rf = resolve_run_font(&font, run);
+                let (fam, em, real_it, has_b) = if rf == font {
+                    (family.clone(), em_per_size, base_is_italic_file, font.1 >= 600)
+                } else {
+                    let fam = self.gui.family(self.ctx, self.input.store, &rf);
+                    let em = self.em_per_size(&fam);
+                    note_text_face(self.ctx, &rf, &fam, em);
+                    let r_it = matches!(&fam, FontFamily::Name(n) if n.contains("Italic") || n.contains("Oblique"))
+                        || (rf.2 && fam != family);
+                    let h_b = rf.1 >= 600 && (font.1 >= 600 || fam != family);
+                    (fam, em, r_it, h_b)
+                };
+                if let Cow::Owned(s) = apply_font_ligatures(&fam, &run.text) {
                     run.text = s;
                 }
+                run_fonts.push((fam, em, real_it, has_b));
+            } else {
+                run_fonts.push((family.clone(), em_per_size, base_is_italic_file, font.1 >= 600));
             }
         }
-        // RichText <b>, <i>, <b><i>: load the family's bold / italic / bold-italic faces.
-        let italic_face = font.2;
-        let base_is_italic_file = matches!(&family, FontFamily::Name(n) if n.contains("Italic") || n.contains("Oblique"));
-        let bold_family = if rich && !bold_face && runs.iter().any(|r| r.bold && !r.italic) {
-            let bf = (font.0.clone(), 700, font.2);
-            let fam = self.gui.family(self.ctx, self.input.store, &bf);
-            let em = self.em_per_size(&fam);
-            note_text_face(self.ctx, &bf, &fam, em);
-            Some((fam, em))
-        } else {
-            None
-        };
-        let italic_family = if rich && !italic_face && runs.iter().any(|r| r.italic && !r.bold) {
-            let itf = (font.0.clone(), font.1, true);
-            let fam = self.gui.family(self.ctx, self.input.store, &itf);
-            let em = self.em_per_size(&fam);
-            note_text_face(self.ctx, &itf, &fam, em);
-            Some((fam, em))
-        } else {
-            None
-        };
-        let bold_italic_family = if rich && !(bold_face && italic_face) && runs.iter().any(|r| r.bold && r.italic) {
-            let bif = (font.0.clone(), 700, true);
-            let fam = self.gui.family(self.ctx, self.input.store, &bif);
-            let em = self.em_per_size(&fam);
-            note_text_face(self.ctx, &bif, &fam, em);
-            Some((fam, em))
-        } else {
-            None
-        };
         let legacy_scale = legacy_text_scale(&font);
         let build = |size: f32, wrap: bool| -> LayoutJob {
             let mut job = LayoutJob::default();
-            for run in &runs {
-                let rs = safe_font_size(run.size.map(|s| s * ui_scale * legacy_scale).unwrap_or(size));
+            for (run, (fam, em, real_italic, has_bold)) in runs.iter().zip(&run_fonts) {
+                let mut rs = run.size.map(|s| s * ui_scale * legacy_scale).unwrap_or(size);
+                if run.smallcaps {
+                    rs *= 0.78;
+                }
+                let rs = safe_font_size(rs);
                 let c = run.color.unwrap_or(col);
                 let color = rgba(
                     [c[0] * tint[0], c[1] * tint[1], c[2] * tint[2]],
                     (1.0 - run.transparency.unwrap_or(tt)) * alpha,
                 );
-                let (fam, em, real_italic, has_bold) = match (run.bold, run.italic) {
-                    (true, true) => match &bold_italic_family {
-                        Some((bf, be)) => (bf.clone(), *be, *bf != family, true),
-                        None => match (&bold_family, &italic_family) {
-                            (Some((bf, be)), _) => (bf.clone(), *be, base_is_italic_file, true),
-                            (_, Some((itf, ite))) => (itf.clone(), *ite, *itf != family, bold_face),
-                            _ => (family.clone(), em_per_size, base_is_italic_file, bold_face),
-                        },
-                    },
-                    (true, false) => match &bold_family {
-                        Some((bf, be)) => (bf.clone(), *be, base_is_italic_file, true),
-                        None => (family.clone(), em_per_size, base_is_italic_file, bold_face),
-                    },
-                    (false, true) => match &italic_family {
-                        Some((itf, ite)) => (itf.clone(), *ite, *itf != family, bold_face),
-                        None => (family.clone(), em_per_size, base_is_italic_file, bold_face),
-                    },
-                    (false, false) => (family.clone(), em_per_size, base_is_italic_file, bold_face),
-                };
-                let mut f = TextFormat::simple(FontId::new(safe_font_size(rs * em), fam), color);
+                let mut f = TextFormat::simple(FontId::new(safe_font_size(rs * *em), fam.clone()), color);
                 f.studio_text_size = Some(rs);
                 f.line_height = Some(rs * line_height);
-                f.italics = run.italic && !real_italic;
+                f.italics = run.italic && !*real_italic;
                 if run.underline {
                     f.underline = Stroke::new((rs / 14.0).max(1.0), color);
                 }
                 if run.strike {
                     f.strikethrough = Stroke::new((rs / 14.0).max(1.0), color);
                 }
-                if run.bold && !has_bold {
-                    // Faux bold: egui has no synthetic bold, so a little extra spacing.
+                if let Some(mc) = run.mark_color {
+                    let mtr = run.mark_transparency.unwrap_or(0.0).clamp(0.0, 1.0);
+                    f.background = rgba(
+                        [mc[0] * tint[0], mc[1] * tint[1], mc[2] * tint[2]],
+                        (1.0 - mtr) * alpha,
+                    );
+                }
+                if (run.bold || run.weight.is_some_and(|w| w >= 600)) && !*has_bold {
                     f.extra_letter_spacing = rs * 0.04;
                 }
                 job.append(&run.text, 0.0, f);
@@ -3191,7 +3864,14 @@ impl Walk<'_, '_> {
             if truncate {
                 if !wrap {
                     job.wrap.max_rows = 1;
-                    job.wrap.break_anywhere = true;
+                    job.wrap.break_anywhere = trunc_mode == 2;
+                } else {
+                    let row_step = (size * line_height).max(1.0);
+                    let max_rows = ((rect.height() + size * (line_height - 1.0) + 0.5) / row_step)
+                        .floor()
+                        .max(1.0) as usize;
+                    job.wrap.max_rows = max_rows;
+                    job.wrap.break_anywhere = trunc_mode == 2;
                 }
                 job.wrap.overflow_character = Some('…');
             }
@@ -3200,8 +3880,6 @@ impl Walk<'_, '_> {
                 1 => egui::Align::RIGHT,
                 _ => egui::Align::Center,
             };
-            // A right or centred "1 " keeps its space's width (Studio:
-            // InCommand's line numbers, ref/corpus/screens/incommand-click-display.jpg).
             job.keep_trailing_whitespace = true;
             job.round_output_to_gui = false;
             job
@@ -3218,18 +3896,20 @@ impl Walk<'_, '_> {
             }
         }
         size = safe_font_size(size);
-        if text.is_empty() && !focused {
+        let empty_runs = runs.iter().all(|run| run.text.is_empty());
+        if empty_runs && !focused {
             return (Some([0.0, size]), size <= rect.height() + 0.5);
         }
         let has_custom_size = rich && runs.iter().any(|r| r.size.is_some());
         let simple = !rich && !truncate && single_line_ascii(&text);
         let mut fitted = Some(size);
         if scaled {
-            let max = tsc
+            let max = (tsc
                 .map(|c| num(d, c, "MaxTextSize", 100.0))
                 .unwrap_or(100.0)
                 .min(100.0)
-                * me.scale.max(1.0);
+                * me.scale.max(1.0))
+                .max(1.0);
             #[cfg(target_arch = "wasm32")]
             let max = if rustudio_core::rustudio_settings::mobile_ui() {
                 max.min(64.0)
@@ -3242,9 +3922,6 @@ impl Walk<'_, '_> {
                 if let Some(c) = tsc {
                     size = size.max(num(d, c, "MinTextSize", 1.0) * me.scale);
                 }
-                // On mobile browsers, quantize dynamic TextScaled sizes so
-                // moving BillboardGuis / floating damage numbers don't thrash
-                // the font atlas with dozens of distinct rasterized sizes.
                 #[cfg(target_arch = "wasm32")]
                 if rustudio_core::rustudio_settings::mobile_ui() {
                     size = if self.screen.is_none() {
@@ -3283,21 +3960,15 @@ impl Walk<'_, '_> {
         if galley.is_none() {
             self.gui.no_cache = Some("text deferred");
         }
-        // A deferred size or layout (a press's UIScale dip, a tween) draws
-        // the text as it was until its turn comes.
         let Some(galley) = self.gui.text_fit.drawn(ctx, r, galley) else {
             return (None, false);
         };
         let gs = galley.size();
-        // Roblox LineHeight adds spacing between lines only; epaint pads each
-        // row below the glyphs to `size * line_height`, so align vertically by
-        // the visual glyph block height rather than the padded galley height.
         let vis_h = if has_custom_size && (line_height - 1.0).abs() < 1e-4 {
             gs.y
         } else {
             text_rows_height(galley.rows.len(), size, line_height)
         };
-        // The galley's rows are aligned around x by its halign.
         let x = match xa {
             0 => rect.left(),
             1 => rect.right(),
@@ -3308,7 +3979,6 @@ impl Walk<'_, '_> {
             2 => rect.bottom() - vis_h,
             _ => rect.center().y - vis_h * 0.5,
         };
-        // Sync script cursor/selection writes so drawing reflects live CursorPosition/SelectionStart.
         let (tb_cur, tb_sel) = if focused {
             let sh = super::share();
             let c = sh.tb_cursor.get(&r).copied().unwrap_or(self.gui.tb_cursor);
@@ -3324,7 +3994,6 @@ impl Walk<'_, '_> {
             let clamped = textbox::clamp_byte_pos(&text, (b - 1) as usize);
             text[..clamped].chars().count()
         };
-        // Caret position in galley-local coordinates (for horizontal scrolling & drawing).
         let caret_local_rect = if focused {
             if is_placeholder || text.is_empty() {
                 let cx = 0.0;
@@ -3336,8 +4005,6 @@ impl Walk<'_, '_> {
         } else {
             Rect::NOTHING
         };
-        // Horizontal scrolling for non-wrapped, non-scaled TextBoxes (or focused inline-edited
-        // text labels/buttons) when text overflows.
         let mut scroll_x = 0.0f32;
         let mut text_down = *me;
         if (is_textbox || focused) && !wrapped && !scaled && rect.width() > 0.0 {
@@ -3359,7 +4026,6 @@ impl Walk<'_, '_> {
             } else {
                 self.gui.tb_scroll.remove(&r);
             }
-            // Clip overflowing TextBox text/placeholder/selection/caret to the TextBox bounds.
             if me.aff.is_id() && (focused || scroll_x > 0.0 || content_w > view_w || boolp(d, r, "ClipsDescendants", false)) {
                 text_down.clip = me.clip.intersect(rect);
             }
@@ -3415,75 +4081,103 @@ impl Walk<'_, '_> {
                 }
             }
         }
-        // A Contextual UIStroke: every glyph's outline stroked Thickness to
-        // each side, drawn under the text, in its own transparency
-        // (TextTransparency 1 leaves hollow letters) and joins. It takes
-        // the place of TextStrokeColor3 / TextStrokeTransparency.
-        // [verified: Studio 0.747 TextStrokeModifier::buildTextStrokeInfo,
-        // TextRender::applyCompiledStrokeData, GlyphRenderer::getGlyphUVs;
-        // Roblox docs: UIStroke.Transparency]
+        // UIShadow with Mode = Text (1): drawn behind text strokes and fill.
+        self.text_shadows(r, box_rect, pos, &galley, &text_down);
+        // Contextual UIStroke, RichText <stroke>, or legacy TextStrokeTransparency.
         let ui = ui_stroke.and_then(|s| {
             let st = num(d, s, "Transparency", 0.0);
-            // ScaledSize: Thickness × the text size (at most 100); FixedSize:
-            // pixels, grown by UIScale.
             let th = num(d, s, "Thickness", 1.0)
                 * if enum_u32(d.prop(s, "StrokeSizingMode")).unwrap_or(0) == 1 { size.min(100.0) } else { me.scale };
             (th > 0.0 && st < 1.0).then_some((s, th, st))
         });
-        if let Some((s, th, st)) = ui {
-            let join = match StrokeJoin::from_enum(enum_u32(d.prop(s, "LineJoinMode")).unwrap_or(0)) {
-                StrokeJoin::Round => OutlineJoin::Round,
-                StrokeJoin::Bevel => OutlineJoin::Bevel,
-                StrokeJoin::Miter => OutlineJoin::Miter,
-            };
-            let sc = color(d, s, "Color", [0.0, 0.0, 0.0]);
-            let sc = [sc[0] * tint[0], sc[1] * tint[1], sc[2] * tint[2]];
-            // Each section's run: a RichText run's own stroke transparency,
-            // and none on a run that is fully transparent.
-            let mut run_starts = Vec::with_capacity(runs.len());
-            let mut at = 0;
-            for run in &runs {
-                run_starts.push(at);
-                at += run.text.len();
-            }
-            let mut job = (*galley.job).clone();
-            for sec in &mut job.sections {
-                let run = run_starts
-                    .partition_point(|&b| b <= sec.byte_range.start.0)
-                    .checked_sub(1)
-                    .and_then(|k| runs.get(k));
-                let a = match run {
-                    Some(run) if run.transparency.is_some_and(|t| t >= 1.0) => 0.0,
-                    Some(run) => 1.0 - run.stroke_transparency.unwrap_or(st),
-                    None => 1.0 - st,
+        let has_rich_stroke = rich
+            && runs.iter().any(|run| {
+                run.stroke_color.is_some()
+                    || run.stroke_thickness.is_some_and(|t| t > 0.0)
+                    || run.stroke_joins.is_some()
+            });
+        if ui.is_some() || has_rich_stroke {
+            let (base_sc, base_th, base_st, base_join, stroke_grad) = if let Some((s, th, st)) = ui {
+                let j = match StrokeJoin::from_enum(enum_u32(d.prop(s, "LineJoinMode")).unwrap_or(0)) {
+                    StrokeJoin::Round => OutlineJoin::Round,
+                    StrokeJoin::Bevel => OutlineJoin::Bevel,
+                    StrokeJoin::Miter => OutlineJoin::Miter,
                 };
-                let f = &mut sec.format;
-                f.color = rgba(sc, a * alpha);
-                f.outline = Some(GlyphOutline { radius: th, join });
-                f.underline = Stroke::NONE;
-                f.strikethrough = Stroke::NONE;
-                f.background = Color32::TRANSPARENT;
+                let sc = color(d, s, "Color", [0.0, 0.0, 0.0]);
+                (sc, th, st, j, child_of_class(d, s, "UIGradient"))
+            } else {
+                ([0.0, 0.0, 0.0], 0.0, 1.0, OutlineJoin::Round, None)
+            };
+            let mut job = LayoutJob::default();
+            job.wrap = galley.job.wrap.clone();
+            job.halign = galley.job.halign;
+            job.keep_trailing_whitespace = galley.job.keep_trailing_whitespace;
+            job.round_output_to_gui = galley.job.round_output_to_gui;
+            for (run, (fam, em, real_italic, has_bold)) in runs.iter().zip(&run_fonts) {
+                let mut rs = run.size.map(|s| s * ui_scale * legacy_scale).unwrap_or(size);
+                if run.smallcaps {
+                    rs *= 0.78;
+                }
+                let rs = safe_font_size(rs);
+                let r_sc = run.stroke_color.unwrap_or(base_sc);
+                let r_sc = [r_sc[0] * tint[0], r_sc[1] * tint[1], r_sc[2] * tint[2]];
+                let has_tag = run.stroke_color.is_some()
+                    || run.stroke_thickness.is_some()
+                    || run.stroke_joins.is_some();
+                let r_th = run
+                    .stroke_thickness
+                    .map(|t| t * me.scale)
+                    .unwrap_or(if has_tag { 1.0 * me.scale } else { base_th });
+                let r_join = run
+                    .stroke_joins
+                    .map(|j| match StrokeJoin::from_enum(j) {
+                        StrokeJoin::Round => OutlineJoin::Round,
+                        StrokeJoin::Bevel => OutlineJoin::Bevel,
+                        StrokeJoin::Miter => OutlineJoin::Miter,
+                    })
+                    .unwrap_or(base_join);
+                let a = if run.transparency.is_some_and(|t| t >= 1.0) {
+                    0.0
+                } else {
+                    let st = run.stroke_transparency.unwrap_or(if has_tag { 0.0 } else { base_st });
+                    (1.0 - st).clamp(0.0, 1.0)
+                };
+                let (color, outline) = if r_th > 0.0 && a > 0.0 {
+                    (rgba(r_sc, a * alpha), Some(GlyphOutline { radius: r_th, join: r_join }))
+                } else {
+                    (Color32::TRANSPARENT, None)
+                };
+                let mut f = TextFormat::simple(FontId::new(safe_font_size(rs * *em), fam.clone()), color);
+                f.studio_text_size = Some(rs);
+                f.line_height = Some(rs * line_height);
+                f.italics = run.italic && !*real_italic;
+                f.outline = outline;
+                if (run.bold || run.weight.is_some_and(|w| w >= 600)) && !*has_bold {
+                    f.extra_letter_spacing = rs * 0.04;
+                }
+                job.append(&run.text, 0.0, f);
             }
             match self.gui.text_fit.layout(ctx, job) {
                 Some(ring) => {
-                    // Its UIGradient spans the object's box.
-                    let ring = match child_of_class(d, s, "UIGradient") {
+                    let ring = match stroke_grad {
                         Some(g) => {
                             let gl = GradLut::new(d, g, box_rect);
                             recolor_galley(&ring, pos, None, |p, c| gl.tint(p, c))
                         }
                         None => ring,
                     };
-                    self.push(Shape::Text(TextShape::new(pos, ring, rgba(sc, (1.0 - st) * alpha))), &text_down);
+                    self.push(Shape::Text(TextShape::new(pos, ring, Color32::TRANSPARENT)), &text_down);
                 }
                 None => self.gui.no_cache = Some("text deferred"),
             }
         } else if num(d, r, "TextStrokeTransparency", 1.0) < 1.0 {
             let stroke_t = num(d, r, "TextStrokeTransparency", 1.0);
             let th = me.scale.max(1.0);
+            let sc = color(d, r, "TextStrokeColor3", [0.0, 0.0, 0.0]);
+            // Legacy TextStrokeTransparency is independent of TextTransparency.
             let c = rgba(
-                color(d, r, "TextStrokeColor3", [0.0, 0.0, 0.0]),
-                (1.0 - stroke_t) * (1.0 - tt) * me.alpha,
+                [sc[0] * tint[0], sc[1] * tint[1], sc[2] * tint[2]],
+                (1.0 - stroke_t) * me.alpha,
             );
             let skip_transparent = rich
                 && runs
@@ -3598,13 +4292,24 @@ impl Walk<'_, '_> {
     /// image; a ViewportFrame in a SurfaceGui / BillboardGui under
     /// Workspace draws nothing at all (one in PlayerGui / StarterGui with
     /// an Adornee does).
-    fn viewport_frame(&mut self, r: Ref, rect: Rect, me: &Down) {
+    fn viewport_frame(
+        &mut self,
+        r: Ref,
+        rect: Rect,
+        me: &Down,
+        corner: Option<[f32; 4]>,
+        gradient: Option<Ref>,
+    ) {
         let d = self.input.doc;
         if d.workspace().is_some_and(|w| d.is_ancestor(w, r)) {
             return;
         }
         let it = num(d, r, "ImageTransparency", 0.0);
         let ic = color(d, r, "ImageColor3", [1.0, 1.0, 1.0]);
+        let corner_arr = corner.unwrap_or([0.0; 4]);
+        let has_corner = corner_arr.iter().any(|&rad| rad >= 0.5);
+        let feather = 1.0 / self.ctx.pixels_per_point().max(1e-3);
+        let grad = gradient.map(|g| Grad::new(d, g, rect));
         // Every frame renders, from its camera or else its own CameraCFrame
         // (gui.rs `vf_camera`); one holding nothing is its background alone,
         // drawn here without a render target.
@@ -3612,8 +4317,43 @@ impl Walk<'_, '_> {
             let bt = num(d, r, "BackgroundTransparency", 0.0);
             let bg = color(d, r, "BackgroundColor3", [1.0, 1.0, 1.0]);
             if bt < 1.0 {
-                let c = rgba(std::array::from_fn(|k| bg[k] * ic[k] * me.tint[k]), (1.0 - bt) * (1.0 - it) * me.alpha);
-                self.push(Shape::rect_filled(rect, 0.0, c), me);
+                let base_c = std::array::from_fn::<f32, 3, _>(|k| bg[k] * ic[k] * me.tint[k]);
+                let alpha = (1.0 - bt) * (1.0 - it) * me.alpha;
+                let paint = |p: Pos2| match &grad {
+                    Some(g) => {
+                        let (gc, gt) = g.at(p);
+                        rgba([base_c[0] * gc[0], base_c[1] * gc[1], base_c[2] * gc[2]], alpha * (1.0 - gt))
+                    }
+                    None => rgba(base_c, alpha),
+                };
+                let m = if has_corner {
+                    let shape = fill_rounded_aa_mesh_radii(
+                        rect,
+                        corner_arr,
+                        feather,
+                        None,
+                        egui::TextureId::default(),
+                        &|p| if grad.is_some() { Color32::WHITE } else { paint(p) },
+                        grad.is_some(),
+                    );
+                    match &grad {
+                        Some(g) => g.mesh(shape, &paint),
+                        None => shape,
+                    }
+                } else {
+                    let shape = quad_mesh(
+                        rect,
+                        Rect::from_min_max(egui::epaint::WHITE_UV, egui::epaint::WHITE_UV),
+                        egui::TextureId::default(),
+                        &|p| if grad.is_some() { Color32::WHITE } else { paint(p) },
+                        1,
+                    );
+                    match &grad {
+                        Some(g) => g.mesh(shape, &paint),
+                        None => shape,
+                    }
+                };
+                self.push(Shape::Mesh(m.into()), me);
             }
             return;
         }
@@ -3629,12 +4369,64 @@ impl Walk<'_, '_> {
             self.gui.no_cache = Some("viewport frame target");
             return;
         };
-        let mut m = Mesh::with_texture(id);
-        m.add_rect_with_uv(rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), rgba(std::array::from_fn(|k| ic[k]*me.tint[k]), (1.0-it)*me.alpha));
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        let base_c = std::array::from_fn::<f32, 3, _>(|k| ic[k] * me.tint[k]);
+        let alpha = (1.0 - it) * me.alpha;
+        let paint = |p: Pos2| match &grad {
+            Some(g) => {
+                let (gc, gt) = g.at(p);
+                rgba([base_c[0] * gc[0], base_c[1] * gc[1], base_c[2] * gc[2]], alpha * (1.0 - gt))
+            }
+            None => rgba(base_c, alpha),
+        };
+        let shape = if has_corner {
+            rounded_quad_mesh_radii(
+                rect,
+                uv,
+                id,
+                &|p| if grad.is_some() { Color32::WHITE } else { paint(p) },
+                corner_arr,
+                feather,
+            )
+        } else {
+            quad_mesh(rect, uv, id, &|p| if grad.is_some() { Color32::WHITE } else { paint(p) }, 1)
+        };
+        let m = match &grad {
+            Some(g) => g.mesh(shape, &paint),
+            None => shape,
+        };
         let mut inside = *me;
         inside.clip = me.clip.intersect(rect);
         self.push(Shape::Mesh(m.into()), &inside);
     }
+}
+
+/// Resolves the `(family_uri, weight, italic)` font spec for a RichText `Run`
+/// given the text object's base font, applying `<font face/family/weight>`,
+/// `<b>`, and `<i>`.
+fn resolve_run_font(base: &(String, u32, bool), run: &Run) -> (String, u32, bool) {
+    let (mut fam, mut weight, mut italic) = if let Some(face) = &run.font_face {
+        let trimmed = face.trim();
+        if trimmed.contains("://") || trimmed.ends_with(".json") {
+            (crate::font_enum::drawn_family(trimmed), base.1, base.2)
+        } else {
+            legacy_font(trimmed)
+        }
+    } else {
+        base.clone()
+    };
+    if let Some(w) = run.weight {
+        weight = w;
+    } else if run.bold && weight < 600 {
+        weight = 700;
+    }
+    if run.italic {
+        italic = true;
+    }
+    if fam.is_empty() {
+        fam = base.0.clone();
+    }
+    (fam, weight, italic)
 }
 
 /// UIFlexItem (grow, shrink) ratios:
@@ -4607,7 +5399,7 @@ mod layout_tests {
             .with_property("AspectRatio", 0.5f32)
             .with_property("AspectType", Enum::from_u32(1))
             .with_property("DominantAxis", Enum::from_u32(0)));
-        // AutomaticSize runs after UISizeConstraint: grows to child 150x80 despite MaxSize 90x50.
+        // AutomaticSize runs before UISizeConstraint: child 150x80 is clamped to MaxSize 90x50.
         let auto_sc = doc.dom.insert(page, InstanceBuilder::new("Frame")
             .with_property("AutomaticSize", Enum::from_u32(3)));
         doc.dom.insert(auto_sc, InstanceBuilder::new("UISizeConstraint")
@@ -5040,6 +5832,339 @@ mod layout_tests {
             tb_w <= 74.5,
             "empty TextBox PlaceholderText must not widen AutomaticSize.X past its 74px container (got {tb_w})"
         );
+    }
+
+    #[test]
+    fn drop_shadow_frame_and_negative_size_styled_button_match_studio() {
+        use rbx_dom_weak::InstanceBuilder;
+        use rbx_dom_weak::types::{Enum, UDim, UDim2};
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let sg_parent = doc.find_child(root, "StarterGui").unwrap();
+        let screen = doc.dom.insert(sg_parent, InstanceBuilder::new("ScreenGui"));
+        let main = doc.dom.insert(
+            screen,
+            InstanceBuilder::new("Frame")
+                .with_property("Position", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 50)))
+                .with_property("Size", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 320)))
+                .with_property("Style", Enum::from_u32(6)), // FrameStyle.DropShadow
+        );
+        let container = doc.dom.insert(
+            main,
+            InstanceBuilder::new("Frame")
+                .with_property("Position", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 30)))
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, -30))),
+        );
+        let exit = doc.dom.insert(
+            main,
+            InstanceBuilder::new("TextButton")
+                .with_property("Position", UDim2::new(UDim::new(1.0, 12), UDim::new(0.0, -12)))
+                .with_property("Size", UDim2::new(UDim::new(0.0, -30), UDim::new(0.0, 30)))
+                .with_property("Style", Enum::from_u32(3)) // ButtonStyle.RobloxRoundButton
+                .with_property("Text", "X"),
+        );
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut container_box = GuiBox::default();
+        let mut exit_box = GuiBox::default();
+        let mut exit_hit_rect = Rect::NOTHING;
+        let mut exit_painted = false;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            walk.children(screen, rect, Down { clip: rect, aff: Aff::ID, scale: 1.0, z: 0, alpha: 1.0, tint: [1.0; 3], turn: 0.0 });
+            container_box = walk.boxes.iter().find(|(k, _)| *k == container).unwrap().1;
+            exit_box = walk.boxes.iter().find(|(k, _)| *k == exit).unwrap().1;
+            let hit = walk.hits.iter().find(|h| h.r == exit).unwrap();
+            exit_hit_rect = hit.rect;
+            exit_painted = hit.painted;
+        });
+        out.textures_delta.clear();
+        // DropShadow insets children by 8 px on all 4 sides: 200-16 = 184, 320-16-30 = 274.
+        assert!((container_box.pos[0] - 108.0).abs() < 0.1, "container x={}", container_box.pos[0]);
+        assert!((container_box.pos[1] - 88.0).abs() < 0.1, "container y={}", container_box.pos[1]);
+        assert!((container_box.size[0] - 184.0).abs() < 0.1, "container w={}", container_box.size[0]);
+        assert!((container_box.size[1] - 274.0).abs() < 0.1, "container h={}", container_box.size[1]);
+        // Negative-width Exit button preserves signed AbsoluteSize (-30, 30) while painting & hit-testing a 30x30 box.
+        assert!((exit_box.size[0] - (-30.0)).abs() < 0.1);
+        assert!((exit_hit_rect.width() - 30.0).abs() < 0.1, "exit hit w={}", exit_hit_rect.width());
+        assert!((exit_hit_rect.height() - 30.0).abs() < 0.1, "exit hit h={}", exit_hit_rect.height());
+        assert!((exit_hit_rect.max.x - 304.0).abs() < 0.1, "exit right={}", exit_hit_rect.max.x);
+        assert!(exit_painted, "styled negative-width Exit button must paint its background");
+    }
+
+    fn walk_boxes(doc: &Document, parent: Ref, size: [f32; 2]) -> HashMap<Ref, GuiBox> {
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(size[0], size[1]));
+        let mut input = DrawIn { render_state: None, doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut map = HashMap::new();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            walk.children(parent, rect, Down { clip: rect, aff: Aff::ID, scale: 1.0, z: 0, alpha: 1.0, tint: [1.0; 3], turn: 0.0 });
+            for (r, b) in walk.boxes {
+                map.insert(r, b);
+            }
+        });
+        out.textures_delta.clear();
+        map
+    }
+
+    #[test]
+    fn gradient_45deg_pixel_space_wide_rect() {
+        let wide = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 50.0));
+        let (center, dir, full_len) = grad_basis(wide, 45.0_f32.to_radians(), [0.0, 0.0]);
+        let t_at = |p: Pos2| ((p - center).dot(dir) / full_len + 0.5).clamp(0.0, 1.0);
+        // Along a 45° gradient in pixel space, moving (+10, -10) is perpendicular to the gradient axis (1, 1),
+        // so both points must sample the exact same gradient t!
+        let a = t_at(Pos2::new(200.0, 25.0));
+        let b = t_at(Pos2::new(210.0, 15.0));
+        assert!((a - b).abs() < 1e-4, "45° gradient must be constant along (1, -1) in pixel space: a={a} b={b}");
+        let c = t_at(Pos2::new(210.0, 35.0));
+        assert!(c > a + 0.01, "45° gradient must advance along (1, 1) in pixel space: a={a} c={c}");
+    }
+
+    #[test]
+    fn uicorner_four_individual_radii_and_sdf() {
+        let r = Rect::from_min_size(Pos2::ZERO, egui::vec2(100.0, 100.0));
+        let radii = clamp_corner_radii(r, [40.0, 0.0, 20.0, 0.0]);
+        assert_eq!(radii, [40.0, 0.0, 20.0, 0.0]);
+        // Top-left is rounded (r=40): (2, 2) is outside.
+        assert!(rounded_rect_sdf(r, radii, Pos2::new(2.0, 2.0)) > 0.0);
+        // Top-right is sharp (r=0): (98, 2) is inside.
+        assert!(rounded_rect_sdf(r, radii, Pos2::new(98.0, 2.0)) <= 0.0);
+        // Bottom-right is rounded (r=20): (98, 98) is outside.
+        assert!(rounded_rect_sdf(r, radii, Pos2::new(98.0, 98.0)) > 0.0);
+        // Bottom-left is sharp (r=0): (2, 98) is inside.
+        assert!(rounded_rect_sdf(r, radii, Pos2::new(2.0, 98.0)) <= 0.0);
+    }
+
+    #[test]
+    fn border_mode_middle_and_inset_shrink_children() {
+        let mut doc = Document::empty();
+        let root = doc.dom.root_ref();
+        let sg = doc.dom.insert(root, InstanceBuilder::new("ScreenGui"));
+        let make = |doc: &mut Document, mode: u32| {
+            let f = doc.dom.insert(
+                sg,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 100)))
+                    .with_property("BorderSizePixel", 10i32)
+                    .with_property("BorderMode", Enum::from_u32(mode)),
+            );
+            let c = doc.dom.insert(
+                f,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0))),
+            );
+            c
+        };
+        let c_out = make(&mut doc, 0);
+        let c_mid = make(&mut doc, 1);
+        let c_in = make(&mut doc, 2);
+        let boxes = walk_boxes(&doc, sg, [400.0, 400.0]);
+        assert_eq!(boxes[&c_out].size, [100.0, 100.0]);
+        assert_eq!(boxes[&c_mid].size, [90.0, 90.0]);
+        assert_eq!(boxes[&c_mid].pos, [5.0, 5.0]);
+        assert_eq!(boxes[&c_in].size, [80.0, 80.0]);
+        assert_eq!(boxes[&c_in].pos, [10.0, 10.0]);
+    }
+
+    #[test]
+    fn grid_layout_multi_cell_span_occupancy() {
+        let mut doc = Document::empty();
+        let root = doc.dom.root_ref();
+        let sg = doc.dom.insert(root, InstanceBuilder::new("ScreenGui"));
+        let box_f = doc.dom.insert(
+            sg,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 320), UDim::new(0.0, 320))),
+        );
+        let gl = doc.dom.insert(
+            box_f,
+            InstanceBuilder::new("UIGridLayout")
+                .with_property("CellSize", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 100)))
+                .with_property("CellPadding", UDim2::new(UDim::new(0.0, 10), UDim::new(0.0, 10)))
+                .with_property("SortOrder", Enum::from_u32(2)),
+        );
+        let big = doc.dom.insert(box_f, InstanceBuilder::new("Frame").with_property("LayoutOrder", 1i32));
+        doc.dom.insert(
+            big,
+            InstanceBuilder::new("UISizeConstraint")
+                .with_property("MinSize", Vector2::new(200.0, 200.0)),
+        );
+        let b = doc.dom.insert(box_f, InstanceBuilder::new("Frame").with_property("LayoutOrder", 2i32));
+        let c = doc.dom.insert(box_f, InstanceBuilder::new("Frame").with_property("LayoutOrder", 3i32));
+        let boxes = walk_boxes(&doc, sg, [400.0, 400.0]);
+        assert_eq!(boxes[&big].pos, [0.0, 0.0]);
+        assert_eq!(boxes[&big].size, [210.0, 210.0]);
+        // Next two 1x1 cells must occupy col 2 row 0 and col 2 row 1 without overlapping the 2x2 cell!
+        assert_eq!(boxes[&b].pos, [220.0, 0.0]);
+        assert_eq!(boxes[&c].pos, [220.0, 110.0]);
+        assert_eq!(boxes[&gl].size, [320.0, 210.0]);
+    }
+
+    #[test]
+    fn list_layout_flex_fill_leftover_alignment_and_cross_shrink() {
+        let mut doc = Document::empty();
+        let root = doc.dom.root_ref();
+        let sg = doc.dom.insert(root, InstanceBuilder::new("ScreenGui"));
+        // 1. HorizontalFlex = Fill with MaxSize leaving leftover space -> Right alignment shifts items right.
+        let bar = doc.dom.insert(
+            sg,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 300), UDim::new(0.0, 40))),
+        );
+        doc.dom.insert(
+            bar,
+            InstanceBuilder::new("UIListLayout")
+                .with_property("FillDirection", Enum::from_u32(0))
+                .with_property("HorizontalFlex", Enum::from_u32(1))
+                .with_property("HorizontalAlignment", Enum::from_u32(2)), // Right
+        );
+        let item = doc.dom.insert(
+            bar,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 50), UDim::new(0.0, 40))),
+        );
+        doc.dom.insert(
+            item,
+            InstanceBuilder::new("UISizeConstraint")
+                .with_property("MaxSize", Vector2::new(100.0, 40.0)),
+        );
+        let boxes = walk_boxes(&doc, sg, [400.0, 200.0]);
+        assert_eq!(boxes[&item].size[0], 100.0);
+        assert_eq!(boxes[&item].pos[0], 200.0, "leftover 200px must right-align item to x=200");
+    }
+
+    #[test]
+    fn richtext_comments_mark_smallcaps_and_max_visible_graphemes() {
+        let runs = rich_runs("Hi<!-- hidden --><mark color=\"#ff0000\">ok</mark><stroke color=\"#00ff88\" thickness=\"3\">Stroked</stroke><sc>ab</sc>!");
+        let combined: String = runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(combined, "HiokStrokedAB!");
+        assert!(runs.iter().any(|r| r.text == "ok" && r.mark_color == Some([1.0, 0.0, 0.0])));
+        assert!(runs.iter().any(|r| r.text == "Stroked" && r.stroke_thickness == Some(3.0) && r.stroke_color.is_some()));
+        assert!(runs.iter().any(|r| r.text == "AB" && r.smallcaps));
+        let trunc = truncate_runs_graphemes(runs, 4);
+        let combined_t: String = trunc.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(combined_t, "Hiok");
+    }
+
+    #[test]
+    fn richtext_stroke_tag_emits_outlined_galley() {
+        let (mut doc, pg) = player_gui_doc();
+        let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+        doc.dom.insert(
+            sg,
+            InstanceBuilder::new("TextLabel")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 400), UDim::new(0.0, 60)))
+                .with_property("RichText", true)
+                .with_property("TextSize", 22.0f32)
+                .with_property("Text", r##"Visible | <stroke color="#00FF88" thickness="3">Stroked</stroke> | End"##),
+        );
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 60.0));
+        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            walk.children(sg, rect, Down { clip: rect, aff: Aff::ID, scale: 1.0, z: 0, alpha: 1.0, tint: [1.0; 3], turn: 0.0 });
+            let text_shapes: Vec<_> = walk.items.iter().filter_map(|it| match &it.shape {
+                Shape::Text(ts) => Some(ts),
+                _ => None,
+            }).collect();
+            assert_eq!(text_shapes.len(), 2, "expected stroke galley + fill galley, got {}", text_shapes.len());
+            let stroke_galley = &text_shapes[0].galley;
+            let green_verts = stroke_galley.rows.iter().flat_map(|r| r.row.visuals.mesh.vertices.iter()).filter(|v| v.color.g() > 200 && v.color.r() < 20).count();
+            assert!(green_verts > 0, "expected green outlined vertices on Stroked run, sections={:?}", stroke_galley.job.sections);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn canvas_group_offscreen_compositing_and_memo_replay() {
+        let (mut doc, pg) = player_gui_doc();
+        let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+        let cg = doc.dom.insert(
+            sg,
+            InstanceBuilder::new("CanvasGroup")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 120)))
+                .with_property("GroupTransparency", 0.5f32),
+        );
+        doc.dom.insert(cg, InstanceBuilder::new("UICorner").with_property("CornerRadius", UDim::new(0.0, 16)));
+        doc.dom.insert(
+            cg,
+            InstanceBuilder::new("Frame")
+                .with_property("Position", UDim2::new(UDim::new(0.0, 10), UDim::new(0.0, 10)))
+                .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 80))),
+        );
+        let mut gui = Gui::default();
+        gui.sync_roots(&mut doc);
+        // Frame 1: builds offscreen buffer and records memo without panicking.
+        draw_once(&mut gui, &doc);
+        assert!(gui.canvas_groups.contains_key(&cg));
+        // Frame 2: replays cached memo cleanly.
+        draw_once(&mut gui, &doc);
+        assert!(gui.canvas_groups.contains_key(&cg));
+    }
+
+    #[test]
+    fn scrolling_frame_automatic_canvas_scale_uses_window_size() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let holder = doc.dom.insert(
+            root,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 409), UDim::new(0.0, 284))),
+        );
+        let sf = doc.dom.insert(
+            holder,
+            InstanceBuilder::new("ScrollingFrame")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.911, 0)))
+                .with_property("CanvasSize", UDim2::new(UDim::new(0.0, 0), UDim::new(1.0, 0)))
+                .with_property("AutomaticCanvasSize", Enum::from_u32(2))
+                .with_property("ScrollBarThickness", 0i32),
+        );
+        let grid = doc.dom.insert(
+            sf,
+            InstanceBuilder::new("UIGridLayout")
+                .with_property("CellSize", UDim2::new(UDim::new(0.1649, 0), UDim::new(0.261, 0)))
+                .with_property("CellPadding", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0)))
+                .with_property("FillDirection", Enum::from_u32(0)),
+        );
+        let mut cells = Vec::new();
+        for i in 0..54 {
+            cells.push(doc.dom.insert(
+                sf,
+                InstanceBuilder::new("Frame").with_property("LayoutOrder", i),
+            ));
+        }
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(409.0, 284.0));
+        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            walk.children(holder, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+            let sfb = walk.boxes.iter().find(|(k, _)| *k == sf).unwrap().1;
+            let gb = walk.boxes.iter().find(|(k, _)| *k == grid).unwrap().1;
+            let c1 = walk.boxes.iter().find(|(k, _)| *k == cells[0]).unwrap().1;
+            let c7 = walk.boxes.iter().find(|(k, _)| *k == cells[6]).unwrap().1;
+            assert!((sfb.canvas.unwrap()[1] - 607.74).abs() < 0.2, "canvas={:?}", sfb.canvas);
+            assert!((gb.size[1] - 607.74).abs() < 0.2, "grid content={:?}", gb.size);
+            assert!((c1.size[0] - 67.44).abs() < 0.1 && (c1.size[1] - 67.53).abs() < 0.1, "cell must be square, got {:?}", c1.size);
+            assert!((c7.pos[1] - 67.53).abs() < 0.1, "row 2 y={:?}", c7.pos);
+        });
+        out.textures_delta.clear();
     }
 
 }

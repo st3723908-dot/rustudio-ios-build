@@ -95,7 +95,7 @@ pub fn part(shape: u8, size: Vec3, density: f32) -> PartMass {
 }
 
 /// Studio(unit, s, withInertia = 1) (asm order).
-fn scale(v: f32, c: [f32; 3], i: [f32; 9], s: [f32; 3]) -> (f32, [f32; 3], [f32; 9]) {
+pub(crate) fn scale(v: f32, c: [f32; 3], i: [f32; 9], s: [f32; 3]) -> (f32, [f32; 3], [f32; 9]) {
     let [sx, sy, sz] = s;
     let vol = (sx * sy) * sz;
     let h = 0.5f32; // .rdata Studio

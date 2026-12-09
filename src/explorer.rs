@@ -17,6 +17,7 @@ use crate::icons;
 use rustudio_engine::theme;
 
 const ROW_H: f32 = 20.0;
+const TOUCH_DESKTOP_ROW_H: f32 = 26.0;
 const MOBILE_ROW_H: f32 = 34.0;
 const INDENT: f32 = 14.0;
 
@@ -24,12 +25,74 @@ const INDENT: f32 = 14.0;
 fn explorer_row_h() -> f32 {
     if rustudio_core::rustudio_settings::mobile_ui() {
         MOBILE_ROW_H
+    } else if rustudio_core::rustudio_settings::touch_device() {
+        TOUCH_DESKTOP_ROW_H
     } else {
         ROW_H
     }
 }
 /// Hovering a collapsed row this long while dragging expands it.
 const AUTO_EXPAND_S: f32 = 0.6;
+
+fn relative_luminance(c: Color32) -> f32 {
+    let lin = |ch: u8| {
+        let s = ch as f32 / 255.0;
+        if s <= 0.039_28 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let (la, lb) = (relative_luminance(a), relative_luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+fn contrast_fg_pair(bg: Color32, preferred: Color32, fallback: Color32) -> Color32 {
+    if contrast_ratio(preferred, bg) >= contrast_ratio(fallback, bg) {
+        preferred
+    } else {
+        fallback
+    }
+}
+
+/// High-contrast foreground for text/icons drawn over `bg` (e.g. `theme::select_bg()`
+/// or `theme::active_tab()`). Picks whichever of `theme::selection_text()` and
+/// `theme::text()` has higher WCAG contrast so pale light-theme selection fills
+/// (like `#cce2ff`) render crisp dark text instead of illegible white.
+#[inline]
+fn contrast_fg(bg: Color32) -> Color32 {
+    contrast_fg_pair(bg, theme::selection_text(), theme::text())
+}
+
+fn selection_dim_fg_for(bg: Color32, preferred: Color32, fallback: Color32, dim: Color32) -> Color32 {
+    if contrast_ratio(dim, bg) >= 4.0 {
+        dim
+    } else {
+        let fg = contrast_fg_pair(bg, preferred, fallback);
+        Color32::from_rgb(
+            (fg.r() as f32 * 0.78 + bg.r() as f32 * 0.22).round() as u8,
+            (fg.g() as f32 * 0.78 + bg.g() as f32 * 0.22).round() as u8,
+            (fg.b() as f32 * 0.78 + bg.b() as f32 * 0.22).round() as u8,
+        )
+    }
+}
+
+/// Secondary/muted foreground on a selection fill (caret arrows, hidden-GUI rows,
+/// empty-name placeholders) guaranteed to stay legible on both light and dark fills.
+#[inline]
+fn selection_dim_fg(bg: Color32) -> Color32 {
+    selection_dim_fg_for(bg, theme::selection_text(), theme::text(), theme::text_dim())
+}
+
+/// Subtle translucent surface for action chips / addon badges drawn on `bg`.
+#[inline]
+fn selection_chip_bg(bg: Color32, alpha: u8) -> Color32 {
+    if relative_luminance(bg) > 0.35 {
+        Color32::from_rgba_unmultiplied(15, 23, 42, alpha)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, alpha)
+    }
+}
 /// Dragging within this many points of the list's top or bottom scrolls it.
 const AUTO_SCROLL_EDGE: f32 = 24.0;
 
@@ -86,6 +149,18 @@ pub struct ExplorerState {
     forced_open: HashSet<Ref>,
     /// The search text last frame (clearing it reveals the selection).
     last_filter: String,
+}
+
+impl ExplorerState {
+    /// True when an active touch drag-select or a touch press on an Explorer
+    /// 4-dot drag grip owns `pos` so `TouchScroll` must not hijack the gesture.
+    pub fn touch_drag_owns(&self, pos: Pos2) -> bool {
+        self.drag_select.is_some()
+            || self
+                .grip_rects
+                .iter()
+                .any(|(_, r)| r.expand(6.0).contains(pos))
+    }
 }
 
 /// Order-independent fingerprint of the expanded set.
@@ -496,9 +571,9 @@ impl Editor {
                 );
                 let (ok_r, ok_resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
                 ui.painter().rect_filled(ok_r, 5.0, theme::accent());
-                rustudio_engine::ti::paint(ui.painter(), ok_r.shrink(4.0), "check", Color32::WHITE);
+                rustudio_engine::ti::paint(ui.painter(), ok_r.shrink(4.0), "check", theme::text_on(theme::accent()));
                 let (no_r, no_resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
-                ui.painter().rect_filled(no_r, 5.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22));
+                ui.painter().rect_filled(no_r, 5.0, theme::panel_alt());
                 rustudio_engine::ti::paint(ui.painter(), no_r.shrink(4.0), "x", theme::text());
 
                 bar_rect = edit.rect.union(ok_r).union(no_r);
@@ -526,7 +601,7 @@ impl Editor {
                         });
                     if esc {
                         cancel = true;
-                    } else if enter || clicked_out {
+                    } else if enter || (!grace && (edit.lost_focus() || clicked_out)) {
                         commit = true;
                     }
                 }
@@ -551,6 +626,7 @@ impl Editor {
             ui.horizontal(|ui| {
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.explorer.filter)
+                        .id(egui::Id::new("explorer_filter"))
                         .hint_text("Search")
                         .desired_width(f32::INFINITY),
                 );
@@ -563,7 +639,7 @@ impl Editor {
                     );
                     let x = ui.interact(x_rect, egui::Id::new("explorer_search_clear"), Sense::click());
                     let x = x.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Clear search");
-                    let col = if x.hovered() { Color32::WHITE } else { theme::text_dim() };
+                    let col = if x.hovered() { theme::text() } else { theme::text_dim() };
                     rustudio_engine::ti::paint(ui.painter(), x_rect, "x", col);
                     self.ui_rects.insert("explorer.search_clear", x_rect);
                     if x.clicked() {
@@ -603,7 +679,11 @@ impl Editor {
                 rows
             }
         };
-        if self.explorer.focused && self.explorer.renaming.is_none() && !ui.ctx().egui_wants_keyboard_input() {
+        if self.explorer.focused
+            && self.explorer.renaming.is_none()
+            && !ui.ctx().egui_wants_keyboard_input()
+            && !self.plugin_ui.has_text_focus()
+        {
             self.explorer_keys(ui, &rows);
         }
         // show_rows spaces rows by row height + item spacing: zero the
@@ -638,7 +718,8 @@ impl Editor {
                     && o.x <= left_third_x
                     && ui.ctx().layer_id_at(o) == Some(ui.layer_id())
             });
-        let pointer_on_grip = mobile
+        let touch_dev = mobile || rustudio_core::rustudio_settings::touch_device();
+        let pointer_on_grip = touch_dev
             && ptr_down
             && ptr_origin.is_some_and(|o| {
                 self.explorer.grip_rects.iter().any(|(_, r)| r.expand(4.0).contains(o))
@@ -706,7 +787,9 @@ impl Editor {
         });
         if dragging {
             ui.ctx().request_repaint();
-            if rustudio_core::rustudio_settings::mobile_ui() {
+            if rustudio_core::rustudio_settings::mobile_ui()
+                || rustudio_core::rustudio_settings::touch_device()
+            {
                 if let (Some(payload), Some(pos)) = (
                     egui::DragAndDrop::payload::<DragRefs>(ui.ctx()),
                     ui.ctx().pointer_hover_pos().or_else(|| ui.ctx().pointer_interact_pos()),
@@ -938,7 +1021,7 @@ impl Editor {
         });
         let parent = inst.parent();
         let has_children = !inst.children().is_empty();
-        let selected = self.game.doc.selection.contains(&r);
+        let selected = self.selection_contains(r);
         let expanded = self.explorer.expanded.contains(&r) || self.explorer.forced_open.contains(&r);
 
         let mobile = rustudio_core::rustudio_settings::mobile_ui();
@@ -968,8 +1051,12 @@ impl Editor {
                 Drop::Into
             }
         });
+        let sel_bg = theme::select_bg();
+        let sel_fg = contrast_fg(sel_bg);
+        let sel_dim_fg = selection_dim_fg(sel_bg);
+        let sel_is_light = relative_luminance(sel_bg) > 0.35;
         if selected {
-            painter.rect_filled(rect, 0.0, theme::select_bg());
+            painter.rect_filled(rect, 0.0, sel_bg);
         } else if resp.hovered() || drop.is_some() {
             painter.rect_filled(rect, 0.0, theme::hover_bg());
         }
@@ -991,9 +1078,12 @@ impl Editor {
                 let _ = resp.clone().on_hover_text(format!("Selected by {peer_name}"));
             }
         }
+        let touch_row = mobile || rustudio_core::rustudio_settings::touch_device();
+        let renaming = self.explorer.renaming.as_ref().is_some_and(|(rr, _)| *rr == r);
         // Script uncommitted draft indicator dot in Explorer.
         if matches!(class.as_str(), "Script" | "LocalScript" | "ModuleScript")
             && self.live_script_has_draft(r) == Some(true)
+            && !(touch_row && selected && !renaming)
         {
             let dot = Pos2::new(rect.max.x - 10.0, rect.center().y);
             painter.circle_filled(dot, 3.0, theme::accent());
@@ -1037,7 +1127,8 @@ impl Editor {
         };
         if has_children {
             let glyph = if expanded { "caret-down-filled" } else { "caret-right-filled" };
-            rustudio_engine::ti::paint(&painter, tri_rect, glyph, theme::text_dim());
+            let tri_col = if selected { sel_dim_fg } else { theme::text_dim() };
+            rustudio_engine::ti::paint(&painter, tri_rect, glyph, tri_col);
         }
         let is_starter_gui = class == "StarterGui";
         let sg_ref = self.game.doc.find_child(self.game.doc.dom.root_ref(), "StarterGui");
@@ -1061,7 +1152,9 @@ impl Editor {
             }
             let glyph = if shown { "eye" } else { "eye-off" };
             let col = if e.hovered() {
-                if theme::is_dark() { theme::selection_text() } else { theme::text() }
+                contrast_fg(theme::active_tab())
+            } else if selected {
+                if shown { sel_fg } else { sel_dim_fg }
             } else if shown {
                 theme::text()
             } else {
@@ -1071,8 +1164,8 @@ impl Editor {
             e.on_hover_text("Toggle UI Visibility (ShowDevelopmentGui)")
         });
         // The "+" just right of the name while the row is hovered (Studio's quick insert),
-        // or right-aligned touch quick actions (+, Rename, Delete) on the selected row in Mobile UI.
-        let renaming = self.explorer.renaming.as_ref().is_some_and(|(rr, _)| *rr == r);
+        // or right-aligned touch quick actions (+, Rename, Delete, Drag, More) on the selected row,
+        // budgeted to the available width so buttons never collide with the icon or row label.
         let label = if name.is_empty() { format!("({class})") } else { name.clone() };
         let name_w = ui.fonts_mut(|f| f.layout_no_wrap(label, egui::FontId::proportional(13.0), theme::text()).size().x);
         let right_pad = if is_starter_gui { 28.0 } else { 10.0 };
@@ -1080,51 +1173,101 @@ impl Editor {
         let mut mob_rename = None;
         let mut mob_delete = None;
         let mut mob_drag = None;
-        let plus = if mobile && selected && !renaming {
-            let mut rx = rect.max.x - (right_pad + 3.0);
-            let mr = Rect::from_center_size(Pos2::new(rx, rect.center().y), Vec2::splat(24.0));
-            rx -= 27.0;
-            let more = ui.interact(mr, egui::Id::new(("explorer_mob_more", r)), Sense::click());
-            painter.rect_filled(mr, 5.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
-            rustudio_engine::ti::paint(&painter, mr.shrink(4.0), "dots-vertical", Color32::WHITE);
-            mob_more = Some(more);
-            let del_resp = if depth > 0 {
-                let dr = Rect::from_center_size(Pos2::new(rx, rect.center().y), Vec2::splat(24.0));
-                rx -= 27.0;
+        let mut actions_left_x = rect.max.x - if is_starter_gui { 24.0 } else { 4.0 };
+        let plus = if touch_row && selected && !renaming {
+            let btn_sz = if mobile { 24.0 } else { 20.0 };
+            let btn_gap = 3.0;
+            let btn_step = btn_sz + btn_gap;
+            let grip_sz = if mobile { Vec2::new(34.0, 32.0) } else { Vec2::new(26.0, 22.0) };
+            let grip_gap = 4.0;
+            let icon_inset = if mobile { 4.0 } else { 3.0 };
+            let right_edge = rect.max.x - if is_starter_gui { 24.0 } else { 4.0 };
+            let min_label_w = name_w.min(68.0).max(36.0);
+            let label_min_end = text_pos.x + min_label_w + 6.0;
+            let avail_w = (right_edge - label_min_end).max(0.0);
+            let mut plan = plan_touch_row_actions(avail_w, depth, btn_sz, btn_step, grip_sz.x, grip_gap);
+            if !plan.more && right_edge - btn_sz >= icon_rect.max.x + 12.0 {
+                plan.more = true;
+            }
+
+            let mut right_x = right_edge;
+            let action_chip_bg = selection_chip_bg(sel_bg, if sel_is_light { 24 } else { 28 });
+            if plan.more {
+                let mr = Rect::from_min_max(
+                    Pos2::new(right_x - btn_sz, rect.center().y - btn_sz * 0.5),
+                    Pos2::new(right_x, rect.center().y + btn_sz * 0.5),
+                );
+                right_x = mr.min.x - btn_gap;
+                actions_left_x = mr.min.x - 6.0;
+                let more = ui.interact(mr, egui::Id::new(("explorer_mob_more", r)), Sense::click());
+                painter.rect_filled(mr, 5.0, action_chip_bg);
+                rustudio_engine::ti::paint(&painter, mr.shrink(icon_inset), "dots-vertical", sel_fg);
+                mob_more = Some(more);
+            }
+            if plan.delete {
+                let dr = Rect::from_min_max(
+                    Pos2::new(right_x - btn_sz, rect.center().y - btn_sz * 0.5),
+                    Pos2::new(right_x, rect.center().y + btn_sz * 0.5),
+                );
+                right_x = dr.min.x - btn_gap;
+                actions_left_x = dr.min.x - 6.0;
                 let d = ui.interact(dr, egui::Id::new(("explorer_mob_del", r)), Sense::click());
-                painter.rect_filled(dr, 5.0, Color32::from_rgba_unmultiplied(239, 68, 68, 42));
-                rustudio_engine::ti::paint(&painter, dr.shrink(4.0), "trash", Color32::from_rgb(248, 130, 130));
-                Some(d)
+                let (del_bg, del_fg) = if sel_is_light {
+                    (Color32::from_rgba_unmultiplied(204, 43, 43, 32), theme::error())
+                } else {
+                    (Color32::from_rgba_unmultiplied(239, 68, 68, 42), Color32::from_rgb(248, 130, 130))
+                };
+                painter.rect_filled(dr, 5.0, del_bg);
+                rustudio_engine::ti::paint(&painter, dr.shrink(icon_inset), "trash", del_fg);
+                mob_delete = Some(d);
+            }
+            if plan.rename {
+                let rr = Rect::from_min_max(
+                    Pos2::new(right_x - btn_sz, rect.center().y - btn_sz * 0.5),
+                    Pos2::new(right_x, rect.center().y + btn_sz * 0.5),
+                );
+                right_x = rr.min.x - btn_gap;
+                actions_left_x = rr.min.x - 6.0;
+                let ren = ui.interact(rr, egui::Id::new(("explorer_mob_rename", r)), Sense::click());
+                painter.rect_filled(rr, 5.0, action_chip_bg);
+                rustudio_engine::ti::paint(&painter, rr.shrink(icon_inset), "pencil", sel_fg);
+                mob_rename = Some(ren);
+            }
+            let plus_resp = if plan.plus {
+                let pr = Rect::from_min_max(
+                    Pos2::new(right_x - btn_sz, rect.center().y - btn_sz * 0.5),
+                    Pos2::new(right_x, rect.center().y + btn_sz * 0.5),
+                );
+                right_x = pr.min.x - grip_gap;
+                actions_left_x = pr.min.x - 6.0;
+                let p = ui.interact(pr, egui::Id::new(("explorer_plus", r)), Sense::click());
+                painter.rect_filled(pr, 5.0, action_chip_bg);
+                rustudio_engine::ti::paint(&painter, pr.shrink(icon_inset), "plus", sel_fg);
+                self.explorer.plus_rect = Some((r, pr));
+                Some(p)
             } else {
                 None
             };
-            mob_delete = del_resp;
-            let rr = Rect::from_center_size(Pos2::new(rx, rect.center().y), Vec2::splat(24.0));
-            rx -= 27.0;
-            let ren = ui.interact(rr, egui::Id::new(("explorer_mob_rename", r)), Sense::click());
-            painter.rect_filled(rr, 5.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
-            rustudio_engine::ti::paint(&painter, rr.shrink(4.0), "pencil", Color32::WHITE);
-            mob_rename = Some(ren);
-            let pr = Rect::from_center_size(Pos2::new(rx, rect.center().y), Vec2::splat(24.0));
-            rx -= 30.0;
-            let p = ui.interact(pr, egui::Id::new(("explorer_plus", r)), Sense::click());
-            painter.rect_filled(pr, 5.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
-            rustudio_engine::ti::paint(&painter, pr.shrink(4.0), "plus", Color32::WHITE);
-            self.explorer.plus_rect = Some((r, pr));
-            if depth > 0 {
-                let gr = Rect::from_center_size(Pos2::new(rx, rect.center().y), Vec2::new(30.0, 28.0));
+            if plan.drag {
+                let gr = Rect::from_min_max(
+                    Pos2::new(right_x - grip_sz.x, rect.center().y - grip_sz.y * 0.5),
+                    Pos2::new(right_x, rect.center().y + grip_sz.y * 0.5),
+                );
+                actions_left_x = gr.min.x - 6.0;
                 let g = ui.interact(gr, egui::Id::new(("explorer_mob_drag", r)), Sense::click_and_drag());
-                let fill = if g.dragged() || g.is_pointer_button_down_on() {
-                    theme::accent()
+                let active_drag = g.dragged() || g.is_pointer_button_down_on();
+                let (fill, grip_fg) = if active_drag {
+                    let accent = theme::accent();
+                    (accent, theme::text_on(accent))
                 } else {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 42)
+                    (selection_chip_bg(sel_bg, if sel_is_light { 32 } else { 42 }), sel_fg)
                 };
                 painter.rect_filled(gr, 6.0, fill);
-                rustudio_engine::ti::paint(&painter, gr.shrink(5.0), "grip-vertical", Color32::WHITE);
+                rustudio_engine::ti::paint(&painter, gr.shrink(if mobile { 5.0 } else { 3.5 }), "grip-vertical", grip_fg);
                 self.explorer.grip_rects.push((r, gr));
                 mob_drag = Some(g);
             }
-            Some(p)
+            plus_resp
         } else if !renaming {
             let plus_x = (text_pos.x + name_w + 6.0 + 8.0).min(rect.max.x - right_pad);
             let plus_rect = Rect::from_center_size(Pos2::new(plus_x, rect.center().y), Vec2::splat(16.0));
@@ -1134,13 +1277,16 @@ impl Editor {
                 if p.hovered() {
                     painter.rect_filled(plus_rect.expand(1.0), 3.0, theme::active_tab());
                 }
-                let plus_col = if p.hovered() && theme::is_dark() {
-                    theme::selection_text()
+                let plus_col = if p.hovered() {
+                    contrast_fg(theme::active_tab())
+                } else if selected {
+                    sel_fg
                 } else {
                     theme::text()
                 };
                 rustudio_engine::ti::paint(&painter, plus_rect, "plus", plus_col);
                 self.explorer.plus_rect = Some((r, plus_rect));
+                actions_left_x = actions_left_x.min(plus_rect.min.x - 4.0);
             }
             plus
         } else {
@@ -1156,17 +1302,40 @@ impl Editor {
             // Studio ExplorerPlugin (IsGuiShown + getIsIconEnabled): dim StarterGui
             // and its descendants when ShowDevelopmentGui is false.
             let color = if selected {
-                Color32::WHITE
+                if gui_hidden { sel_dim_fg } else { sel_fg }
             } else if gui_hidden {
                 theme::text_dim()
             } else {
                 theme::text()
             };
-            let (label, col) = if name.is_empty() { (format!("({class})"), theme::text_dim()) } else { (name.clone(), color) };
-            painter.text(text_pos, egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(13.0), col);
+            let (label, col) = if name.is_empty() {
+                (format!("({class})"), if selected { sel_dim_fg } else { theme::text_dim() })
+            } else {
+                (name.clone(), color)
+            };
+            let label_max_w = (actions_left_x - text_pos.x).max(0.0);
+            if label_max_w > 4.0 {
+                let mut job = egui::text::LayoutJob::single_section(
+                    label,
+                    egui::TextFormat {
+                        font_id: egui::FontId::proportional(13.0),
+                        color: col,
+                        ..Default::default()
+                    },
+                );
+                job.wrap = egui::text::TextWrapping {
+                    max_width: label_max_w,
+                    max_rows: 1,
+                    break_anywhere: true,
+                    overflow_character: Some('…'),
+                };
+                let galley = ui.fonts_mut(|f| f.layout_job(job));
+                let text_origin = Pos2::new(text_pos.x, text_pos.y - galley.size().y * 0.5);
+                painter.galley(text_origin, galley, col);
+            }
 
             // Right-aligned programmable addon row badges (Milestone 4).
-            if !(mobile && selected) {
+            if !(touch_row && selected) {
                 let badges = self
                     .ui
                     .addon_host
@@ -1177,7 +1346,7 @@ impl Editor {
                     let font = egui::FontId::proportional(10.0);
                     for (bi, badge) in badges.iter().rev().enumerate() {
                         let fg = if selected {
-                            Color32::WHITE
+                            sel_fg
                         } else {
                             badge.color.unwrap_or_else(theme::text_dim)
                         };
@@ -1194,14 +1363,14 @@ impl Editor {
                             Pos2::new(right_x, rect.center().y + pill_h * 0.5),
                         );
                         let bg = if selected {
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+                            selection_chip_bg(sel_bg, if sel_is_light { 26 } else { 36 })
                         } else if let Some(c) = badge.color {
                             Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 32)
                         } else {
                             theme::active_tab()
                         };
                         let border = if selected {
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 80)
+                            selection_chip_bg(sel_bg, if sel_is_light { 60 } else { 80 })
                         } else if let Some(c) = badge.color {
                             Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 110)
                         } else {
@@ -1455,7 +1624,7 @@ impl Editor {
                 ui.close();
             }
             let csg_sel: &[Ref] = if selected { &self.game.doc.selection } else { std::slice::from_ref(&r) };
-            let edit_ok = self.game.editor_interactions_enabled();
+            let edit_ok = !self.game.is_playing();
             let can_union = edit_ok
                 && csg_sel.len() >= 2
                 && csg_sel.iter().all(|&x| rustudio_engine::runtime::domains::geometry::ops::is_csg_part(&self.game.doc, x));
@@ -1512,9 +1681,19 @@ impl Editor {
                 actions.push(RowAction::Action("focus"));
                 ui.close();
             }
+            if item(ui, "Add Comment…", true) {
+                actions.push(RowAction::OpenComments(r));
+                ui.close();
+            }
             item(ui, "Show Orientation Indicator", false);
             ui.separator();
             item(ui, "Convert to Package", false);
+            if touch {
+                if item(ui, "Save to Roblox…", true) {
+                    actions.push(RowAction::SaveSelectionToRoblox);
+                    ui.close();
+                }
+            }
             ui.menu_button("Save / Export", |ui| {
                 if item(ui, "Save to Roblox…", true) {
                     actions.push(RowAction::SaveSelectionToRoblox);
@@ -1604,9 +1783,9 @@ impl Editor {
             let ok = self.ref_pick_accepts(r);
             if resp.hovered() {
                 let stroke = if ok {
-                    Color32::from_rgb(90, 155, 255)
+                    theme::select()
                 } else {
-                    Color32::from_rgb(160, 70, 70)
+                    theme::error()
                 };
                 painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
                 ui.ctx().set_cursor_icon(if ok {
@@ -1730,6 +1909,10 @@ impl Editor {
                 self.bytecode_panel.inspect_script(r, false);
                 self.ui.panel_requests.push((crate::app::Tab::Bytecode, Some(true)));
             }
+            RowAction::OpenComments(r) => {
+                self.part_comments.open_composer(r);
+                self.switch_to_viewport = true;
+            }
             RowAction::ToggleShowDevelopmentGui => {
                 let next = !self.starter_gui_shown();
                 self.set_starter_gui_shown(next);
@@ -1747,6 +1930,60 @@ impl Editor {
             }
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TouchRowActionsLayout {
+    more: bool,
+    plus: bool,
+    drag: bool,
+    delete: bool,
+    rename: bool,
+}
+
+fn plan_touch_row_actions(
+    avail_w: f32,
+    depth: usize,
+    btn_sz: f32,
+    btn_step: f32,
+    grip_w: f32,
+    grip_gap: f32,
+) -> TouchRowActionsLayout {
+    let mut layout = TouchRowActionsLayout {
+        more: false,
+        plus: false,
+        drag: false,
+        delete: false,
+        rename: false,
+    };
+    let mut used = 0.0_f32;
+    let gap = (btn_step - btn_sz).max(0.0);
+    let mut try_take = |w: f32, extra_gap: f32| -> bool {
+        let add = if used == 0.0 { w } else { extra_gap + w };
+        if used + add <= avail_w + 0.5 {
+            used += add;
+            true
+        } else {
+            false
+        }
+    };
+    if !try_take(btn_sz, gap) {
+        return layout;
+    }
+    layout.more = true;
+    if try_take(btn_sz, gap) {
+        layout.plus = true;
+    }
+    if depth > 0 && try_take(grip_w, grip_gap) {
+        layout.drag = true;
+    }
+    if depth > 0 && try_take(btn_sz, gap) {
+        layout.delete = true;
+    }
+    if try_take(btn_sz, gap) {
+        layout.rename = true;
+    }
+    layout
 }
 
 enum RowAction {
@@ -1770,6 +2007,7 @@ enum RowAction {
     SelectChildren(Ref),
     OpenScript(Ref),
     ViewBytecode(Ref),
+    OpenComments(Ref),
     ToggleShowDevelopmentGui,
     AddonContextAction(String, Ref, Vec<Ref>),
 }
@@ -1851,5 +2089,50 @@ mod tests {
             RenameOutcome::Committed(name) => assert_eq!(name, "Floor"),
             _ => panic!("expected rename commit"),
         }
+    }
+
+    #[test]
+    fn touch_row_actions_budget_fits_narrow_and_wide_panes() {
+        // Ultra-narrow pane: nothing fits inside budget (caller still keeps `more` if icon has room).
+        let tiny = plan_touch_row_actions(12.0, 1, 20.0, 23.0, 26.0, 4.0);
+        assert_eq!(tiny, TouchRowActionsLayout { more: false, plus: false, drag: false, delete: false, rename: false });
+
+        // Narrow tablet split-screen Explorer (~53px left after label): only More + Plus fit, never overlapping label.
+        let narrow = plan_touch_row_actions(53.0, 1, 20.0, 23.0, 26.0, 4.0);
+        assert_eq!(narrow, TouchRowActionsLayout { more: true, plus: true, drag: false, delete: false, rename: false });
+
+        // Medium pane (~80px left): More + Plus + Drag grip fit.
+        let med = plan_touch_row_actions(80.0, 1, 20.0, 23.0, 26.0, 4.0);
+        assert_eq!(med, TouchRowActionsLayout { more: true, plus: true, drag: true, delete: false, rename: false });
+
+        // Wide pane (~140px left): all 5 buttons fit for non-root rows.
+        let wide = plan_touch_row_actions(140.0, 1, 20.0, 23.0, 26.0, 4.0);
+        assert_eq!(wide, TouchRowActionsLayout { more: true, plus: true, drag: true, delete: true, rename: true });
+
+        // Root service row (depth == 0) never gets drag or delete.
+        let root = plan_touch_row_actions(140.0, 0, 20.0, 23.0, 26.0, 4.0);
+        assert_eq!(root, TouchRowActionsLayout { more: true, plus: true, drag: false, delete: false, rename: true });
+    }
+
+    #[test]
+    fn selection_foreground_keeps_high_contrast_in_light_and_dark_themes() {
+        // Studio Light (`studio-light.toml`): pale blue selection fill with white selection_text
+        // must resolve to dark `text` instead of low-contrast white.
+        let light_sel_bg = Color32::from_rgb(0xcc, 0xe2, 0xff);
+        let light_text = Color32::from_rgb(0x1b, 0x1d, 0x22);
+        let light_dim = Color32::from_rgb(0x5c, 0x62, 0x70);
+        let light_fg = contrast_fg_pair(light_sel_bg, Color32::WHITE, light_text);
+        assert_eq!(light_fg, light_text);
+        assert!(contrast_ratio(light_fg, light_sel_bg) >= 7.0);
+        let light_caret = selection_dim_fg_for(light_sel_bg, Color32::WHITE, light_text, light_dim);
+        assert!(contrast_ratio(light_caret, light_sel_bg) >= 4.0);
+
+        // Studio Dark: dark blue selection fill keeps white selection_text.
+        let dark_sel_bg = theme::defaults::SELECT_BG;
+        let dark_fg = contrast_fg_pair(dark_sel_bg, Color32::WHITE, theme::defaults::TEXT);
+        assert_eq!(dark_fg, Color32::WHITE);
+        assert!(contrast_ratio(dark_fg, dark_sel_bg) >= 7.0);
+        let dark_caret = selection_dim_fg_for(dark_sel_bg, Color32::WHITE, theme::defaults::TEXT, theme::defaults::TEXT_DIM);
+        assert!(contrast_ratio(dark_caret, dark_sel_bg) >= 4.5);
     }
 }

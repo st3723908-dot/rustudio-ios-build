@@ -228,6 +228,10 @@ pub struct PassState {
     /// Highlight these widgets the next pass.
     pub highlight_next_pass: IdSet,
 
+    /// Replayed `UiSnapshot` shape ranges (`layer`, `start`, `end`, `atlas_size`, `atlas_gen`)
+    /// so `end_pass` can rescale font-atlas UVs if the atlas grew later in the same pass.
+    pub(crate) replayed_snapshots: Vec<(LayerId, usize, usize, [usize; 2], u64)>,
+
     #[cfg(debug_assertions)]
     pub debug_rect: Option<DebugRect>,
 }
@@ -245,6 +249,7 @@ impl Default for PassState {
             scroll_delta: (Vec2::default(), style::ScrollAnimation::none()),
             accesskit_state: None,
             highlight_next_pass: Default::default(),
+            replayed_snapshots: Vec::new(),
 
             #[cfg(debug_assertions)]
             debug_rect: None,
@@ -266,6 +271,7 @@ impl PassState {
             scroll_delta,
             accesskit_state,
             highlight_next_pass,
+            replayed_snapshots,
 
             #[cfg(debug_assertions)]
             debug_rect,
@@ -288,5 +294,6 @@ impl PassState {
         *accesskit_state = None;
 
         highlight_next_pass.clear();
+        replayed_snapshots.clear();
     }
 }

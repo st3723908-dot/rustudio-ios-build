@@ -739,6 +739,7 @@ impl Physics {
         // live state: read every frame.
         let sig = (self.dyn_version, self.world.bodies.len(), self.world.colliders.len());
         let mut wake_joints = HashSet::default();
+        self.compute_vehicle_drives(doc, ws, &refs, &mut wake_joints);
         let full = match (&self.sj_cache, &marks) {
             (Some(c), doc::Marks::Some(ms)) => {
                 let mut rebound = false;
@@ -824,7 +825,7 @@ impl Physics {
                     c.no_collide_pairs.push(self.studio_no_collide_pair(doc, ws, r));
                     let mut dep = vec![r];
                     let mut live = self.hums.owned_movers.contains(&r)
-                        || doc.class_of(r).is_some_and(|cl| matches!(cl.as_str(), "RocketPropulsion" | "RotateV" | "RotateP"));
+                        || doc.class_of(r).is_some_and(|cl| matches!(cl.as_str(), "RocketPropulsion" | "Rotate" | "RotateV" | "RotateP"));
                     let parent = doc.dom.get_by_ref(r).map(|x| x.parent());
                     for a in [ref_prop(doc, r, "Attachment0"), ref_prop(doc, r, "Attachment1")].into_iter().flatten() {
                         dep.push(a);
@@ -1120,7 +1121,7 @@ impl Physics {
             Some(c) => c,
             None => {
                 let c = self.studio_class(doc, r, class, one)?;
-                if let Some(k) = kept.as_mut().filter(|_| !matches!(class.as_str(), "RotateV" | "RotateP" | "RocketPropulsion")) {
+                if let Some(k) = kept.as_mut().filter(|_| !matches!(class.as_str(), "Rotate" | "RotateV" | "RotateP" | "RocketPropulsion")) {
                     k.class = Some(c.clone());
                 }
                 c
@@ -1371,7 +1372,10 @@ impl Physics {
                     max_torque: n("MaxTorque", 10000.0).abs(),
                 }
             }
-            "Rotate" => SClass::Rotate,
+            "Rotate" => match self.vehicle_drives.get(&r).copied() {
+                Some((target_ang_vel, max_torque)) => SClass::Rotate { driven: true, target_ang_vel, max_torque },
+                None => SClass::Rotate { driven: false, target_ang_vel: 0.0, max_torque: 0.0 },
+            },
             "RotateV" => {
                 let p0 = ref_prop(doc, r, "Part0");
                 let p1 = ref_prop(doc, r, "Part1");
@@ -1423,6 +1427,216 @@ impl Physics {
             _ => return None,
         };
         Some((class, off))
+    }
+
+    /// Computes `VehicleSeat` wheel motor targets `(target_ang_vel, max_torque)` for
+    /// legacy `Rotate` hinges connecting a `VehicleSeat`'s chassis assembly to dynamic
+    /// wheels. Marks joints that changed or are actively driven in `wake_joints`.
+    fn compute_vehicle_drives(
+        &mut self,
+        doc: &Document,
+        ws: Ref,
+        refs: &[Ref],
+        wake_joints: &mut HashSet<Ref>,
+    ) {
+        let prev = std::mem::take(&mut self.vehicle_drives);
+        self.vehicle_yaw.clear();
+        if self.vehicle_seats.is_empty() {
+            return;
+        }
+        // Prune removed / out-of-workspace seats and collect active seat parameters by chassis body.
+        struct SeatDrive {
+            pos: Vec3,
+            right: Vec3,
+            up: Vec3,
+            throttle: f32,
+            steer: f32,
+            max_speed: f32,
+            torque: f32,
+            turn_speed: f32,
+            chassis_mass: f32,
+        }
+        let mut seats_by_body: HashMap<rp::RigidBodyHandle, SeatDrive> = HashMap::default();
+        self.vehicle_seats.retain(|&s| {
+            doc.class_of(s).is_some_and(|c| c == "VehicleSeat") && doc.is_ancestor(ws, s)
+        });
+        for &seat in &self.vehicle_seats {
+            if bool_prop(doc, seat, "Disabled", false) {
+                continue;
+            }
+            let Some(seat_body) = self.body_of(seat) else { continue };
+            let Some(rb) = self.world.bodies.get(seat_body) else { continue };
+            if !rb.is_dynamic() {
+                continue;
+            }
+            let Some(seat_xf) = self.part_xform(doc, seat) else { continue };
+            let f_or_i = |f_name: &str, i_name: &str| -> f32 {
+                let fv = num(doc, seat, f_name, f32::NAN);
+                if fv.is_finite() {
+                    fv.clamp(-1.0, 1.0)
+                } else {
+                    num(doc, seat, i_name, 0.0).clamp(-1.0, 1.0)
+                }
+            };
+            let throttle = f_or_i("ThrottleFloat", "Throttle");
+            let steer = f_or_i("SteerFloat", "Steer");
+            let max_speed = num(doc, seat, "MaxSpeed", 25.0).max(0.0);
+            let torque = num(doc, seat, "Torque", 10.0).max(0.0);
+            let turn_speed = num(doc, seat, "TurnSpeed", 1.0).max(0.0);
+            seats_by_body.insert(
+                seat_body,
+                SeatDrive {
+                    pos: seat_xf.pos,
+                    right: seat_xf.rot.x_axis,
+                    up: seat_xf.rot.y_axis,
+                    throttle,
+                    steer,
+                    max_speed,
+                    torque,
+                    turn_speed,
+                    chassis_mass: rb.mass(),
+                },
+            );
+        }
+        if seats_by_body.is_empty() {
+            return;
+        }
+        let mut driven_chassis: HashMap<rp::RigidBodyHandle, Vec<rp::RigidBodyHandle>> = HashMap::default();
+        for &r in refs {
+            if !doc.class_of(r).is_some_and(|c| c == "Rotate") {
+                continue;
+            }
+            let (Some(p0), Some(p1)) = (ref_prop(doc, r, "Part0"), ref_prop(doc, r, "Part1")) else {
+                continue;
+            };
+            let p0 = self.hums.desc_remap.get(&p0).copied().unwrap_or(p0);
+            let p1 = self.hums.desc_remap.get(&p1).copied().unwrap_or(p1);
+            let (b0, b1) = (self.body_of(p0), self.body_of(p1));
+            let (Some(b0), Some(b1)) = (b0, b1) else { continue };
+            if b0 == b1 {
+                continue;
+            }
+            // Identify which side is the VehicleSeat chassis and which side is the wheel.
+            let (seat_body, seat_drive, wheel_part, wheel_body, chassis_is_a) = if let Some(sd) = seats_by_body.get(&b0) {
+                (b0, sd, p1, b1, true)
+            } else if let Some(sd) = seats_by_body.get(&b1) {
+                (b1, sd, p0, b0, false)
+            } else {
+                continue;
+            };
+            let Some(wheel_rb) = self.world.bodies.get(wheel_body) else { continue };
+            if !wheel_rb.is_dynamic() {
+                continue;
+            }
+            let Some(p0_xf) = self.part_xform(doc, p0) else { continue };
+            let Some(wheel_xf) = self.part_xform(doc, wheel_part) else { continue };
+            let c0_rot = match doc.prop(r, "C0") {
+                Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf).rot,
+                _ => Mat3::IDENTITY,
+            };
+            // Hinge axis in world space matches `Class::Rotate` (`-a.z()`).
+            let axis_w = (p0_xf.rot * (-c0_rot.z_axis)).normalize_or_zero();
+            if axis_w == Vec3::ZERO {
+                continue;
+            }
+            // Only drive wheels whose hinge axis is roughly lateral (aligned with seat right/left).
+            let lat_align = (-seat_drive.right).dot(axis_w);
+            if lat_align.abs() < 0.35 {
+                continue;
+            }
+            driven_chassis.entry(seat_body).or_default().push(wheel_body);
+            let wheel_axis_local = wheel_xf.rot.transpose() * axis_w;
+            let wheel_radius = (face_perp_radius(doc, wheel_part, wheel_axis_local) * 0.5).max(0.25);
+            let lateral = (wheel_xf.pos - seat_drive.pos).dot(seat_drive.right);
+            let side_sign = if lateral >= 0.0 { 1.0 } else { -1.0 };
+            let turn_lin = seat_drive.steer
+                * seat_drive.turn_speed
+                * seat_drive.max_speed.max(12.0)
+                * 0.45
+                * side_sign;
+            let v_forward = seat_drive.throttle * seat_drive.max_speed - turn_lin;
+            let active_input = seat_drive.throttle.abs() > 1e-3 || seat_drive.steer.abs() > 1e-3;
+            let omega_mag = v_forward / wheel_radius;
+            let dir_sign = if lat_align >= 0.0 { 1.0 } else { -1.0 };
+            let target_ang_vel = if chassis_is_a {
+                omega_mag * dir_sign
+            } else {
+                -omega_mag * dir_sign
+            };
+            let base_torque = seat_drive.torque
+                * (seat_drive.chassis_mass + wheel_rb.mass()).max(1.0)
+                * wheel_radius.max(1.0)
+                * 1.5;
+            let max_torque = if active_input {
+                base_torque
+            } else {
+                // Gentle braking when neutral; target == 0 lets parked vehicles sleep.
+                base_torque * 0.2
+            };
+            self.vehicle_drives.insert(r, (target_ang_vel, max_torque));
+            let changed = prev
+                .get(&r)
+                .is_none_or(|&(pt, pq)| (pt - target_ang_vel).abs() > 1e-3 || (pq - max_torque).abs() > 1e-2);
+            if active_input || changed {
+                wake_joints.insert(r);
+            }
+        }
+        for (seat_body, wheels) in driven_chassis {
+            let Some(sd) = seats_by_body.get(&seat_body) else { continue };
+            if sd.steer.abs() > 1e-3 && sd.turn_speed > 1e-3 && sd.torque > 1e-3 {
+                // Roblox VehicleSeat Steer: A = -1 (turn left = +up), D = +1 (turn right = -up).
+                let target_yaw = -sd.steer * sd.turn_speed * 1.4;
+                let max_accel = (sd.torque * 1.5).clamp(8.0, 30.0);
+                self.vehicle_yaw.push((seat_body, sd.up.normalize_or(Vec3::Y), target_yaw, max_accel, wheels));
+            }
+        }
+    }
+
+    /// Applies coherent rigid-assembly yaw steering to a `VehicleSeat` chassis and
+    /// its driven `Rotate` wheels so 4-wheel parallel-axle hinge cars steer crisply
+    /// on A/D without fighting their own wheel hinge constraints.
+    pub(super) fn apply_vehicle_steering(&mut self, dt: f32) {
+        if self.vehicle_yaw.is_empty() || dt <= 0.0 {
+            return;
+        }
+        for i in 0..self.vehicle_yaw.len() {
+            let (handle, up, target_yaw, max_accel) = {
+                let e = &self.vehicle_yaw[i];
+                (e.0, e.1, e.2, e.3)
+            };
+            let (chassis_pos, step) = {
+                let Some(rb) = self.world.bodies.get_mut(handle) else { continue };
+                if !rb.is_dynamic() {
+                    continue;
+                }
+                let w = rb.angvel();
+                let cur_yaw = w.x * up.x + w.y * up.y + w.z * up.z;
+                let step = (target_yaw - cur_yaw).clamp(-max_accel * dt, max_accel * dt);
+                let next = rp::Vec3::new(w.x + up.x * step, w.y + up.y * step, w.z + up.z * step);
+                rb.set_angvel(next, true);
+                let p = rb.translation();
+                (Vec3::new(p.x, p.y, p.z), step)
+            };
+            if step.abs() < 1e-6 {
+                continue;
+            }
+            let d_omega = up * step;
+            let wheels_len = self.vehicle_yaw[i].4.len();
+            for j in 0..wheels_len {
+                let wh = self.vehicle_yaw[i].4[j];
+                let Some(wrb) = self.world.bodies.get_mut(wh) else { continue };
+                if !wrb.is_dynamic() {
+                    continue;
+                }
+                let wp = wrb.translation();
+                let rel = Vec3::new(wp.x, wp.y, wp.z) - chassis_pos;
+                let dv = d_omega.cross(rel);
+                let lv = wrb.linvel();
+                wrb.set_linvel(rp::Vec3::new(lv.x + dv.x, lv.y + dv.y, lv.z + dv.z), true);
+                let av = wrb.angvel();
+                wrb.set_angvel(rp::Vec3::new(av.x + d_omega.x, av.y + d_omega.y, av.z + d_omega.z), true);
+            }
+        }
     }
 
     /// A part + local CFrame end (for Part0/Part1 legacy joints and RocketPropulsion Target).
@@ -1824,5 +2038,127 @@ mod tests {
                 "{class}: expected contact separation along +X, got {after:?}"
             );
         }
+    }
+
+    #[test]
+    fn vehicle_seat_drives_legacy_rotate_wheel_hinges() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        // Flat road
+        doc.dom.insert(
+            ws,
+            part("Road", Vec3::new(0.0, 0.0, 0.0), true)
+                .with_property("Size", Vector3::new(200.0, 2.0, 200.0)),
+        );
+        // Dynamic VehicleSeat chassis (faces -Z) with ThrottleFloat = 1.0
+        let seat = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("VehicleSeat")
+                .with_name("VehicleSeat")
+                .with_property("Anchored", false)
+                .with_property("Size", Vector3::new(4.0, 1.0, 6.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 2.5, 0.0), CFrame::identity().orientation))
+                .with_property("MaxSpeed", 25.0f32)
+                .with_property("Torque", 10.0f32)
+                .with_property("TurnSpeed", 1.0f32)
+                .with_property("ThrottleFloat", 1.0f32)
+                .with_property("Throttle", 1i32),
+        );
+        // Four ball wheels on left/right axles attached via legacy Rotate joints
+        // Rotate hinge axis is -C0.z, so setting C0 orientation z = +X (right) gives axis -X (left).
+        let right_face_rot = rbx_dom_weak::types::Matrix3::new(
+            Vector3::new(0.0, 0.0, 1.0),  // X -> +Z
+            Vector3::new(0.0, 1.0, 0.0),  // Y -> +Y
+            Vector3::new(-1.0, 0.0, 0.0), // Z -> -X (Wait: columns in Matrix3 are rows in rbx_dom_weak!)
+        );
+        // rbx_dom_weak::Matrix3 stores rows (x, y, z) -> Mat3::from_cols(row0.x..). Let's use Xform::to_cframe!
+        let _ = right_face_rot;
+        let rot_z_plus_x = Xform {
+            pos: Vec3::ZERO,
+            rot: Mat3::from_cols(Vec3::NEG_Z, Vec3::Y, Vec3::X),
+        };
+        for (name, lx, lz) in [
+            ("WL1", -2.6f32, -2.0f32),
+            ("WR1", 2.6, -2.0),
+            ("WL2", -2.6, 2.0),
+            ("WR2", 2.6, 2.0),
+        ] {
+            let wpos = Vec3::new(lx, 2.5, lz);
+            let wheel = doc.dom.insert(
+                ws,
+                part(name, wpos, false)
+                    .with_property("Shape", rbx_dom_weak::types::Enum::from_u32(0)) // Ball
+                    .with_property("Size", Vector3::new(2.4, 2.4, 2.4)),
+            );
+            let c0 = Xform { pos: Vec3::new(lx, 0.0, lz), rot: rot_z_plus_x.rot };
+            let c1 = Xform { pos: Vec3::ZERO, rot: rot_z_plus_x.rot };
+            doc.dom.insert(
+                seat,
+                InstanceBuilder::new("Rotate")
+                    .with_property("Part0", seat)
+                    .with_property("Part1", wheel)
+                    .with_property("C0", c0.to_cframe())
+                    .with_property("C1", c1.to_cframe()),
+            );
+        }
+        let mut p = Physics::new(&mut doc);
+        let start_z = pos(&doc, seat).z;
+        for _ in 0..120 {
+            p.sync(&mut doc);
+            p.step(&mut doc, 1.0 / 60.0);
+        }
+        let end = pos(&doc, seat);
+        assert!(
+            end.z < start_z - 5.0,
+            "VehicleSeat with Rotate wheels should drive forward (-Z), start_z={start_z} end={end:?}"
+        );
+        // Now steer right (D -> SteerFloat = +1.0) with ThrottleFloat = 0.0 and verify the chassis yaws right (+X).
+        doc.dom.get_by_ref_mut(seat).unwrap().properties.insert(ustr("ThrottleFloat"), Variant::Float32(0.0));
+        doc.dom.get_by_ref_mut(seat).unwrap().properties.insert(ustr("Throttle"), Variant::Int32(0));
+        doc.dom.get_by_ref_mut(seat).unwrap().properties.insert(ustr("SteerFloat"), Variant::Float32(1.0));
+        doc.dom.get_by_ref_mut(seat).unwrap().properties.insert(ustr("Steer"), Variant::Int32(1));
+        doc.mark_prop(seat, ustr("SteerFloat"));
+        for _ in 0..60 {
+            p.sync(&mut doc);
+            p.step(&mut doc, 1.0 / 60.0);
+        }
+        let fwd = -xform_of(&doc, seat).unwrap().rot.z_axis;
+        assert!(
+            fwd.x > 0.3,
+            "VehicleSeat SteerFloat=+1.0 (D) should yaw right (+X), forward={fwd:?}"
+        );
+    }
+
+    #[test]
+    fn unscaled_mesh_mass_scales_with_size_and_rejects_degenerate() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let apple = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_name("Apple")
+                .with_property("Size", Vector3::new(2.0, 2.0, 2.0))
+                .with_property("InitialSize", Vector3::new(1.0, 1.0, 1.0))
+                .with_property("UnscaledVolume", 0.5235988f32) // diameter-1 sphere
+                .with_property("UnscaledCofm", Vector3::new(0.0, 0.05, 0.0))
+                .with_property("UnscaledVolInertiaDiags", Vector3::new(0.05235988, 0.05235988, 0.05235988))
+                .with_property("UnscaledVolInertiaOffDiags", Vector3::new(0.0, 0.0, 0.0)),
+        );
+        let pm = studio_part_mass(&doc, apple).expect("valid MeshPart mass");
+        // 2x uniform scale -> 8x volume (0.5235988 * 8 * 0.7 plastic density = 2.932153)
+        assert!((pm.mass - 0.5235988 * 8.0 * 0.7).abs() < 1e-3, "scaled mass={}", pm.mass);
+        assert!((pm.com.y - 0.1).abs() < 1e-4, "scaled com={:?}", pm.com);
+
+        // Degenerate zero inertia falls back cleanly to box mass
+        let bad = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("UnionOperation")
+                .with_name("BadUnion")
+                .with_property("Size", Vector3::new(2.0, 2.0, 2.0))
+                .with_property("UnscaledVolume", 1.0f32)
+                .with_property("UnscaledVolInertiaDiags", Vector3::new(0.0, 0.0, 0.0)),
+        );
+        let fallback = studio_part_mass(&doc, bad).expect("box fallback");
+        assert!((fallback.mass - 8.0 * 0.7).abs() < 1e-3, "box fallback mass={}", fallback.mass);
     }
 }

@@ -22,7 +22,7 @@ use crate::api::AssetDownloadError;
 use crate::{Error, Result};
 
 pub const AUTHENTICATED_URL: &str = "https://users.roblox.com/v1/users/authenticated";
-pub const MY_AVATAR_URL: &str = "https://avatar.roblox.com/v1/avatar";
+pub const MY_AVATAR_URL: &str = "https://avatar.roblox.com/v2/avatar/avatar";
 pub const MY_UNIVERSES_URL: &str = "https://develop.roblox.com/v1/user/universes";
 /// The Roblox place the editor has open (0: none), sent with asset requests.
 pub static PLACE_CONTEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -359,6 +359,14 @@ fn read_cookie_file(path: &Path) -> Result<Option<Cookie>> {
 /// with the same file lost to whatever the keyring held (the file was seen),
 /// and silently signed in as the keyring's account instead.
 pub fn load_cookie(allow_file: bool) -> Result<Option<(Cookie, CookieSource)>> {
+    if let Some(uid) = std::env::var("RUSTUDIO_ACCOUNT_ID")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        if let Some(c) = account_cookie(uid) {
+            return Ok(Some((c, CookieSource::Keyring)));
+        }
+    }
     load_cookie_from(allow_file, &cookie_file(), std::env::var_os("RUSTUDIO_COOKIE_FILE").is_some())
 }
 
@@ -418,6 +426,15 @@ pub struct ProfileCache {
     pub profile: Profile,
     #[serde(default)]
     pub avatar: Option<serde_json::Value>,
+    #[serde(default)]
+    pub avatar_fetched_at: Option<u64>,
+}
+
+pub(crate) fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 pub fn cache_path() -> PathBuf {
@@ -442,6 +459,14 @@ impl ProfileCache {
         let text = std::fs::read_to_string(cache_path()).ok()?;
         let p: ProfileCache = serde_json::from_str(&text).ok()?;
         (p.key == c.cache_key()).then_some(p)
+    }
+
+    /// True when the cached avatar JSON exists and was fetched within `max_age_secs`.
+    pub fn is_avatar_fresh(&self, max_age_secs: u64) -> bool {
+        self.avatar.is_some()
+            && self
+                .avatar_fetched_at
+                .is_some_and(|ts| unix_now_secs().saturating_sub(ts) < max_age_secs)
     }
 
     pub fn save(&self) -> Result<()> {

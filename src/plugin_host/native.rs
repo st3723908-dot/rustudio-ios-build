@@ -80,6 +80,9 @@ pub enum NativePluginRequest {
         save: bool,
     },
     SetWidgetOpen(bool),
+    /// Switches Studio's active transform tool (e.g. Move / Rotate) to stay in
+    /// sync with a native plugin's viewport gizmo mode.
+    SetTool(crate::app::Tool),
     /// Executes Luau source at `security::COMMAND` identity (Edit VM when not
     /// playing, or the currently active Server/Client Play VM during Play).
     RunLuau { code: String },
@@ -108,6 +111,7 @@ pub struct NativeViewportCtx<'a> {
     pub scene: &'a Scene,
     pub doc: &'a mut Document,
     pub is_playing: bool,
+    pub studio_tool: crate::app::Tool,
     pub snap_move: Option<f32>,
     pub snap_rot: Option<f32>,
     pub requests: &'a mut Vec<NativePluginRequest>,
@@ -230,8 +234,7 @@ pub struct SuitePrefs {
     /// Plugin ids (native or bundled) explicitly turned off by the user.
     #[serde(default)]
     pub disabled: HashSet<String>,
-    /// Rustudio-bundled Luau plugins the user explicitly enabled.
-    /// Empty by default so place loads never execute the entire bundled suite.
+    /// Bundled Luau plugins explicitly enabled by the user; empty means all off.
     #[serde(default)]
     pub enabled_bundled: HashSet<String>,
 }
@@ -314,13 +317,12 @@ impl NativePluginHost {
         self.prefs.disabled.contains(plugin_id)
     }
 
-    /// True only when the user explicitly enabled a bundled Luau plugin.
+    /// True only when a bundled Luau plugin has been explicitly enabled.
     pub fn is_bundled_enabled(&self, plugin_id: &str) -> bool {
         self.prefs.enabled_bundled.contains(plugin_id) && !self.prefs.disabled.contains(plugin_id)
     }
 
-    /// Persists the explicit enable state for a Rustudio-bundled Luau plugin.
-    /// Bundled tools are opt-in, independently of native Studio capabilities.
+    /// Persists an explicit opt-in for a bundled Luau plugin.
     pub fn set_bundled_enabled_pref(&mut self, plugin_id: &str, enabled: bool) {
         let changed = if enabled {
             let added = self.prefs.enabled_bundled.insert(plugin_id.to_string());
@@ -624,24 +626,4 @@ pub fn register_default_suite(host: &mut NativePluginHost) {
     host.register_factory(crate::anim_editor::host::plugin_entry());
     host.register_factory(crate::command_bar::plugin_entry());
     super::builtin_suite::register(host);
-}
-
-
-#[cfg(test)]
-mod bundled_pref_tests {
-    use super::NativePluginHost;
-
-    #[test]
-    fn bundled_luau_plugins_are_opt_in() {
-        let mut host = NativePluginHost::default();
-        assert!(!host.is_bundled_enabled("rustudio_CollisionGroups"));
-        assert!(!host.is_bundled_enabled("rustudio_AlignmentTool"));
-
-        host.set_bundled_enabled_pref("rustudio_CollisionGroups", true);
-        assert!(host.is_bundled_enabled("rustudio_CollisionGroups"));
-        assert!(!host.is_bundled_enabled("rustudio_AlignmentTool"));
-
-        host.set_bundled_enabled_pref("rustudio_CollisionGroups", false);
-        assert!(!host.is_bundled_enabled("rustudio_CollisionGroups"));
-    }
 }

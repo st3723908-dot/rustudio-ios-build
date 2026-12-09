@@ -255,6 +255,7 @@ pub mod cloud_ui {
         pub version_control_service: Option<u64>,
         pub remote_cursor_service: Option<u64>,
         pub collaborators_service: Option<u64>,
+        pub annotations_service: Option<u64>,
         pub script_configuration_sent: bool,
         pub next_script_request: u64,
         /// Pending `SendAtomicOperation` requests: `(server_id, sent_at, text, is_live_auto)`.
@@ -280,7 +281,7 @@ pub mod cloud_ui {
         pub last_camera: Option<[f32; 5]>,
         pub last_selection: Option<Vec<Ref>>,
         pub last_active: Option<bool>,
-        pub last_presence: Instant,
+        pub last_presence: Option<Instant>,
         pub last_activity: Instant,
     }
 
@@ -324,6 +325,11 @@ pub mod cloud_ui {
         pub(crate) live: Option<LiveView>,
         pub(crate) live_origin: Option<CloudOrigin>,
         pub(crate) live_reconnect: Option<LiveReconnect>,
+        pub(crate) live_reconnect_manual: bool,
+        pub(crate) live_ended: Option<(u64, u64, u64, String)>,
+        pub(crate) live_reconnected_at: Option<(u64, Instant)>,
+        pub(crate) live_banner_dismissed: bool,
+        pub(crate) open_hint: Option<crate::start_page::CloudOpenHint>,
         pub(crate) tc_confirm: Option<CloudOrigin>,
         pub(crate) tc_dont_show_again: bool,
         pub(crate) tc_risk_accepted: bool,
@@ -378,6 +384,11 @@ pub mod cloud_ui {
                 live: None,
                 live_origin: None,
                 live_reconnect: None,
+                live_reconnect_manual: false,
+                live_ended: None,
+                live_reconnected_at: None,
+                live_banner_dismissed: false,
+                open_hint: None,
                 tc_confirm: None,
                 tc_dont_show_again: accepted,
                 tc_risk_accepted: accepted,
@@ -753,6 +764,7 @@ impl Editor {
                     version_control_service: None,
                     remote_cursor_service: None,
                     collaborators_service: None,
+                    annotations_service: None,
                     script_configuration_sent: false,
                     next_script_request: 1,
                     script_commits: std::collections::HashMap::new(),
@@ -770,7 +782,7 @@ impl Editor {
                     last_camera: None,
                     last_selection: None,
                     last_active: None,
-                    last_presence: now,
+                    last_presence: None,
                     last_activity: now,
                 });
             }
@@ -789,7 +801,9 @@ impl Editor {
         }
     }
 
-    pub fn begin_team_create_join(&mut self, o: rustudio_account::CloudOrigin) {
+    pub fn begin_team_create_join(&mut self, mut o: rustudio_account::CloudOrigin) {
+        o.team_create = Some(true);
+        o.local_copy = false;
         let j = self
             .cloud
             .join
@@ -1302,7 +1316,7 @@ impl Editor {
                 self.cloud.live_reconnect = None;
                 return;
             }
-            if self.game.doc.revision != rec.disconnect_revision {
+            if self.game.doc.place_revision != rec.disconnect_revision {
                 self.cloud.live_reconnect = None;
                 self.warn("Team Create auto-reconnect cancelled to preserve your local edits.");
                 return;
@@ -1352,6 +1366,12 @@ impl Editor {
                                     let source = props
                                         .iter()
                                         .find_map(|(k, v)| (k == "Source").then(|| live_source_text(v)).flatten())
+                                        .or_else(|| {
+                                            self.game.doc.prop(reference, "Source").and_then(|v| match v {
+                                                Variant::String(s) => Some(s),
+                                                _ => None,
+                                            })
+                                        })
                                         .unwrap_or_default();
                                     let guid = self.game.doc.prop(reference, "ScriptGuid").and_then(|v| {
                                         if let Variant::String(g) = v { Some(g) } else { None }
@@ -1564,6 +1584,8 @@ impl Editor {
         let was_dirty = self.game.doc.dirty();
         let joining = live.document_id.is_none();
 
+        let poll_started = rustudio_core::time::Instant::now();
+        let mut drained_batches = 0usize;
         while let Ok(event) = live.session.events.try_recv() {
             use rustudio_net::live::LiveEvent;
             match event {
@@ -1577,8 +1599,12 @@ impl Editor {
                         j.waiting(attempt, msg);
                     }
                 }
+                LiveEvent::InitialProgress { .. } | LiveEvent::InitialModel(_) => {}
                 LiveEvent::Identity(user) => {
                     live.owner_user = Some(user);
+                    if live.document_id.is_some() {
+                        Self::sync_live_peers_from_dom(&self.game.doc.dom, &mut live);
+                    }
                     if live.last_collab_status.is_none() && live.collaborators_service.is_some() {
                         Self::send_collab_status(&mut live, 1);
                     }
@@ -1849,7 +1875,7 @@ impl Editor {
                                 if let Some(P::String(guid)) = args.first() {
                                     let editor_uid = match args.get(1) {
                                         Some(P::Int(u) | P::Int64(u)) if *u > 0 => Some(*u as u64),
-                                        Some(P::Ref(Some(pid))) => live.players.get(pid).copied(),
+                                        Some(P::Ref(Some(pid))) => live.players.get(pid).copied().filter(|&u| u > 0),
                                         _ => None,
                                     };
                                     if let Some(uid) = editor_uid {
@@ -1974,12 +2000,17 @@ impl Editor {
                                         .and_then(|r| live.model.dom_mut().get_by_ref(r))
                                         .is_some_and(|i| i.class.as_str() == "Player");
                                     if is_player {
-                                        let user = *u as u64;
+                                        let user = if *u > 0 { *u as u64 } else { 0 };
                                         live.players.insert(*id, user);
-                                        if Some(user) == live.owner_user
+                                        if user > 0
+                                            && Some(user) == live.owner_user
                                             && live.own_player.is_none_or(|prev| *id > prev)
                                         {
                                             live.own_player = Some(*id);
+                                            live.last_camera = None;
+                                            live.last_selection = None;
+                                            live.last_active = None;
+                                            live.last_presence = None;
                                         }
                                     }
                                 }
@@ -1993,34 +2024,47 @@ impl Editor {
                         } = &op
                         {
                             if class == "Player" {
-                                if let Some(user) = props.iter().find_map(|(k, v)| {
-                                    if k == "UserId" {
-                                        match v {
-                                            rustudio_net::replicator::PropValue::Int(u)
-                                            | rustudio_net::replicator::PropValue::Int64(u) => {
-                                                Some(*u as u64)
+                                let user = props
+                                    .iter()
+                                    .find_map(|(k, v)| {
+                                        if k == "UserId" {
+                                            match v {
+                                                rustudio_net::replicator::PropValue::Int(u)
+                                                | rustudio_net::replicator::PropValue::Int64(u)
+                                                    if *u > 0 =>
+                                                {
+                                                    Some(*u as u64)
+                                                }
+                                                _ => None,
                                             }
-                                            _ => None,
+                                        } else {
+                                            None
                                         }
-                                    } else {
-                                        None
-                                    }
-                                }) {
-                                    live.players.insert(*id, user);
-                                    if Some(user) == live.owner_user
-                                        && live.own_player.is_none_or(|prev| *id > prev)
-                                    {
-                                        live.own_player = Some(*id);
-                                    }
+                                    })
+                                    .unwrap_or(0);
+                                live.players.insert(*id, user);
+                                if user > 0
+                                    && Some(user) == live.owner_user
+                                    && live.own_player.is_none_or(|prev| *id > prev)
+                                {
+                                    live.own_player = Some(*id);
+                                    live.last_camera = None;
+                                    live.last_selection = None;
+                                    live.last_active = None;
+                                    live.last_presence = None;
                                 }
                             }
                         }
                         let source_id = match &op {
-                            rustudio_net::replicator::RepOp::NewInstance { id, props, .. } => {
+                            rustudio_net::replicator::RepOp::NewInstance { id, class, props, .. } => {
                                 let source = props
                                     .iter()
                                     .find_map(|(k, v)| (k == "Source").then(|| live_source_text(v)).flatten());
-                                if let Some(source) = source {
+                                let is_script = matches!(
+                                    class.as_str(),
+                                    "Script" | "LocalScript" | "ModuleScript"
+                                );
+                                if source.is_some() || is_script {
                                     let guid = props.iter().find_map(|(k, v)| {
                                         if k == "ScriptGuid" {
                                             if let rustudio_net::replicator::PropValue::String(g) = v {
@@ -2032,7 +2076,7 @@ impl Editor {
                                             None
                                         }
                                     });
-                                    if let Err(err) = live.drafts.register(*id, guid, source) {
+                                    if let Err(err) = live.drafts.register(*id, guid, source.unwrap_or_default()) {
                                         self.warn(err);
                                     }
                                     Some(*id)
@@ -2144,10 +2188,16 @@ impl Editor {
                             j.data(n);
                         }
                     }
+                    drained_batches += 1;
+                    if drained_batches >= 64 || poll_started.elapsed().as_millis() >= 16 {
+                        ctx.request_repaint();
+                        break;
+                    }
                 }
                 LiveEvent::Ready => {
                     self.cloud.join = None;
-                    let was_reconnect = self.cloud.live_reconnect.take().is_some();
+                    let was_reconnect = self.cloud.live_reconnect.take().is_some()
+                        || std::mem::take(&mut self.cloud.live_reconnect_manual);
                     if live.document_id.is_none() {
                         let saved_cam = was_reconnect.then(|| self.game.cam.clone());
                         let dom = std::mem::replace(
@@ -2172,6 +2222,12 @@ impl Editor {
                             self.game.cam = cam;
                         }
                         live.document_id = Some(self.game.doc.id);
+                        self.cloud.live_ended = None;
+                        self.cloud.live_banner_dismissed = false;
+                        if was_reconnect {
+                            self.cloud.live_reconnected_at = Some((self.game.doc.id, rustudio_core::time::Instant::now()));
+                            ctx.request_repaint();
+                        }
                         self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate);
                         Self::sync_live_peers_from_dom(&self.game.doc.dom, &mut live);
                         log::info!(
@@ -2215,12 +2271,27 @@ impl Editor {
                             .descendants()
                             .find(|i| i.class.as_str() == "CollaboratorsService")
                             .and_then(|i| live.model.server_id(i.referent()));
+                        live.annotations_service = self
+                            .game
+                            .doc
+                            .dom
+                            .descendants()
+                            .find(|i| i.class.as_str() == "AnnotationsService")
+                            .and_then(|i| live.model.server_id(i.referent()));
                         if let Some(vc) = live.version_control_service {
                             let _ = live.session.send_event(
                                 vc,
                                 "VersionControlService".into(),
                                 "RequestAllEditorsSignal".into(),
                                 rustudio_net::scripts::version_control_request_editors(),
+                            );
+                        }
+                        if let Some(ann_svc) = live.annotations_service {
+                            let _ = live.session.send_event(
+                                ann_svc,
+                                "AnnotationsService".into(),
+                                "ServerLoadAnnotations".into(),
+                                vec![rustudio_net::replicator::PropValue::Bool(false)],
                             );
                         }
                         Self::send_collab_status(&mut live, 1);
@@ -2296,6 +2367,11 @@ impl Editor {
                             j.fail(e.clone());
                         }
                     }
+                    if let Some(doc_id) = live.document_id {
+                        self.cloud.live_ended = Some((doc_id, live.universe, live.place, e.clone()));
+                        self.cloud.live_banner_dismissed = false;
+                        self.cloud.live_reconnected_at = None;
+                    }
                     let can_auto_reconnect = live.document_id == Some(self.game.doc.id)
                         && !live.drafts.has_unsubmitted()
                         && live.script_commits.is_empty()
@@ -2307,7 +2383,7 @@ impl Editor {
                             place: live.place,
                             origin: live.origin.clone(),
                             doc_id: self.game.doc.id,
-                            disconnect_revision: self.game.doc.revision,
+                            disconnect_revision: self.game.doc.place_revision,
                             attempt: 0,
                             next_at: rustudio_core::time::Instant::now()
                                 + auto_reconnect_backoff(0),
@@ -2349,7 +2425,9 @@ impl Editor {
             live.last_activity = rustudio_core::time::Instant::now();
         }
         if live.document_id.is_some()
-            && live.last_presence.elapsed() >= rustudio_core::time::Duration::from_millis(200)
+            && live
+                .last_presence
+                .is_none_or(|t| t.elapsed() >= rustudio_core::time::Duration::from_millis(200))
         {
             let camera = [
                 self.game.cam.pos.x,
@@ -2377,7 +2455,7 @@ impl Editor {
                 }
             }
             if let Some(player) = live.own_player {
-                if live.last_selection.as_ref() != Some(&self.game.doc.selection) {
+                if self.marquee.is_none() && live.last_selection.as_ref() != Some(&self.game.doc.selection) {
                     let refs = self
                         .game
                         .doc
@@ -2415,8 +2493,8 @@ impl Editor {
                 {
                     live.last_active = Some(active);
                 }
+                live.last_presence = Some(rustudio_core::time::Instant::now());
             }
-            live.last_presence = rustudio_core::time::Instant::now();
         }
 
         if live.document_id.is_some() {
@@ -2464,7 +2542,7 @@ impl Editor {
             .play_saved_doc()
             .filter(|d| d.id == rec.doc_id)
             .unwrap_or(&self.game.doc);
-        if edit_doc.revision != rec.disconnect_revision {
+        if edit_doc.place_revision != rec.disconnect_revision {
             self.cloud.live_reconnect = None;
             self.warn("Team Create auto-reconnect paused to keep your local edits.");
             return;
@@ -2499,6 +2577,14 @@ impl Editor {
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
     }
 
+    fn cframe_from_variant(v: &Variant) -> Option<rbx_types::CFrame> {
+        match v {
+            Variant::CFrame(cf) => Some(*cf),
+            Variant::OptionalCFrame(Some(cf)) => Some(*cf),
+            _ => None,
+        }
+    }
+
     /// Rebuild `live.collaborators`, `live.players`, and `live.own_player` strictly
     /// from live children of `CollaboratorsService` and `Players` (ignoring any dead
     /// instances destroyed or reparented to root on disconnect).
@@ -2509,6 +2595,7 @@ impl Editor {
         live.collaborators.clear();
         live.players.clear();
         live.own_player = None;
+        let mut owner_name: Option<String> = None;
         for &top in dom.root().children() {
             let Some(svc) = dom.get_by_ref(top) else {
                 continue;
@@ -2516,8 +2603,27 @@ impl Editor {
             match svc.class.as_str() {
                 "CollaboratorsService" => {
                     for &c in svc.children() {
-                        if dom.get_by_ref(c).is_some_and(|i| i.class.as_str() == "Collaborator") {
+                        let Some(inst) = dom.get_by_ref(c) else {
+                            continue;
+                        };
+                        if inst.class.as_str() == "Collaborator" {
                             live.collaborators.insert(c);
+                            if live.owner_user.is_some() {
+                                let uid = inst.properties.get(&"UserId".into()).and_then(|v| match v {
+                                    Variant::Int64(id) if *id > 0 => Some(*id as u64),
+                                    Variant::Int32(id) if *id > 0 => Some(*id as u64),
+                                    _ => None,
+                                });
+                                if uid == live.owner_user {
+                                    let uname = match inst.properties.get(&"Username".into()) {
+                                        Some(Variant::String(s)) if !s.is_empty() => s.as_str(),
+                                        _ => inst.name.as_str(),
+                                    };
+                                    if !uname.is_empty() {
+                                        owner_name = Some(uname.to_string());
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2529,24 +2635,46 @@ impl Editor {
                         if inst.class.as_str() != "Player" {
                             continue;
                         }
-                        if let (Some(sid), Some(user)) = (
-                            live.model.server_id(p),
-                            inst.properties.get(&"UserId".into()).and_then(|v| match v {
+                        let Some(sid) = live.model.server_id(p) else {
+                            continue;
+                        };
+                        let user = inst
+                            .properties
+                            .get(&"UserId".into())
+                            .and_then(|v| match v {
                                 Variant::Int64(id) if *id > 0 => Some(*id as u64),
                                 Variant::Int32(id) if *id > 0 => Some(*id as u64),
                                 _ => None,
-                            }),
-                        ) {
-                            live.players.insert(sid, user);
-                            if Some(user) == live.owner_user
-                                && live.own_player.is_none_or(|prev| sid > prev)
-                            {
-                                live.own_player = Some(sid);
-                            }
+                            })
+                            .unwrap_or(0);
+                        live.players.insert(sid, user);
+                        if user > 0
+                            && Some(user) == live.owner_user
+                            && live.own_player.is_none_or(|prev| sid > prev)
+                        {
+                            live.own_player = Some(sid);
                         }
                     }
                 }
                 _ => {}
+            }
+        }
+        if live.own_player.is_none() {
+            if let Some(ref uname) = owner_name {
+                for (&sid, &puid) in &live.players {
+                    if puid != 0 {
+                        continue;
+                    }
+                    if live
+                        .model
+                        .reference(sid)
+                        .and_then(|r| dom.get_by_ref(r))
+                        .is_some_and(|p| p.name.eq_ignore_ascii_case(uname))
+                        && live.own_player.is_none_or(|prev| sid > prev)
+                    {
+                        live.own_player = Some(sid);
+                    }
+                }
             }
         }
         live.selections.retain(|pid, _| live.players.contains_key(pid));
@@ -2554,6 +2682,7 @@ impl Editor {
             live.last_camera = None;
             live.last_selection = None;
             live.last_active = None;
+            live.last_presence = None;
         }
         if live.players.len() != prev_players
             || live.collaborators.len() != prev_collabs
@@ -2604,19 +2733,22 @@ impl Editor {
             let Some(p) = live.model.reference(pid).and_then(|r| dom.get_by_ref(r)) else {
                 continue;
             };
+            let uid_exact = uid.is_some_and(|u| u > 0 && puid == u);
+            let name_match = !name.is_empty() && p.name.eq_ignore_ascii_case(name);
             let matched = match uid {
-                Some(u) if u > 0 => puid == u,
-                _ => !name.is_empty() && p.name.eq_ignore_ascii_case(name),
+                Some(u) if u > 0 => uid_exact || (puid == 0 && name_match),
+                _ => name_match,
             };
             if !matched {
                 continue;
             }
-            let has_cam = matches!(
-                p.properties.get(&"CloudEditCameraCoordinateFrame".into()),
-                Some(Variant::CFrame(_))
-            );
+            let has_cam = p
+                .properties
+                .get(&"CloudEditCameraCoordinateFrame".into())
+                .and_then(Self::cframe_from_variant)
+                .is_some();
             let has_sel = live.selections.get(&pid).is_some_and(|s| !s.is_empty());
-            let score = (u8::from(has_cam) * 2) + u8::from(has_sel);
+            let score = (u8::from(uid_exact) * 4) + (u8::from(has_cam) * 2) + u8::from(has_sel);
             let key = (score, pid);
             if best.is_none_or(|(bkey, _, _)| key > bkey) {
                 best = Some((key, pid, p));
@@ -2673,7 +2805,11 @@ impl Editor {
             .iter()
             .filter_map(|&r| {
                 let inst = self.game.doc.dom.get_by_ref(r)?;
-                let has_cf = matches!(inst.properties.get(&"CFrame".into()), Some(Variant::CFrame(_)));
+                let has_cf = inst
+                    .properties
+                    .get(&"CFrame".into())
+                    .and_then(Self::cframe_from_variant)
+                    .is_some();
                 let has_col = matches!(
                     inst.properties.get(&"CollaboratorColor3".into()),
                     Some(Variant::Color3(_))
@@ -2739,13 +2875,15 @@ impl Editor {
                 continue;
             }
             let cframe = player_inst
-                .and_then(|p| match p.properties.get(&"CloudEditCameraCoordinateFrame".into()) {
-                    Some(Variant::CFrame(cf)) => Some(*cf),
-                    _ => None,
+                .and_then(|p| {
+                    p.properties
+                        .get(&"CloudEditCameraCoordinateFrame".into())
+                        .and_then(Self::cframe_from_variant)
                 })
-                .or_else(|| match inst.properties.get(&"CFrame".into()) {
-                    Some(Variant::CFrame(cf)) => Some(*cf),
-                    _ => None,
+                .or_else(|| {
+                    inst.properties
+                        .get(&"CFrame".into())
+                        .and_then(Self::cframe_from_variant)
                 });
             let Some(frame) = cframe else { continue };
             let xf = rustudio_core::math::Xform::from_cframe(&frame);
@@ -2759,7 +2897,10 @@ impl Editor {
         // Fallback: also render any active remote Player that didn't match a
         // Collaborator instance (e.g. before Collaborator replicates).
         for (&pid, &uid) in &live.players {
-            if Some(uid) == live.owner_user || seen_players.contains(&pid) || seen_users.contains(&uid) {
+            if Some(pid) == live.own_player
+                || (uid > 0 && (Some(uid) == live.owner_user || seen_users.contains(&uid)))
+                || seen_players.contains(&pid)
+            {
                 continue;
             }
             let Some(player_inst) = live
@@ -2785,12 +2926,14 @@ impl Editor {
             ) {
                 continue;
             }
-            let Some(Variant::CFrame(frame)) =
-                player_inst.properties.get(&"CloudEditCameraCoordinateFrame".into())
+            let Some(frame) = player_inst
+                .properties
+                .get(&"CloudEditCameraCoordinateFrame".into())
+                .and_then(Self::cframe_from_variant)
             else {
                 continue;
             };
-            let xf = rustudio_core::math::Xform::from_cframe(frame);
+            let xf = rustudio_core::math::Xform::from_cframe(&frame);
             let dist_sq = (xf.pos - self.game.cam.pos).length_squared();
             entries.push((dist_sq, xf, color, player_inst.name.clone()));
         }
@@ -2839,7 +2982,11 @@ impl Editor {
             .iter()
             .filter_map(|&r| {
                 let inst = self.game.doc.dom.get_by_ref(r)?;
-                let has_cf = matches!(inst.properties.get(&"CFrame".into()), Some(Variant::CFrame(_)));
+                let has_cf = inst
+                    .properties
+                    .get(&"CFrame".into())
+                    .and_then(Self::cframe_from_variant)
+                    .is_some();
                 let has_col = matches!(
                     inst.properties.get(&"CollaboratorColor3".into()),
                     Some(Variant::Color3(_))
@@ -2853,6 +3000,7 @@ impl Editor {
             .collect();
         best_collabs.sort_by(|a, b| b.0.cmp(&a.0));
         let mut seen_users: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut seen_players: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut out = Vec::new();
         for (_, r) in best_collabs {
@@ -2877,18 +3025,23 @@ impl Editor {
             }
             let user_id = user_opt.unwrap_or(0);
             let is_self = user_opt.is_some() && user_opt == live.owner_user;
-            let player_inst =
-                Self::live_player_for(&self.game.doc.dom, live, user_opt, &collab_name)
-                    .map(|(_, p)| p);
+            let matched_player =
+                Self::live_player_for(&self.game.doc.dom, live, user_opt, &collab_name);
+            if let Some((pid, _)) = matched_player {
+                seen_players.insert(pid);
+            }
+            let player_inst = matched_player.map(|(_, p)| p);
             let name = player_inst.map(|p| p.name.clone()).unwrap_or(collab_name);
             let cframe = player_inst
-                .and_then(|p| match p.properties.get(&"CloudEditCameraCoordinateFrame".into()) {
-                    Some(Variant::CFrame(v)) => Some(*v),
-                    _ => None,
+                .and_then(|p| {
+                    p.properties
+                        .get(&"CloudEditCameraCoordinateFrame".into())
+                        .and_then(Self::cframe_from_variant)
                 })
-                .or_else(|| match inst.properties.get(&"CFrame".into()) {
-                    Some(Variant::CFrame(v)) => Some(*v),
-                    _ => None,
+                .or_else(|| {
+                    inst.properties
+                        .get(&"CFrame".into())
+                        .and_then(Self::cframe_from_variant)
                 });
             let idle = matches!(inst.properties.get(&"IsIdle".into()), Some(Variant::Bool(true)));
             let script_guid = match inst.properties.get(&"CurDocGUID".into()) {
@@ -2911,7 +3064,10 @@ impl Editor {
             });
         }
         for (&pid, &uid) in &live.players {
-            if !seen_users.insert(uid) {
+            if seen_players.contains(&pid) {
+                continue;
+            }
+            if uid > 0 && !seen_users.insert(uid) {
                 continue;
             }
             let Some(p) = live
@@ -2921,11 +3077,14 @@ impl Editor {
             else {
                 continue;
             };
-            let is_self = Some(uid) == live.owner_user;
-            let cframe = match p.properties.get(&"CloudEditCameraCoordinateFrame".into()) {
-                Some(Variant::CFrame(v)) => Some(*v),
-                _ => None,
-            };
+            if uid == 0 && !seen_names.insert(p.name.to_ascii_lowercase()) {
+                continue;
+            }
+            let is_self = Some(pid) == live.own_player || (uid > 0 && Some(uid) == live.owner_user);
+            let cframe = p
+                .properties
+                .get(&"CloudEditCameraCoordinateFrame".into())
+                .and_then(Self::cframe_from_variant);
             let idle = matches!(
                 p.properties.get(&"CloudEditPlayerActive".into()),
                 Some(Variant::Bool(false))
@@ -2985,7 +3144,29 @@ impl Editor {
     }
 
     pub(crate) fn reconnect_team_create(&mut self, universe: u64, place: u64) {
+        self.cloud.live_ended = None;
+        self.cloud.live_banner_dismissed = false;
+        self.cloud.live_reconnected_at = None;
+        self.cloud.live_reconnect_manual = true;
         self.open_team_create(universe, place);
+    }
+
+    pub(crate) fn on_app_resumed(&mut self, _suspended_for: Option<std::time::Duration>) {}
+
+    pub(crate) fn live_banner_visible(&self) -> bool {
+        let doc_id = self.game.play_saved_doc().map(|d| d.id).unwrap_or(self.game.doc.id);
+        if self.cloud.live_reconnect.as_ref().is_some_and(|r| r.doc_id == doc_id) {
+            return true;
+        }
+        if self.cloud.live.is_none()
+            && !self.cloud.live_banner_dismissed
+            && self.cloud.live_ended.as_ref().is_some_and(|(id, ..)| *id == doc_id)
+        {
+            return true;
+        }
+        self.cloud.live_reconnected_at.is_some_and(|(id, at)| {
+            id == doc_id && at.elapsed().as_secs_f32() < 4.0
+        })
     }
 
     pub fn studio_data_collab_editing_enabled(&self) -> bool {
@@ -3124,6 +3305,305 @@ impl Editor {
             [0.96, 0.40, 0.52],
         ];
         FALLBACK[(user_id as usize) % FALLBACK.len()]
+    }
+
+    pub(crate) fn is_live_annotations_active(&self) -> bool {
+        self.cloud
+            .live
+            .as_ref()
+            .is_some_and(|l| l.document_id == Some(self.game.doc.id) && l.annotations_service.is_some())
+    }
+
+    pub(crate) fn flush_annotation_rpcs(&mut self) {
+        use crate::part_comments::{
+            AnnotationAction, annotations_service_ref, new_annotation_unique_id, new_request_uuid,
+            now_unix, unique_id_to_dashed,
+        };
+        use rbx_dom_weak::InstanceBuilder;
+        use rbx_types::{Color3, Variant, Vector3};
+        use rustudio_net::model::typed_value;
+        use rustudio_net::replicator::PropValue;
+
+        let _ = self.part_comments.take_missing_user_ids();
+        let actions = self.part_comments.take_pending_actions();
+        if actions.is_empty() {
+            return;
+        }
+        let Some(mut live) = self.cloud.live.take() else {
+            return;
+        };
+        if live.document_id != Some(self.game.doc.id) {
+            self.cloud.live = Some(live);
+            return;
+        }
+        let Some(svc_id) = live.annotations_service else {
+            self.cloud.live = Some(live);
+            return;
+        };
+        let author_id = live
+            .owner_user
+            .or_else(|| self.game.account.user_id())
+            .unwrap_or(0);
+        let author_color = self.collaborator_color_for_user(&live, author_id);
+
+        for action in actions {
+            match action {
+                AnnotationAction::CreateRoot {
+                    adornee,
+                    adornee_offset,
+                    contents,
+                } => {
+                    let Some(svc_ref) = annotations_service_ref(&self.game.doc) else {
+                        continue;
+                    };
+                    let Ok(ann_id) = live.session.allocate_id() else {
+                        continue;
+                    };
+                    let ann_uid = new_annotation_unique_id();
+                    let ann_uid_str = unique_id_to_dashed(&ann_uid);
+                    let req_id = new_request_uuid();
+                    let now = now_unix();
+
+                    let mut builder = InstanceBuilder::new("WorkspaceAnnotation")
+                        .with_name(ann_uid_str)
+                        .with_property(
+                            "AdorneeOffset",
+                            Variant::Vector3(Vector3::new(
+                                adornee_offset[0],
+                                adornee_offset[1],
+                                adornee_offset[2],
+                            )),
+                        )
+                        .with_property("AuthorId", Variant::Int64(author_id as i64))
+                        .with_property(
+                            "AuthorColor3",
+                            Variant::Color3(Color3::new(
+                                author_color[0],
+                                author_color[1],
+                                author_color[2],
+                            )),
+                        )
+                        .with_property("ChannelId", Variant::String(String::new()))
+                        .with_property("Contents", Variant::String(contents.clone()))
+                        .with_property("CreationTimeUnix", Variant::Int64(now))
+                        .with_property("LastModifiedTimeUnix", Variant::Int64(now))
+                        .with_property("ReplyCount", Variant::Int64(0))
+                        .with_property("Resolved", Variant::Bool(false))
+                        .with_property("TaggedUsers", Variant::String(String::new()))
+                        .with_property("UniqueId", Variant::UniqueId(ann_uid));
+                    if let Some(target) = adornee {
+                        builder = builder.with_property("Adornee", Variant::Ref(target));
+                    }
+                    let local_ref = self.game.doc.dom.insert(svc_ref, builder);
+                    live.model.bind_local(ann_id, local_ref);
+                    self.game.doc.revision = self.game.doc.revision.wrapping_add(1);
+
+                    let mut wire_props = vec![
+                        ("Name".into(), PropValue::String("WorkspaceAnnotation".into())),
+                        ("AdorneeOffset".into(), PropValue::Vector3(adornee_offset)),
+                        ("AuthorColor3".into(), PropValue::Color3(author_color)),
+                        ("AuthorId".into(), PropValue::Int(author_id as i64)),
+                        ("ChannelId".into(), PropValue::String(String::new())),
+                        ("Contents".into(), PropValue::String(contents)),
+                        ("TaggedUsers".into(), PropValue::String(String::new())),
+                    ];
+                    if let Some(uid_prop) = typed_value(&Variant::UniqueId(ann_uid)) {
+                        wire_props.push(("UniqueId".into(), uid_prop));
+                    }
+                    if live
+                        .session
+                        .send_create(ann_id, "WorkspaceAnnotation".into(), svc_id, wire_props)
+                        .is_ok()
+                    {
+                        if let Some(adornee_sid) = adornee.and_then(|r| live.model.server_id(r)) {
+                            let _ = live.session.send_property(
+                                ann_id,
+                                "WorkspaceAnnotation".into(),
+                                "Adornee".into(),
+                                PropValue::Ref(Some(adornee_sid)),
+                            );
+                        }
+                        if live
+                            .session
+                            .send_event(
+                                svc_id,
+                                "AnnotationsService".into(),
+                                "AnnotationAdded".into(),
+                                vec![
+                                    PropValue::String(req_id),
+                                    PropValue::Ref(Some(ann_id)),
+                                    PropValue::String(String::new()),
+                                ],
+                            )
+                            .is_ok()
+                        {
+                            self.part_comments.open_annotation_thread(local_ref);
+                        }
+                    }
+                }
+                AnnotationAction::CreateReply {
+                    parent_ann,
+                    contents,
+                } => {
+                    let Some(parent_sid) = live.model.server_id(parent_ann) else {
+                        continue;
+                    };
+                    let Ok(rep_id) = live.session.allocate_id() else {
+                        continue;
+                    };
+                    let rep_uid = new_annotation_unique_id();
+                    let rep_uid_str = unique_id_to_dashed(&rep_uid);
+                    let req_id = new_request_uuid();
+                    let now = now_unix();
+
+                    let builder = InstanceBuilder::new("WorkspaceAnnotation")
+                        .with_name(rep_uid_str)
+                        .with_property("AuthorId", Variant::Int64(author_id as i64))
+                        .with_property(
+                            "AuthorColor3",
+                            Variant::Color3(Color3::new(
+                                author_color[0],
+                                author_color[1],
+                                author_color[2],
+                            )),
+                        )
+                        .with_property("ChannelId", Variant::String(String::new()))
+                        .with_property("Contents", Variant::String(contents.clone()))
+                        .with_property("CreationTimeUnix", Variant::Int64(now))
+                        .with_property("LastModifiedTimeUnix", Variant::Int64(now))
+                        .with_property("TaggedUsers", Variant::String(String::new()))
+                        .with_property("UniqueId", Variant::UniqueId(rep_uid));
+                    let rep_ref = self.game.doc.dom.insert(parent_ann, builder);
+                    live.model.bind_local(rep_id, rep_ref);
+                    if let Some(parent_inst) = self.game.doc.dom.get_by_ref_mut(parent_ann) {
+                        let prev = match parent_inst.properties.get(&rbx_dom_weak::ustr("ReplyCount")) {
+                            Some(Variant::Int64(n)) => *n,
+                            Some(Variant::Int32(n)) => i64::from(*n),
+                            _ => 0,
+                        };
+                        parent_inst.properties.insert(
+                            rbx_dom_weak::ustr("ReplyCount"),
+                            Variant::Int64(prev.saturating_add(1)),
+                        );
+                    }
+                    self.game.doc.revision = self.game.doc.revision.wrapping_add(1);
+
+                    let mut wire_props = vec![
+                        ("Name".into(), PropValue::String("WorkspaceAnnotation".into())),
+                        ("AuthorColor3".into(), PropValue::Color3(author_color)),
+                        ("AuthorId".into(), PropValue::Int(author_id as i64)),
+                        ("ChannelId".into(), PropValue::String(String::new())),
+                        ("Contents".into(), PropValue::String(contents)),
+                        ("TaggedUsers".into(), PropValue::String(String::new())),
+                    ];
+                    if let Some(uid_prop) = typed_value(&Variant::UniqueId(rep_uid)) {
+                        wire_props.push(("UniqueId".into(), uid_prop));
+                    }
+                    if live
+                        .session
+                        .send_create(rep_id, "WorkspaceAnnotation".into(), parent_sid, wire_props)
+                        .is_ok()
+                    {
+                        let _ = live.session.send_event(
+                            svc_id,
+                            "AnnotationsService".into(),
+                            "AnnotationAdded".into(),
+                            vec![
+                                PropValue::String(req_id),
+                                PropValue::Ref(Some(rep_id)),
+                                PropValue::String(String::new()),
+                            ],
+                        );
+                    }
+                }
+                AnnotationAction::Edit { ann_ref, contents } => {
+                    let uid_str =
+                        crate::part_comments::annotation_unique_id_string(&self.game.doc, ann_ref);
+                    if uid_str.is_empty() {
+                        continue;
+                    }
+                    let req_id = new_request_uuid();
+                    if let Some(inst) = self.game.doc.dom.get_by_ref_mut(ann_ref) {
+                        inst.properties
+                            .insert(rbx_dom_weak::ustr("Contents"), Variant::String(contents.clone()));
+                        inst.properties.insert(
+                            rbx_dom_weak::ustr("LastModifiedTimeUnix"),
+                            Variant::Int64(now_unix()),
+                        );
+                    }
+                    self.game.doc.revision = self.game.doc.revision.wrapping_add(1);
+                    let _ = live.session.send_event(
+                        svc_id,
+                        "AnnotationsService".into(),
+                        "AnnotationEdited".into(),
+                        vec![
+                            PropValue::String(req_id),
+                            PropValue::String(uid_str),
+                            PropValue::String(contents),
+                            PropValue::String(String::new()),
+                        ],
+                    );
+                }
+                AnnotationAction::SetResolved { ann_ref, resolved } => {
+                    let Some(ann_sid) = live.model.server_id(ann_ref) else {
+                        continue;
+                    };
+                    let req_id = new_request_uuid();
+                    if let Some(inst) = self.game.doc.dom.get_by_ref_mut(ann_ref) {
+                        inst.properties
+                            .insert(rbx_dom_weak::ustr("Resolved"), Variant::Bool(resolved));
+                    }
+                    self.game.doc.revision = self.game.doc.revision.wrapping_add(1);
+                    let _ = live.session.send_event(
+                        svc_id,
+                        "AnnotationsService".into(),
+                        "AnnotationResolved".into(),
+                        vec![
+                            PropValue::String(req_id),
+                            PropValue::Ref(Some(ann_sid)),
+                            PropValue::Bool(resolved),
+                        ],
+                    );
+                }
+                AnnotationAction::Delete { ann_ref } => {
+                    let Some(ann_sid) = live.model.server_id(ann_ref) else {
+                        continue;
+                    };
+                    let req_id = new_request_uuid();
+                    let _ = live.session.send_event(
+                        svc_id,
+                        "AnnotationsService".into(),
+                        "AnnotationDeleted".into(),
+                        vec![PropValue::String(req_id), PropValue::Ref(Some(ann_sid))],
+                    );
+                }
+                AnnotationAction::LoadReplies { ann_ref } => {
+                    let Some(ann_sid) = live.model.server_id(ann_ref) else {
+                        continue;
+                    };
+                    let _ = live.session.send_event(
+                        svc_id,
+                        "AnnotationsService".into(),
+                        "ServerLoadAnnotationReplies".into(),
+                        vec![
+                            PropValue::Ref(Some(ann_sid)),
+                            PropValue::Bool(false),
+                            PropValue::Bool(true),
+                        ],
+                    );
+                }
+                AnnotationAction::LoadResolved { count } => {
+                    let _ = live.session.send_event(
+                        svc_id,
+                        "AnnotationsService".into(),
+                        "ServerLoadResolvedAnnotations".into(),
+                        vec![PropValue::Int(i64::from(count))],
+                    );
+                }
+            }
+        }
+
+        self.cloud.live = Some(live);
     }
 
     fn send_collab_status(live: &mut cloud_ui::LiveView, status: u32) {
@@ -3314,6 +3794,149 @@ impl Editor {
         self.save_error_modal(ctx);
         self.join_modal(ctx);
         self.game_settings_window(ctx);
+        self.live_connection_banner_ui(ctx);
+    }
+
+    fn live_connection_banner_ui(&mut self, ctx: &egui::Context) {
+        use rustudio_engine::theme;
+        let doc_id = self.game.play_saved_doc().map(|d| d.id).unwrap_or(self.game.doc.id);
+        let mobile = rustudio_core::rustudio_settings::mobile_ui();
+        let screen = ctx.content_rect();
+        let compact = mobile && screen.height() > screen.width();
+        let area = egui::Area::new(egui::Id::new("tc_connection_banner"))
+            .order(egui::Order::Foreground);
+        let area = if mobile {
+            let insets = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
+            let base_y = if compact { 90.0 } else { 52.0 };
+            let top_y = screen.min.y + insets[1].max(6.0) + base_y;
+            area.anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top_y))
+        } else if self.game.viewport_rect.is_positive() && self.game.viewport_rect.width() > 240.0 {
+            let vp = self.game.viewport_rect;
+            area.fixed_pos(egui::pos2(vp.center().x, vp.min.y + 10.0))
+                .pivot(egui::Align2::CENTER_TOP)
+        } else {
+            area.anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 56.0))
+        };
+        let max_w = if mobile { (screen.width() - 24.0).clamp(220.0, 460.0) } else { 540.0 };
+
+        if let Some(rec) = self.cloud.live_reconnect.as_ref().filter(|r| r.doc_id == doc_id) {
+            let attempt = rec.attempt;
+            let in_flight = rec.in_flight;
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            let label = if attempt > 0 {
+                format!("Team Create reconnecting ({attempt}/{})…", cloud_ui::MAX_AUTO_RECONNECT_ATTEMPTS)
+            } else {
+                "Team Create disconnected — reconnecting…".to_string()
+            };
+            let mut retry_now = false;
+            let mut cancel = false;
+            area.show(ctx, |ui| {
+                ui.set_max_width(max_w);
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgba_unmultiplied(42, 33, 18, 242))
+                    .stroke(egui::Stroke::new(1.0, theme::warn()))
+                    .corner_radius(egui::CornerRadius::same(if mobile { 12 } else { 7 }))
+                    .inner_margin(egui::Margin::symmetric(12, 7))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new("●").color(theme::warn()).size(11.0));
+                            ui.label(egui::RichText::new(label).color(egui::Color32::from_rgb(252, 232, 194)).size(12.5).strong());
+                            if !in_flight && ui.small_button("Retry now").clicked() {
+                                retry_now = true;
+                            }
+                            if ui.small_button("Cancel").clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+            });
+            if retry_now {
+                if let Some(r) = self.cloud.live_reconnect.as_mut() {
+                    r.next_at = rustudio_core::time::Instant::now();
+                }
+            }
+            if cancel {
+                self.cloud.drop_live();
+                self.cloud.live_banner_dismissed = false;
+            }
+            return;
+        }
+
+        if self.cloud.live.is_none() && !self.cloud.live_banner_dismissed {
+            if let Some((_, u, p, reason)) = self.cloud.live_ended.as_ref().filter(|(id, ..)| *id == doc_id).cloned() {
+                let mut reconnect = false;
+                let mut dismiss = false;
+                let label = if compact {
+                    "Team Create disconnected · local only"
+                } else {
+                    "Team Create disconnected — edits are local only"
+                };
+                area.show(ctx, |ui| {
+                    ui.set_max_width(max_w);
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgba_unmultiplied(48, 22, 24, 245))
+                        .stroke(egui::Stroke::new(1.0, theme::error()))
+                        .corner_radius(egui::CornerRadius::same(if mobile { 12 } else { 7 }))
+                        .inner_margin(egui::Margin::symmetric(12, 7))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new("●").color(theme::error()).size(11.0));
+                                ui.label(egui::RichText::new(label).color(egui::Color32::from_rgb(252, 218, 220)).size(12.5).strong())
+                                    .on_hover_text(reason);
+                                if u > 0 && p > 0 && ui.small_button("Reconnect").clicked() {
+                                    reconnect = true;
+                                }
+                                if ui.small_button("×").clicked() {
+                                    dismiss = true;
+                                }
+                            });
+                        });
+                });
+                if reconnect {
+                    self.request(crate::app::PendingAction::ReconnectTeamCreate(u, p));
+                }
+                if dismiss {
+                    self.cloud.live_banner_dismissed = true;
+                }
+                return;
+            }
+        }
+
+        if let Some((id, at)) = self.cloud.live_reconnected_at {
+            if id == doc_id && self.cloud.live.as_ref().is_some_and(|l| l.document_id == Some(doc_id)) {
+                let elapsed = at.elapsed().as_secs_f32();
+                if elapsed >= 4.0 {
+                    self.cloud.live_reconnected_at = None;
+                    return;
+                }
+                let opacity = if elapsed < 3.5 { 1.0 } else { 1.0 - (elapsed - 3.5) / 0.5 };
+                if elapsed >= 3.5 {
+                    ctx.request_repaint();
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f32((3.5 - elapsed).max(0.05)));
+                }
+                let label = if compact {
+                    "Team Create reconnected"
+                } else {
+                    "Team Create reconnected — edits are syncing live"
+                };
+                area.interactable(false).show(ctx, |ui| {
+                    ui.multiply_opacity(opacity);
+                    ui.set_max_width(max_w);
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgba_unmultiplied(20, 44, 28, 242))
+                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(76, 195, 114)))
+                        .corner_radius(egui::CornerRadius::same(if mobile { 12 } else { 7 }))
+                        .inner_margin(egui::Margin::symmetric(12, 7))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("●").color(egui::Color32::from_rgb(90, 215, 128)).size(11.0));
+                                ui.label(egui::RichText::new(label).color(egui::Color32::from_rgb(214, 248, 224)).size(12.5).strong());
+                            });
+                        });
+                });
+            }
+        }
     }
 
     pub fn place_loading(&self) -> bool {
@@ -3348,6 +3971,16 @@ impl Editor {
             .as_ref()
             .filter(|l| self.matches_live_doc(l.document_id))
             .map(|l| (l.universe, l.place))
+    }
+
+    pub fn live_team_create_root_place_id(&self) -> Option<u64> {
+        self.cloud
+            .live
+            .as_ref()
+            .filter(|l| self.matches_live_doc(l.document_id))
+            .and_then(|l| l.origin.as_ref())
+            .map(|o| o.root_place_id)
+            .filter(|&id| id > 0)
     }
 
     pub fn live_status_ui(&mut self, ui: &mut egui::Ui) {
@@ -3466,10 +4099,24 @@ impl Editor {
     }
 
     pub fn open_cloud(&mut self, place_id: u64, ver: Option<u64>, copy: bool) {
+        self.open_cloud_with_hint(place_id, ver, copy, None);
+    }
+
+    pub(crate) fn open_cloud_with_hint(
+        &mut self,
+        place_id: u64,
+        ver: Option<u64>,
+        copy: bool,
+        hint: Option<crate::start_page::CloudOpenHint>,
+    ) {
+        self.cloud.open_hint = hint;
+        rustudio_account::session::set_place_context(place_id);
         self.request(crate::app::PendingAction::OpenCloud(place_id, ver, copy));
     }
 
     pub fn perform_open_cloud(&mut self, place_id: u64, ver: Option<u64>, copy: bool) {
+        rustudio_account::session::set_place_context(place_id);
+        let hint = self.cloud.open_hint.take().filter(|h| h.place_id == place_id);
         self.cloud.open_error = None;
         let session = self
             .game
@@ -3492,22 +4139,85 @@ impl Editor {
         wasm_bindgen_futures::spawn_local(async move {
             use std::sync::atomic::Ordering;
             let api = rustudio_account::CloudApi::new(session, ep, None);
-            if !copy && ver.is_none() {
-                let origin = api.place_origin_async(place_id, 0).await;
-                if cancel.load(Ordering::Acquire) {
-                    let _ = tx.send(cloud_ui::CloudOpenMsg::Done);
-                    return;
+
+            let apply_hint = |origin: &mut rustudio_account::CloudOrigin,
+                              h: &crate::start_page::CloudOpenHint| {
+                if origin.team_create.is_none() {
+                    origin.team_create = h.team_create;
                 }
-                if origin.team_create == Some(true) && origin.universe_id != 0 {
-                    let _ = tx.send(cloud_ui::CloudOpenMsg::TeamCreateFound(origin));
-                    let _ = tx.send(cloud_ui::CloudOpenMsg::Done);
-                    return;
+                if origin.experience.is_empty() && !h.name.is_empty() {
+                    origin.experience = h.name.clone();
                 }
+                if (origin.name.is_empty() || origin.name == format!("Place {place_id}"))
+                    && !h.name.is_empty()
+                {
+                    origin.name = h.name.clone();
+                }
+            };
+
+            let resolved = match api.resolve_place_origin_async(place_id, 0).await {
+                Ok(mut origin) => {
+                    if let Some(h) = hint.as_ref() {
+                        apply_hint(&mut origin, h);
+                    }
+                    Ok(origin)
+                }
+                Err(err) => {
+                    if let Some(h) = hint.as_ref().filter(|h| h.universe_id != 0) {
+                        let mut origin = api
+                            .origin_for_universe_async(place_id, h.universe_id, 0)
+                            .await
+                            .unwrap_or_else(|_| rustudio_account::CloudOrigin {
+                                universe_id: h.universe_id,
+                                place_id,
+                                version: 0,
+                                name: if h.name.is_empty() {
+                                    format!("Place {place_id}")
+                                } else {
+                                    h.name.clone()
+                                },
+                                experience: h.name.clone(),
+                                root_place_id: place_id,
+                                creator_id: 0,
+                                creator_type: rustudio_account::CreatorKind::User,
+                                creator_name: String::new(),
+                                team_create: h.team_create,
+                                local_copy: false,
+                            });
+                        apply_hint(&mut origin, h);
+                        Ok(origin)
+                    } else {
+                        Err(err)
+                    }
+                }
+            };
+
+            if cancel.load(Ordering::Acquire) {
+                let _ = tx.send(cloud_ui::CloudOpenMsg::Done);
+                return;
             }
+
+            let mut origin = match resolved {
+                Ok(o) => o,
+                Err(e) => {
+                    let _ = tx.send(cloud_ui::CloudOpenMsg::Failed(format!(
+                        "Could not open place {place_id}: {e}"
+                    )));
+                    let _ = tx.send(cloud_ui::CloudOpenMsg::Done);
+                    return;
+                }
+            };
+
+            if !copy && ver.is_none() && origin.team_create == Some(true) && origin.universe_id != 0 {
+                let _ = tx.send(cloud_ui::CloudOpenMsg::TeamCreateFound(origin));
+                let _ = tx.send(cloud_ui::CloudOpenMsg::Done);
+                return;
+            }
+
             match api.download_place_async(place_id, ver).await {
                 Ok((bytes, version)) => {
                     if !cancel.load(Ordering::Acquire) {
-                        let mut origin = api.place_origin_async(place_id, version).await;
+                        origin.version = version;
                         origin.local_copy = copy;
                         let _ = tx.send(cloud_ui::CloudOpenMsg::Opened { origin, bytes });
                     }
@@ -3598,7 +4308,7 @@ impl Editor {
                                     egui::Button::new(
                                         egui::RichText::new(label)
                                             .size(11.5)
-                                            .color(egui::Color32::WHITE),
+                                            .color(rustudio_engine::theme::text_on(rustudio_engine::theme::accent())),
                                     )
                                     .fill(rustudio_engine::theme::accent()),
                                 )
@@ -4444,6 +5154,11 @@ impl Editor {
             rustudio_core::studio_vfs::trim_rbx_assets(8 * 1024 * 1024);
         }
         self.flush_pending_asset_retries_for_play();
+        if mode == rustudio_engine::runtime::RunMode::Play {
+            self.game
+                .account
+                .refresh_avatar_if_stale(std::time::Duration::from_secs(15));
+        }
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         self.with_web_game_host(|game, host| game.start_play(mode, host, clear_output, live_ids));
@@ -4460,6 +5175,9 @@ impl Editor {
         );
         let live_ids = self.live_team_create_ids();
         self.flush_pending_asset_retries_for_play();
+        self.game
+            .account
+            .refresh_avatar_if_stale(std::time::Duration::from_secs(15));
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         let count = client_count.min(8);

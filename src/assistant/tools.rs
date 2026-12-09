@@ -558,7 +558,7 @@ fn exec_get_studio_state(ed: &Editor) -> ToolExec {
         "placeName": place_name,
         "placeId": ed.game.doc.cloud.as_ref().map(|c| c.place_id).unwrap_or(0),
         "universeId": ed.game.doc.cloud.as_ref().map(|c| c.universe_id).unwrap_or(0),
-        "instanceCount": ed.game.doc.dom.descendants().count(),
+        "instanceCount": ed.game.doc.dom.len(),
         "selection": selection,
     }))
 }
@@ -584,7 +584,9 @@ fn exec_search_game_tree(doc: &Document, args: &J) -> ToolExec {
     let has_filter = instance_type.is_some() || !keywords.is_empty();
 
     const MAX_NODES: usize = 250;
+    const MAX_VISITED: usize = 250_000;
     let mut nodes: Vec<J> = Vec::new();
+    let mut visited: usize = 0;
     let mut truncated = false;
 
     // BFS queue: (ref, depth)
@@ -598,14 +600,22 @@ fn exec_search_game_tree(doc: &Document, args: &J) -> ToolExec {
     }
 
     while let Some((r, depth)) = queue.pop_front() {
+        visited += 1;
+        if visited > MAX_VISITED {
+            truncated = true;
+            break;
+        }
         let Some(inst) = doc.dom.get_by_ref(r) else {
             continue;
         };
         let matches_type = instance_type
             .map(|t| rustudio_core::doc::is_a(inst.class.as_str(), t))
             .unwrap_or(true);
-        let name_lc = inst.name.to_ascii_lowercase();
-        let matches_kw = keywords.is_empty() || keywords.iter().any(|k| name_lc.contains(k));
+        let matches_kw = matches_type
+            && (keywords.is_empty() || {
+                let name_lc = inst.name.to_ascii_lowercase();
+                keywords.iter().any(|k| name_lc.contains(k))
+            });
 
         let children = inst.children();
         let at_limit = depth >= max_depth;

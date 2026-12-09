@@ -1010,18 +1010,20 @@ snippets = ["snips.json"]
         files.insert("keymap.toml".into(), b"[bindings]\n\"script.find\" = \"Ctrl+K\"\n".to_vec());
         files.insert("snips.json".into(), br#"{"Hello":{"prefix":"hi","body":"print(\"hi\")$0"}}"#.to_vec());
 
+        let empty_user_dir = temp_dir("mem-pkg-empty-user");
         let reg = AddonRegistry::discover(&DiscoveryConfig {
             interactive: true,
             deterministic: false,
             no_addons: false,
             with_addons: false,
             extra_dirs: Vec::new(),
-            user_dir: None,
+            user_dir: Some(empty_user_dir.clone()),
             memory_packages: vec![MemoryAddonPackage {
                 label: "acme.rsaddon".into(),
                 files,
             }],
         });
+        let _ = std::fs::remove_dir_all(&empty_user_dir);
 
         assert!(reg.diagnostics().is_empty(), "{:?}", reg.diagnostics());
         assert!(reg.find_ui_theme("acme.full-pack").is_some());
@@ -1281,18 +1283,20 @@ forcefield_style = "hologram"
 "#
             .to_vec(),
         );
+        let empty_user_dir = temp_dir("bad-ff-empty-user");
         let reg = AddonRegistry::discover(&DiscoveryConfig {
             interactive: true,
             deterministic: false,
             no_addons: false,
             with_addons: false,
             extra_dirs: Vec::new(),
-            user_dir: None,
+            user_dir: Some(empty_user_dir.clone()),
             memory_packages: vec![MemoryAddonPackage {
                 label: "bad-ff.rsaddon".into(),
                 files,
             }],
         });
+        let _ = std::fs::remove_dir_all(&empty_user_dir);
         assert!(reg.find_addon("acme.bad-ff").is_none());
         assert!(
             reg.diagnostics()

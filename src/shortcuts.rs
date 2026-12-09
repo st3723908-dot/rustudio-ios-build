@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 
-use egui::{Color32, Key, KeyboardShortcut, Modifiers, RichText};
+use egui::{Key, KeyboardShortcut, Modifiers, RichText};
 
 use crate::app::Editor;
 use crate::studio_ui::{shortcut_label, MENUS, M};
@@ -1235,10 +1235,15 @@ impl Editor {
         }
         let modified_count = rows.iter().filter(|r| r.modified).count();
 
-        let screen = ctx.content_rect().size();
-        let win_w = (screen.x - 16.0).clamp(320.0, 760.0);
-        let win_h = (screen.y - 24.0).clamp(300.0, 540.0);
-        let narrow = win_w < 540.0;
+        let screen = ctx.content_rect();
+        let max_w = (screen.width() - 24.0).max(320.0);
+        let max_h = (screen.height() - 32.0).max(280.0);
+        let win_w = 476.0_f32.min(max_w);
+        let win_h = 520.0_f32.min(max_h);
+        let def_pos = egui::pos2(
+            (screen.center().x - win_w * 0.5).max(screen.min.x + 8.0),
+            (screen.center().y - win_h * 0.5).max(screen.min.y + 8.0),
+        );
 
         let mut open = true;
         let mut ok = false;
@@ -1250,8 +1255,10 @@ impl Editor {
         egui::Window::new("Keyboard and Mouse")
             .id(egui::Id::new("customize_shortcuts"))
             .open(&mut open)
+            .default_pos(def_pos)
             .default_size([win_w, win_h])
-            .max_size([screen.x - 12.0, screen.y - 12.0])
+            .min_size([340.0_f32.min(max_w), 260.0_f32.min(max_h)])
+            .max_size([max_w, max_h])
             .collapsible(false)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -1273,7 +1280,7 @@ impl Editor {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.ui.shortcuts.search)
                             .id(search_id)
-                            .hint_text("Search actions, shortcuts, or descriptions…")
+                            .hint_text("Search actions or shortcuts…")
                             .desired_width(f32::INFINITY),
                     );
                 });
@@ -1292,139 +1299,162 @@ impl Editor {
                 let filter = self.ui.shortcuts.filter;
                 let scroll_h = (ui.available_height() - 38.0).max(120.0);
 
-                egui::ScrollArea::vertical().max_height(scroll_h).show(ui, |ui| {
-                    let cols = if narrow { 2 } else { 3 };
-                    egui::Grid::new("shortcut_rows")
-                        .num_columns(cols)
-                        .striped(true)
-                        .min_col_width(if narrow { 130.0 } else { 170.0 })
-                        .show(ui, |ui| {
-                            ui.strong("Action");
-                            ui.strong("Shortcut");
-                            if !narrow {
-                                ui.strong("Description");
-                            }
-                            ui.end_row();
+                egui::ScrollArea::vertical()
+                    .max_height(scroll_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let avail_w = ui.available_width();
+                        let shortcut_col_w = 188.0_f32.min((avail_w * 0.44).max(136.0));
+                        let action_col_w = (avail_w - shortcut_col_w - 10.0).max(140.0);
+                        let btn_w = (shortcut_col_w - 48.0).clamp(92.0, 134.0);
 
-                            for r in rows.iter().filter(|r| {
-                                let pass_filter = match filter {
-                                    FilterMode::All => true,
-                                    FilterMode::Bound => !r.shortcut.is_empty(),
-                                    FilterMode::Modified => r.modified,
-                                };
-                                if !pass_filter {
-                                    return false;
-                                }
-                                if q.is_empty() {
-                                    return true;
-                                }
-                                r.name.to_lowercase().contains(&q)
-                                    || r.shortcut.to_lowercase().contains(&q)
-                                    || shortcut_label(&r.shortcut).to_lowercase().contains(&q)
-                                    || r.description.to_lowercase().contains(&q)
-                            }) {
-                                // Column 1: Name
-                                ui.horizontal(|ui| {
-                                    let name_text = if r.modified {
-                                        RichText::new(format!("• {}", r.name)).strong()
-                                    } else {
-                                        RichText::new(&r.name)
-                                    };
-                                    ui.label(name_text);
-                                    if let Some(badge) = r.badge {
-                                        ui.label(RichText::new(badge).small().color(theme::text_dim()));
-                                    }
-                                });
-
-                                // Column 2: Shortcut button + clear/reset controls
-                                let editing = self.ui.shortcuts.editing.as_ref() == Some(&r.target);
-                                let conflicts: Vec<&String> = if r.conflict_active {
-                                    normalize_shortcut(&r.shortcut)
-                                        .and_then(|n| by_scope_norm.get(&(r.scope, n)))
-                                        .map(|names| names.iter().filter(|n| **n != r.name).collect())
-                                        .unwrap_or_default()
-                                } else {
-                                    Vec::new()
-                                };
-                                let has_conflict = !conflicts.is_empty();
-
-                                ui.horizontal(|ui| {
-                                    let display = if editing {
-                                        RichText::new("Press keys…").color(theme::accent())
-                                    } else if r.shortcut.is_empty() {
-                                        RichText::new("—").color(theme::text_dim())
-                                    } else if has_conflict {
-                                        RichText::new(shortcut_label(&r.shortcut).into_owned())
-                                            .color(Color32::from_rgb(235, 175, 55))
-                                    } else {
-                                        RichText::new(shortcut_label(&r.shortcut).into_owned())
-                                    };
-
-                                    let btn_w = if narrow { 115.0 } else { 150.0 };
-                                    let mut resp = ui.add(
-                                        egui::Button::new(display)
-                                            .min_size(egui::vec2(btn_w, 0.0))
-                                            .selected(editing),
-                                    );
-                                    if has_conflict {
-                                        let list = conflicts
-                                            .iter()
-                                            .map(|s| s.as_str())
-                                            .collect::<Vec<_>>()
-                                            .join(", ");
-                                        resp = resp.on_hover_text(format!("Conflicts with: {list}"));
-                                    } else if !editing {
-                                        resp = resp.on_hover_text("Click to rebind shortcut");
-                                    }
-                                    if resp.clicked() || resp.double_clicked() {
-                                        self.ui.shortcuts.editing = Some(r.target.clone());
-                                        ctx.memory_mut(|m| m.surrender_focus(search_id));
-                                    }
-
-                                    if !r.shortcut.is_empty() {
-                                        if ui
-                                            .small_button("×")
-                                            .on_hover_text("Unbind shortcut")
-                                            .clicked()
-                                        {
-                                            pending_clear = Some(r.target.clone());
-                                        }
-                                    }
-                                    if r.modified {
-                                        let tip = if r.default_shortcut.is_empty() {
-                                            "Reset to default (unbound)".to_string()
-                                        } else {
-                                            format!("Reset to default ({})", shortcut_label(&r.default_shortcut))
-                                        };
-                                        if ui.small_button("↺").on_hover_text(tip).clicked() {
-                                            pending_reset = Some(r.target.clone());
-                                        }
-                                    }
-                                });
-
-                                // Column 3: Description
-                                if !narrow {
-                                    ui.horizontal(|ui| {
-                                        ui.label(&r.description);
-                                        if !r.alt_hint.is_empty() {
-                                            ui.label(RichText::new(&r.alt_hint).small().color(theme::text_dim()));
-                                        } else if r.modified && !r.default_shortcut.is_empty() {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    " (default: {})",
-                                                    shortcut_label(&r.default_shortcut)
-                                                ))
-                                                .small()
-                                                .color(theme::text_dim()),
-                                            );
-                                        }
-                                    });
-                                }
-
+                        egui::Grid::new("shortcut_rows")
+                            .num_columns(2)
+                            .striped(true)
+                            .spacing([10.0, 4.0])
+                            .min_col_width(0.0)
+                            .show(ui, |ui| {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(action_col_w, 18.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.strong("Action");
+                                    },
+                                );
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(shortcut_col_w, 18.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.strong("Shortcut");
+                                    },
+                                );
                                 ui.end_row();
-                            }
-                        });
-                });
+
+                                for r in rows.iter().filter(|r| {
+                                    let pass_filter = match filter {
+                                        FilterMode::All => true,
+                                        FilterMode::Bound => !r.shortcut.is_empty(),
+                                        FilterMode::Modified => r.modified,
+                                    };
+                                    if !pass_filter {
+                                        return false;
+                                    }
+                                    if q.is_empty() {
+                                        return true;
+                                    }
+                                    r.name.to_lowercase().contains(&q)
+                                        || r.shortcut.to_lowercase().contains(&q)
+                                        || shortcut_label(&r.shortcut).to_lowercase().contains(&q)
+                                        || r.description.to_lowercase().contains(&q)
+                                }) {
+                                    // Column 1: Action name (+ optional source badge)
+                                    let name_resp = ui.allocate_ui_with_layout(
+                                        egui::vec2(action_col_w, 20.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.set_max_width(action_col_w);
+                                            let name_text = if r.modified {
+                                                RichText::new(format!("• {}", r.name)).strong()
+                                            } else {
+                                                RichText::new(&r.name)
+                                            };
+                                            let lbl = ui.add(egui::Label::new(name_text).truncate());
+                                            if let Some(badge) = r.badge {
+                                                ui.label(RichText::new(badge).small().color(theme::text_dim()));
+                                            }
+                                            lbl
+                                        },
+                                    );
+                                    let mut hover_parts = Vec::new();
+                                    if !r.description.is_empty() && r.description != r.name {
+                                        hover_parts.push(r.description.clone());
+                                    }
+                                    if !r.alt_hint.is_empty() {
+                                        hover_parts.push(r.alt_hint.trim().to_string());
+                                    } else if r.modified && !r.default_shortcut.is_empty() {
+                                        hover_parts.push(format!(
+                                            "Default: {}",
+                                            shortcut_label(&r.default_shortcut)
+                                        ));
+                                    }
+                                    if !hover_parts.is_empty() {
+                                        name_resp.inner.on_hover_text(hover_parts.join("\n"));
+                                    }
+
+                                    // Column 2: Shortcut button + clear/reset controls
+                                    let editing = self.ui.shortcuts.editing.as_ref() == Some(&r.target);
+                                    let conflicts: Vec<&String> = if r.conflict_active {
+                                        normalize_shortcut(&r.shortcut)
+                                            .and_then(|n| by_scope_norm.get(&(r.scope, n)))
+                                            .map(|names| names.iter().filter(|n| **n != r.name).collect())
+                                            .unwrap_or_default()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let has_conflict = !conflicts.is_empty();
+
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(shortcut_col_w, 20.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            let display = if editing {
+                                                RichText::new("Press keys…").color(theme::accent())
+                                            } else if r.shortcut.is_empty() {
+                                                RichText::new("—").color(theme::text_dim())
+                                            } else if has_conflict {
+                                                RichText::new(shortcut_label(&r.shortcut).into_owned())
+                                                    .color(theme::warn())
+                                            } else {
+                                                RichText::new(shortcut_label(&r.shortcut).into_owned())
+                                            };
+
+                                            let mut resp = ui.add(
+                                                egui::Button::new(display)
+                                                    .min_size(egui::vec2(btn_w, 0.0))
+                                                    .selected(editing),
+                                            );
+                                            if has_conflict {
+                                                let list = conflicts
+                                                    .iter()
+                                                    .map(|s| s.as_str())
+                                                    .collect::<Vec<_>>()
+                                                    .join(", ");
+                                                resp = resp.on_hover_text(format!("Conflicts with: {list}"));
+                                            } else if !editing {
+                                                resp = resp.on_hover_text("Click to rebind shortcut");
+                                            }
+                                            if resp.clicked() || resp.double_clicked() {
+                                                self.ui.shortcuts.editing = Some(r.target.clone());
+                                                ctx.memory_mut(|m| m.surrender_focus(search_id));
+                                            }
+
+                                            if !r.shortcut.is_empty() {
+                                                if ui
+                                                    .small_button("×")
+                                                    .on_hover_text("Unbind shortcut")
+                                                    .clicked()
+                                                {
+                                                    pending_clear = Some(r.target.clone());
+                                                }
+                                            }
+                                            if r.modified {
+                                                let tip = if r.default_shortcut.is_empty() {
+                                                    "Reset to default (unbound)".to_string()
+                                                } else {
+                                                    format!("Reset to default ({})", shortcut_label(&r.default_shortcut))
+                                                };
+                                                if ui.small_button("↺").on_hover_text(tip).clicked() {
+                                                    pending_reset = Some(r.target.clone());
+                                                }
+                                            }
+                                        },
+                                    );
+
+                                    ui.end_row();
+                                }
+                            });
+                        ui.add_space(6.0);
+                    });
 
                 ui.separator();
                 ui.horizontal(|ui| {

@@ -102,27 +102,16 @@ struct Flux<State> {
 
 impl<State> Undoer<State>
 where
-    State: Clone + PartialEq,
+    State: Clone,
 {
     /// Create a new [`Undoer`] with the given [`Settings`].
     pub fn with_settings(settings: Settings) -> Self {
         Self {
             settings,
-            ..Default::default()
+            undos: VecDeque::new(),
+            redos: Vec::new(),
+            flux: None,
         }
-    }
-
-    /// Do we have an undo point different from the given state?
-    pub fn has_undo(&self, current_state: &State) -> bool {
-        match self.undos.len() {
-            0 => false,
-            1 => self.undos.back() != Some(current_state),
-            _ => true,
-        }
-    }
-
-    pub fn has_redo(&self, current_state: &State) -> bool {
-        !self.redos.is_empty() && self.undos.back() == Some(current_state)
     }
 
     /// Return true if the state is currently changing
@@ -130,11 +119,47 @@ where
         self.flux.is_some()
     }
 
-    pub fn undo(&mut self, current_state: &State) -> Option<&State> {
-        if self.has_undo(current_state) {
+    /// Clear all undo and redo history.
+    pub fn clear(&mut self) {
+        self.undos.clear();
+        self.redos.clear();
+        self.flux = None;
+    }
+
+    /// Mutable access to the most recent undo snapshot, if any.
+    pub(crate) fn latest_undo_mut(&mut self) -> Option<&mut State> {
+        self.undos.back_mut()
+    }
+
+    pub(crate) fn has_undo_by<Q: ?Sized>(
+        &self,
+        current_state: &Q,
+        eq: impl Fn(&State, &Q) -> bool,
+    ) -> bool {
+        match self.undos.len() {
+            0 => false,
+            1 => self.undos.back().is_none_or(|s| !eq(s, current_state)),
+            _ => true,
+        }
+    }
+
+    pub(crate) fn has_redo_by<Q: ?Sized>(
+        &self,
+        current_state: &Q,
+        eq: impl Fn(&State, &Q) -> bool,
+    ) -> bool {
+        !self.redos.is_empty() && self.undos.back().is_some_and(|s| eq(s, current_state))
+    }
+
+    pub(crate) fn undo_by(
+        &mut self,
+        current_state: &State,
+        eq: impl Fn(&State, &State) -> bool,
+    ) -> Option<&State> {
+        if self.has_undo_by(current_state, &eq) {
             self.flux = None;
 
-            if let Some(state) = self.undos.pop_back_if(|state| &*state == current_state) {
+            if let Some(state) = self.undos.pop_back_if(|state| eq(state, current_state)) {
                 self.redos.push(state);
             } else {
                 self.redos.push(current_state.clone());
@@ -147,8 +172,12 @@ where
         }
     }
 
-    pub fn redo(&mut self, current_state: &State) -> Option<&State> {
-        if !self.undos.is_empty() && self.undos.back() != Some(current_state) {
+    pub(crate) fn redo_by(
+        &mut self,
+        current_state: &State,
+        eq: impl Fn(&State, &State) -> bool,
+    ) -> Option<&State> {
+        if !self.undos.is_empty() && !self.undos.back().is_some_and(|s| eq(s, current_state)) {
             // state changed since the last undo, redos should be cleared.
             self.redos.clear();
             None
@@ -160,10 +189,14 @@ where
         }
     }
 
-    /// Add an undo point if, and only if, there has been a change since the latest undo point.
-    pub fn add_undo(&mut self, current_state: &State) {
-        if self.undos.back() != Some(current_state) {
+    pub(crate) fn add_undo_by(
+        &mut self,
+        current_state: &State,
+        eq: impl Fn(&State, &State) -> bool,
+    ) {
+        if !self.undos.back().is_some_and(|s| eq(s, current_state)) {
             self.undos.push_back(current_state.clone());
+            self.redos.clear();
         }
         while self.undos.len() > self.settings.max_undos {
             self.undos.pop_front();
@@ -171,19 +204,27 @@ where
         self.flux = None;
     }
 
-    /// Call this as often as you want (e.g. every frame)
-    /// and [`Undoer`] will determine if a new undo point should be created.
-    ///
-    /// * `current_time`: current time in seconds.
-    pub fn feed_state(&mut self, current_time: f64, current_state: &State) {
+    pub(crate) fn feed_state_with<Q: ?Sized>(
+        &mut self,
+        current_time: f64,
+        current_state: &Q,
+        eq: impl Fn(&State, &Q) -> bool,
+        to_state: impl FnOnce(&Q) -> State,
+    ) {
         match self.undos.back() {
             None => {
                 // First time feed_state is called.
                 // always create an undo point:
-                self.add_undo(current_state);
+                let state = to_state(current_state);
+                self.undos.push_back(state);
+                self.redos.clear();
+                while self.undos.len() > self.settings.max_undos {
+                    self.undos.pop_front();
+                }
+                self.flux = None;
             }
             Some(latest_undo) => {
-                if latest_undo == current_state {
+                if eq(latest_undo, current_state) {
                     self.flux = None;
                 } else {
                     self.redos.clear();
@@ -193,23 +234,35 @@ where
                             self.flux = Some(Flux {
                                 start_time: current_time,
                                 latest_change_time: current_time,
-                                latest_state: current_state.clone(),
+                                latest_state: to_state(current_state),
                             });
                         }
                         Some(flux) => {
-                            if &flux.latest_state == current_state {
+                            if eq(&flux.latest_state, current_state) {
                                 let time_since_latest_change =
                                     (current_time - flux.latest_change_time) as f32;
                                 if time_since_latest_change >= self.settings.stable_time {
-                                    self.add_undo(current_state);
+                                    if let Some(flux) = self.flux.take() {
+                                        self.undos.push_back(flux.latest_state);
+                                        self.redos.clear();
+                                        while self.undos.len() > self.settings.max_undos {
+                                            self.undos.pop_front();
+                                        }
+                                    }
                                 }
                             } else {
                                 let time_since_flux_start = (current_time - flux.start_time) as f32;
                                 if time_since_flux_start >= self.settings.auto_save_interval {
-                                    self.add_undo(current_state);
+                                    let state = to_state(current_state);
+                                    self.undos.push_back(state);
+                                    self.redos.clear();
+                                    while self.undos.len() > self.settings.max_undos {
+                                        self.undos.pop_front();
+                                    }
+                                    self.flux = None;
                                 } else {
                                     flux.latest_change_time = current_time;
-                                    flux.latest_state = current_state.clone();
+                                    flux.latest_state = to_state(current_state);
                                 }
                             }
                         }
@@ -217,5 +270,40 @@ where
                 }
             }
         }
+    }
+}
+
+impl<State> Undoer<State>
+where
+    State: Clone + PartialEq,
+{
+    /// Do we have an undo point different from the given state?
+    pub fn has_undo(&self, current_state: &State) -> bool {
+        self.has_undo_by(current_state, PartialEq::eq)
+    }
+
+    pub fn has_redo(&self, current_state: &State) -> bool {
+        self.has_redo_by(current_state, PartialEq::eq)
+    }
+
+    pub fn undo(&mut self, current_state: &State) -> Option<&State> {
+        self.undo_by(current_state, PartialEq::eq)
+    }
+
+    pub fn redo(&mut self, current_state: &State) -> Option<&State> {
+        self.redo_by(current_state, PartialEq::eq)
+    }
+
+    /// Add an undo point if, and only if, there has been a change since the latest undo point.
+    pub fn add_undo(&mut self, current_state: &State) {
+        self.add_undo_by(current_state, PartialEq::eq);
+    }
+
+    /// Call this as often as you want (e.g. every frame)
+    /// and [`Undoer`] will determine if a new undo point should be created.
+    ///
+    /// * `current_time`: current time in seconds.
+    pub fn feed_state(&mut self, current_time: f64, current_state: &State) {
+        self.feed_state_with(current_time, current_state, PartialEq::eq, Clone::clone);
     }
 }

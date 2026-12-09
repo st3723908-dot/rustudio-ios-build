@@ -470,23 +470,103 @@ fn media(lua: &Lua) -> mlua::Result<mlua::AppDataRefMut<'_, Media>> {
 
 // ------------------------------------------------------------ decoded audio
 
-static PCM: Mutex<Option<HashMap<String, Arc<Pcm>>>> = Mutex::new(None);
+struct PcmCache {
+    entries: HashMap<String, (Arc<Pcm>, u64)>,
+    tick: u64,
+}
+
+impl PcmCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn get(&mut self, id: &str) -> Option<Arc<Pcm>> {
+        let tick = self.next_tick();
+        let entry = self.entries.get_mut(id)?;
+        entry.1 = tick;
+        Some(entry.0.clone())
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.entries.values().map(|(p, _)| p.bytes()).sum()
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn remove(&mut self, id: &str) -> Option<Arc<Pcm>> {
+        self.entries.remove(id).map(|(p, _)| p)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+    }
+
+    fn insert_unbounded(&mut self, id: &str, p: Arc<Pcm>) {
+        let tick = self.next_tick();
+        self.entries.insert(id.to_string(), (p, tick));
+    }
+
+    /// Inserts `p` while enforcing `max_entry` and `max_total` via LRU eviction.
+    /// Unused cached entries (`Arc::strong_count == 1`) are evicted oldest-first
+    /// before touching actively playing/referenced sounds, keeping active and
+    /// recently used cutscene audio intact instead of wiping the whole cache.
+    fn insert_bounded(&mut self, id: &str, p: Arc<Pcm>, max_entry: usize, max_total: usize) {
+        let entry_bytes = p.bytes();
+        if entry_bytes > max_entry {
+            return;
+        }
+        self.entries.remove(id);
+        let mut cur_bytes = self.total_bytes();
+        if cur_bytes.saturating_add(entry_bytes) > max_total {
+            let mut candidates: Vec<(bool, u64, String, usize)> = self
+                .entries
+                .iter()
+                .map(|(k, (v, last_used))| {
+                    let in_use = Arc::strong_count(v) > 1;
+                    (in_use, *last_used, k.clone(), v.bytes())
+                })
+                .collect();
+            candidates.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            for (_in_use, _ts, k, bytes) in candidates {
+                if cur_bytes.saturating_add(entry_bytes) <= max_total {
+                    break;
+                }
+                if self.entries.remove(&k).is_some() {
+                    cur_bytes = cur_bytes.saturating_sub(bytes);
+                }
+            }
+        }
+        let tick = self.next_tick();
+        self.entries.insert(id.to_string(), (p, tick));
+    }
+}
+
+static PCM: Mutex<Option<PcmCache>> = Mutex::new(None);
 /// Duration-only cache (8 bytes/entry) for legacy `Sound.TimeLength` / `Loaded`,
 /// avoiding decoding every place `Sound` into hundreds of MiB of uncompressed f32 PCM.
 static SOUND_LEN: Mutex<Option<HashMap<String, f64>>> = Mutex::new(None);
 
 pub fn pcm_cache_stats() -> (usize, usize) {
     let Ok(g) = PCM.lock() else { return (0, 0) };
-    let Some(map) = g.as_ref() else { return (0, 0) };
-    let bytes: usize = map.values().map(|p| p.bytes()).sum();
-    (bytes, map.len())
+    let Some(cache) = g.as_ref() else { return (0, 0) };
+    (cache.total_bytes(), cache.len())
 }
 
 pub fn clear_pcm_cache() {
     if let Ok(mut g) = PCM.lock() {
-        if let Some(map) = g.as_mut() {
-            map.clear();
-            map.shrink_to_fit();
+        if let Some(cache) = g.as_mut() {
+            cache.clear();
         }
     }
 }
@@ -511,26 +591,22 @@ fn pcm_cached(id: &str) -> Option<Arc<Pcm>> {
     if !audio_allowed(id) {
         return None;
     }
-    PCM.lock().ok()?.as_ref()?.get(id).cloned()
+    PCM.lock().ok()?.as_mut()?.get(id)
 }
 
 fn pcm_store(id: &str, p: Arc<Pcm>) {
     if let Ok(mut g) = PCM.lock() {
-        let map = g.get_or_insert_with(HashMap::new);
+        let cache = g.get_or_insert_with(PcmCache::new);
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             const MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
             const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
-            let entry_bytes = p.bytes();
-            if entry_bytes > MAX_ENTRY_BYTES {
-                return;
-            }
-            let cur_bytes: usize = map.values().map(|v| v.bytes()).sum();
-            if cur_bytes.saturating_add(entry_bytes) > MAX_TOTAL_BYTES {
-                map.clear();
-            }
+            cache.insert_bounded(id, p, MAX_ENTRY_BYTES, MAX_TOTAL_BYTES);
         }
-        map.insert(id.to_string(), p);
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        {
+            cache.insert_unbounded(id, p);
+        }
     }
 }
 
@@ -993,7 +1069,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         ("Sound", "TimeLength") => Some(Value::Number(sound_length(lua, r)?.unwrap_or(0.0))),
         ("AudioSearchParams", "MaxPageSize") => {
             let w = world(lua)?;
-            Some(Value::Integer(match w.d().prop(r, "MaxPageSize") {
+            Some(crate::lua_int(match w.d().prop(r, "MaxPageSize") {
                 Some(Variant::Int32(i)) => i as i64,
                 _ => 0,
             }))
@@ -1723,7 +1799,7 @@ fn player_play(lua: &Lua, r: Ref, play: bool, args: &MultiValue) -> mlua::Result
         let id = m.next_action;
         m.next_action += 1;
         m.actions.push(Action { id, target: r, play, at });
-        return Ok(one(Value::Integer(id)));
+        return Ok(one(crate::lua_int(id)));
     }
     set_playing(lua, r, play)?;
     Ok(MultiValue::new())
@@ -2117,7 +2193,7 @@ fn set_access(lua: &Lua, r: Ref, args: &MultiValue) -> mlua::Result<MultiValue> 
     for v in t.sequence_values::<Value>() {
         if let Some(n) = match v? {
             Value::Number(n) => Some(n.round() as i64),
-            Value::Integer(i) => Some(i),
+            Value::Integer(i) => Some(i as i64),
             _ => None,
         } {
             if !ids.contains(&n) {
@@ -3265,5 +3341,42 @@ mod graph_tests {
             most = most.max(want.values().map(Vec::len).sum::<usize>());
         }
         assert!(most >= 3, "wires connected: {most}");
+    }
+
+    #[test]
+    fn pcm_cache_lru_evicts_unused_oldest_before_active_and_recent() {
+        let make = |samples: usize| {
+            Arc::new(Pcm {
+                rate: 8000,
+                chans: vec![vec![0.0; samples]],
+            })
+        };
+        let mut cache = PcmCache::new();
+        // Each entry is 1000 samples * 4 bytes = 4000 bytes; budget = 10000 bytes (fits 2).
+        let a = make(1000);
+        let b = make(1000);
+        let c = make(1000);
+        let d = make(1000);
+        // Keep an external Arc to `a` (simulating an actively playing cutscene sound).
+        let _active_a = a.clone();
+        cache.insert_bounded("a", a, 8000, 10000);
+        cache.insert_bounded("b", b, 8000, 10000);
+        assert_eq!(cache.len(), 2);
+
+        // Inserting `c` must evict unused `b` rather than active `a`, without wiping the cache!
+        cache.insert_bounded("c", c, 8000, 10000);
+        assert!(cache.get("a").is_some(), "active sound should stay cached");
+        assert!(cache.get("c").is_some(), "newly inserted sound should stay cached");
+        assert!(cache.get("b").is_none(), "unused sound should be evicted first");
+
+        // Drop active ref on `a`, touch `a` so `c` is now older, then insert `d`:
+        // `c` (least recently used) should be evicted while `a` stays intact.
+        drop(_active_a);
+        assert!(cache.get("a").is_some());
+        cache.insert_bounded("d", d, 8000, 10000);
+        assert!(cache.get("a").is_some(), "recently used sound should stay cached");
+        assert!(cache.get("d").is_some(), "newly inserted sound should stay cached");
+        assert!(cache.get("c").is_none(), "least recently used sound should be evicted");
+        assert!(cache.total_bytes() <= 10000);
     }
 }

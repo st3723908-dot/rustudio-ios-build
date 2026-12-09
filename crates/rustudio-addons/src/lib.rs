@@ -17,9 +17,10 @@ pub use archive::extract_rsaddon_zip;
 pub use builtins::{
     BUILTIN_ADDONS, BuiltinAddon, CATPPUCCIN_MOCHA_ADDON_ID, CLASSIC_STUDIO_ICONS_ADDON_ID,
     DEFAULT_UI_THEME_ID, ENHANCED_FORCEFIELD_ADDON_ID, HIGH_CONTRAST_THEME_ID,
-    LUAU_SNIPPETS_ADDON_ID, MONOKAI_ADDON_ID, ONE_DARK_ADDON_ID, RETRO_2013_ADDON_ID,
-    STUDIO_ICONS_ADDON_ID, STUDIO_LIGHT_THEME_ID, STUDIO_SETTINGS_SCRIPT_THEME_ID,
-    VIM_MODE_ADDON_ID, VSCODE_KEYMAP_ADDON_ID,
+    LUAU_SNIPPETS_ADDON_ID, MODERN_COLOR_PICKER_ADDON_ID, MONOKAI_ADDON_ID, ONE_DARK_ADDON_ID,
+    RETRO_2013_ADDON_ID, ROSE_PINE_ADDON_ID, ROSE_VAMPIRE_ADDON_ID, STUDIO_ICONS_ADDON_ID,
+    STUDIO_LIGHT_THEME_ID, STUDIO_SETTINGS_SCRIPT_THEME_ID, VIM_MODE_ADDON_ID,
+    VSCODE_KEYMAP_ADDON_ID,
 };
 pub use font_pack::FontPack;
 pub use icon_pack::{
@@ -27,8 +28,9 @@ pub use icon_pack::{
 };
 pub use keymap::KeymapPreset;
 pub use manifest::{
-    AddonManifest, Capability, Contributes, ForceFieldStyleSpec, PermissionsSpec, Platform,
-    RuntimeSpec, SCHEMA_VERSION, VisualsSpec, validate_addon_id, validate_relative_path,
+    AddonManifest, Capability, ColorPickerStyleSpec, Contributes, ForceFieldStyleSpec,
+    PermissionsSpec, Platform, RuntimeSpec, SCHEMA_VERSION, VisualsSpec, validate_addon_id,
+    validate_relative_path,
 };
 pub use registry::{
     AddonRegistry, AddonRuntimeFiles, AddonSource, Diagnostic, DiagnosticLevel, DiscoveryConfig,

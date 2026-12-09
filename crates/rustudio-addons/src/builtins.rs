@@ -6,13 +6,29 @@ pub const HIGH_CONTRAST_THEME_ID: &str = "rustudio.high-contrast";
 pub const RETRO_2013_ADDON_ID: &str = "rustudio.retro-2013";
 pub const CATPPUCCIN_MOCHA_ADDON_ID: &str = "rustudio.catppuccin-mocha";
 pub const ONE_DARK_ADDON_ID: &str = "rustudio.one-dark";
+pub const ROSE_PINE_ADDON_ID: &str = "rustudio.rose-pine";
+pub const ROSE_VAMPIRE_ADDON_ID: &str = "rustudio.rose-vampire";
 pub const MONOKAI_ADDON_ID: &str = "rustudio.monokai";
 pub const LUAU_SNIPPETS_ADDON_ID: &str = "rustudio.luau-snippets";
 pub const VSCODE_KEYMAP_ADDON_ID: &str = "rustudio.vscode-keymap";
 pub const ENHANCED_FORCEFIELD_ADDON_ID: &str = "rustudio.enhanced-forcefield";
+pub const MODERN_COLOR_PICKER_ADDON_ID: &str = "rustudio.modern-color-picker";
 pub const STUDIO_ICONS_ADDON_ID: &str = "rustudio.studio-icons";
 pub const CLASSIC_STUDIO_ICONS_ADDON_ID: &str = "rustudio.classic-studio-icons";
 pub const VIM_MODE_ADDON_ID: &str = "rustudio.vim-mode";
+
+const MODERN_COLOR_PICKER_MANIFEST: &str = r#"schema = 1
+id = "rustudio.modern-color-picker"
+name = "Modern Color Picker"
+version = "1.0.0"
+author = "RusTudio"
+description = "Replaces the classic Select Color dialog with a sleek, theme-aware color picker featuring a smooth 2D Saturation/Value picker, Hue rainbow slider, Before/After swatch comparison, Hex and RGB/HSV scrubbing, and saved color swatches."
+min_rustudio = "0.8.0"
+platforms = ["desktop", "web"]
+
+[contributes.visuals]
+color_picker_style = "modern"
+"#;
 
 /// Sentinel script theme ID meaning "use Studio Settings > Script Editor colors".
 pub const STUDIO_SETTINGS_SCRIPT_THEME_ID: &str = "studio-settings";
@@ -115,6 +131,34 @@ pub const BUILTIN_ADDONS: &[BuiltinAddon] = &[
         default_enabled: true,
     },
     BuiltinAddon {
+        manifest_toml: include_str!("../builtins/rose-pine/addon.toml"),
+        files: &[
+            (
+                "themes/rose-pine-ui.toml",
+                include_bytes!("../builtins/rose-pine/themes/rose-pine-ui.toml"),
+            ),
+            (
+                "themes/rose-pine-script.toml",
+                include_bytes!("../builtins/rose-pine/themes/rose-pine-script.toml"),
+            ),
+        ],
+        default_enabled: true,
+    },
+    BuiltinAddon {
+        manifest_toml: include_str!("../builtins/rose-vampire/addon.toml"),
+        files: &[
+            (
+                "themes/rose-vampire-ui.toml",
+                include_bytes!("../builtins/rose-vampire/themes/rose-vampire-ui.toml"),
+            ),
+            (
+                "themes/rose-vampire-script.toml",
+                include_bytes!("../builtins/rose-vampire/themes/rose-vampire-script.toml"),
+            ),
+        ],
+        default_enabled: true,
+    },
+    BuiltinAddon {
         manifest_toml: include_str!("../builtins/monokai/addon.toml"),
         files: &[(
             "themes/monokai-script.toml",
@@ -143,6 +187,12 @@ pub const BUILTIN_ADDONS: &[BuiltinAddon] = &[
         manifest_toml: include_str!("../builtins/enhanced-forcefield/addon.toml"),
         files: &[],
         // Opt-in by default so base RusTudio stays WYSIWYG with Roblox Studio's ForceField.
+        default_enabled: false,
+    },
+    BuiltinAddon {
+        manifest_toml: MODERN_COLOR_PICKER_MANIFEST,
+        files: &[],
+        // Opt-in by default so base RusTudio keeps the classic Studio Select Color dialog.
         default_enabled: false,
     },
     BuiltinAddon {
@@ -175,8 +225,9 @@ pub const BUILTIN_ADDONS: &[BuiltinAddon] = &[
 mod tests {
     use super::*;
     use crate::{
-        AddonManifest, AddonRegistry, Appearance, DiscoveryConfig, FontPack, ForceFieldStyleSpec,
-        IconPack, KeymapPreset, Rgba, ScriptTheme, SnippetPack, UiTheme, parse_codepoints_txt,
+        AddonManifest, AddonRegistry, Appearance, ColorPickerStyleSpec, DiscoveryConfig, FontPack,
+        ForceFieldStyleSpec, IconPack, KeymapPreset, Rgba, ScriptTheme, SnippetPack, UiTheme,
+        parse_codepoints_txt,
     };
 
     fn relative_luminance(c: Rgba) -> f64 {
@@ -311,6 +362,8 @@ mod tests {
             RETRO_2013_ADDON_ID,
             CATPPUCCIN_MOCHA_ADDON_ID,
             ONE_DARK_ADDON_ID,
+            ROSE_PINE_ADDON_ID,
+            ROSE_VAMPIRE_ADDON_ID,
             MONOKAI_ADDON_ID,
         ] {
             let addon = reg
@@ -347,6 +400,29 @@ mod tests {
         assert_eq!(one_dark_ui.panel_alt, Rgba::rgb(0x2c, 0x31, 0x3a));
         assert_eq!(one_dark_ui.accent, Rgba::rgb(0x61, 0xaf, 0xef));
         assert_eq!(one_dark_ui.text, Rgba::rgb(0xab, 0xb2, 0xbf));
+
+        let rose_pine_ui = &reg.find_ui_theme(ROSE_PINE_ADDON_ID).unwrap().theme;
+        assert_eq!(rose_pine_ui.appearance, Appearance::Dark);
+        assert_eq!(rose_pine_ui.bg, Rgba::rgb(0x19, 0x17, 0x24));
+        assert_eq!(rose_pine_ui.text, Rgba::rgb(0xe0, 0xde, 0xf4));
+        assert_eq!(rose_pine_ui.accent, Rgba::rgb(0xeb, 0xbc, 0xba));
+        assert!(reg.find_script_theme(ROSE_PINE_ADDON_ID).is_some());
+
+        let rose_vampire_ui = &reg.find_ui_theme(ROSE_VAMPIRE_ADDON_ID).unwrap().theme;
+        assert_eq!(rose_vampire_ui.appearance, Appearance::Dark);
+        assert_eq!(rose_vampire_ui.bg, Rgba::rgb(0x0b, 0x0c, 0x12));
+        assert_eq!(rose_vampire_ui.panel, Rgba::rgb(0x13, 0x16, 0x21));
+        assert_eq!(rose_vampire_ui.text, Rgba::rgb(0xed, 0xe6, 0xec));
+        assert_eq!(rose_vampire_ui.accent, Rgba::rgb(0xbe, 0x1e, 0x3c));
+        assert_eq!(rose_vampire_ui.select, Rgba::rgb(0xe0, 0x3e, 0x5c));
+        assert_eq!(rose_vampire_ui.select_bg, Rgba::rgb(0x3b, 0x13, 0x23));
+
+        let rose_vampire_script = &reg.find_script_theme(ROSE_VAMPIRE_ADDON_ID).unwrap().theme;
+        assert_eq!(rose_vampire_script.appearance, Appearance::Dark);
+        assert_eq!(rose_vampire_script.chrome.background, Rgba::rgb(0x0c, 0x0e, 0x15));
+        assert_eq!(rose_vampire_script.tokens.keyword.color, Rgba::rgb(0xe0, 0x3e, 0x5c));
+        assert!(rose_vampire_script.tokens.keyword.bold);
+        assert!(rose_vampire_script.tokens.comment.italic);
 
         // Monokai contributes a script syntax theme only.
         assert!(reg.find_ui_theme(MONOKAI_ADDON_ID).is_none());
@@ -556,6 +632,34 @@ mod tests {
         assert_eq!(
             addon.manifest.contributes.visuals.parsed_forcefield_style(),
             Some(ForceFieldStyleSpec::Enhanced)
+        );
+        assert!(addon.manifest.supports_current_platform());
+    }
+
+    #[test]
+    fn builtin_modern_color_picker_is_registered_valid_and_disabled_by_default() {
+        let reg = AddonRegistry::discover(&DiscoveryConfig::builtins_only());
+        assert!(
+            reg.diagnostics().is_empty(),
+            "built-in registry diagnostics: {:?}",
+            reg.diagnostics()
+        );
+        let addon = reg
+            .find_addon(MODERN_COLOR_PICKER_ADDON_ID)
+            .expect("built-in Modern Color Picker addon must be registered");
+        assert_eq!(addon.manifest.id, "rustudio.modern-color-picker");
+        assert_eq!(addon.manifest.name, "Modern Color Picker");
+        assert_eq!(addon.manifest.version, "1.0.0");
+        assert_eq!(addon.manifest.author, "RusTudio");
+        assert!(
+            !addon.default_enabled,
+            "Modern Color Picker must be disabled by default"
+        );
+        assert!(addon.manifest.contributes.has_any());
+        assert!(!addon.manifest.contributes.visuals.is_empty());
+        assert_eq!(
+            addon.manifest.contributes.visuals.parsed_color_picker_style(),
+            Some(ColorPickerStyleSpec::Modern)
         );
         assert!(addon.manifest.supports_current_platform());
     }

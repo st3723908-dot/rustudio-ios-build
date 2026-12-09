@@ -382,12 +382,20 @@ pub(crate) fn animation_fingerprint(data: &AnimationData) -> u64 {
     h.finish()
 }
 
+/// Real wall-clock Unix epoch seconds (used for autosave debounce and
+/// crash-recovery timestamps; compatible with both native and wasm32).
 fn now_secs() -> f64 {
     rustudio_core::time::SystemTime::now()
         .duration_since(rustudio_core::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
 }
+
+/// Sentinel timestamp (`0.0`) passed to `ToastNotification::show_notice` so
+/// `ui_dialogs::show_toasts` stamps the toast using egui's own monotonic
+/// `ctx.input(|i| i.time)` clock on first paint instead of comparing a
+/// `UNIX_EPOCH` wall-clock timestamp against uptime.
+const TOAST_STAMP_SENTINEL: f64 = 0.0;
 
 /// Static manifest for Rustudio's modular Animation Editor plugin.
 pub const META: NativePluginMeta = NativePluginMeta {
@@ -426,6 +434,9 @@ pub struct AnimationEditorPlugin {
     last_edit_at: f64,
     first_unsaved_edit_at: Option<f64>,
     last_autosave_at: f64,
+    last_studio_tool: Option<crate::app::Tool>,
+    last_anim_tool: Option<crate::anim_editor::state::ToolMode>,
+    last_clip_list_tree_rev: Option<u64>,
 }
 
 impl AnimationEditorPlugin {
@@ -487,7 +498,7 @@ impl AnimationEditorPlugin {
                         "Published animation to Roblox: rbxassetid://{}",
                         uploaded.asset_id
                     );
-                    self.state.toast.show_notice(msg.clone(), now_secs());
+                    self.state.toast.show_notice(msg.clone(), TOAST_STAMP_SENTINEL);
                     ctx.requests.push(NativePluginRequest::Log(Level::Info, msg));
                 }
                 PublishMsg::UploadFinished(Err(err)) => {
@@ -496,7 +507,7 @@ impl AnimationEditorPlugin {
                     }
                     self.state
                         .toast
-                        .show_notice(format!("Publish failed: {err}"), now_secs());
+                        .show_notice(format!("Publish failed: {err}"), TOAST_STAMP_SENTINEL);
                     ctx.requests.push(NativePluginRequest::Log(
                         Level::Error,
                         format!("Animation publish failed: {err}"),
@@ -544,10 +555,12 @@ impl AnimationEditorPlugin {
         let latest_saved_ts = latest.as_ref().and_then(|e| e.timestamp_tag).unwrap_or(0);
         self.state.rig_cache = cache;
         self.state.active = true;
+        self.state.active_clip_ref = None;
         self.state.ik.enabled = false;
         self.state.ik.pinned_parts.clear();
         self.state.viewport_dragger.hovered_part = None;
         self.reset_autosave_tracking();
+        self.last_clip_list_tree_rev = Some(doc.tree_revision);
 
         let recovered = load_newer_recovery_backup(
             doc,
@@ -574,7 +587,7 @@ impl AnimationEditorPlugin {
             }
             self.state
                 .toast
-                .show_notice("Recovered unsaved animation from autosave", now_secs());
+                .show_notice("Recovered unsaved animation from autosave", TOAST_STAMP_SENTINEL);
         } else if let Some(entry) = latest {
             self.load_ref(doc, entry.anim_ref, requests);
         } else {
@@ -687,6 +700,7 @@ impl AnimationEditorPlugin {
         self.state.playback.set_play_state(PlayState::Pause);
         self.state.rig_cache.clear();
         self.state.animation_data = None;
+        self.state.active_clip_ref = None;
         self.state.tracks.clear();
         self.state.selected_keyframes.clear();
         self.state.selected_events.clear();
@@ -695,6 +709,7 @@ impl AnimationEditorPlugin {
         self.state.is_dirty = false;
         self.state.drag_context = None;
         self.reset_autosave_tracking();
+        self.last_clip_list_tree_rev = None;
         history::clear_history(&mut self.state);
     }
 
@@ -748,12 +763,13 @@ impl AnimationEditorPlugin {
         match loaded {
             Ok(data) => {
                 ops::load_animation_data(&mut self.state, data);
+                self.state.active_clip_ref = Some(anim_ref);
                 self.step_rig(doc);
             }
             Err(e) => {
                 self.state
                     .toast
-                    .show_notice(format!("Failed to load animation: {e}"), now_secs());
+                    .show_notice(format!("Failed to load animation: {e}"), TOAST_STAMP_SENTINEL);
                 requests.push(NativePluginRequest::Log(
                     Level::Error,
                     format!("Animation Editor: {e}"),
@@ -796,21 +812,23 @@ impl AnimationEditorPlugin {
                         &name,
                         ts,
                     ) {
-                        Ok(_) => {
+                        Ok(saved_ref) => {
                             persist_recovery_backup(ctx.doc, &self.state.rig_cache, &data, ts);
                             let fp = animation_fingerprint(&data);
                             self.last_autosaved_fp = fp;
                             self.last_seen_dirty_fp = fp;
                             self.first_unsaved_edit_at = None;
                             self.state.is_dirty = false;
+                            self.state.active_clip_ref = Some(saved_ref);
+                            self.last_clip_list_tree_rev = None;
                             self.state
                                 .toast
-                                .show_notice(format!("Saved \"{name}\""), now);
+                                .show_notice(format!("Saved \"{name}\""), TOAST_STAMP_SENTINEL);
                         }
                         Err(e) => {
                             self.state
                                 .toast
-                                .show_notice(format!("Save failed: {e}"), now);
+                                .show_notice(format!("Save failed: {e}"), TOAST_STAMP_SENTINEL);
                         }
                     }
                 }
@@ -829,21 +847,23 @@ impl AnimationEditorPlugin {
                         &name,
                         ts,
                     ) {
-                        Ok(_) => {
+                        Ok(saved_ref) => {
                             persist_recovery_backup(ctx.doc, &self.state.rig_cache, &data, ts);
                             let fp = animation_fingerprint(&data);
                             self.last_autosaved_fp = fp;
                             self.last_seen_dirty_fp = fp;
                             self.first_unsaved_edit_at = None;
                             self.state.is_dirty = false;
+                            self.state.active_clip_ref = Some(saved_ref);
+                            self.last_clip_list_tree_rev = None;
                             self.state
                                 .toast
-                                .show_notice(format!("Saved as \"{name}\""), now);
+                                .show_notice(format!("Saved as \"{name}\""), TOAST_STAMP_SENTINEL);
                         }
                         Err(e) => {
                             self.state
                                 .toast
-                                .show_notice(format!("Save failed: {e}"), now);
+                                .show_notice(format!("Save failed: {e}"), TOAST_STAMP_SENTINEL);
                         }
                     }
                 }
@@ -851,6 +871,7 @@ impl AnimationEditorPlugin {
             MenuCommand::CreateNew(name) => {
                 clear_recovery_backup(ctx.doc, &self.state.rig_cache.root_name);
                 self.reset_autosave_tracking();
+                self.state.active_clip_ref = None;
                 ops::create_new_animation(&mut self.state, name);
                 self.step_rig(ctx.doc);
             }
@@ -930,14 +951,16 @@ impl AnimationEditorPlugin {
                         match serialization::encode_clip_to_rbxm_bytes(data, rig_opt) {
                             Ok(bytes) => {
                                 crate::file_dialog::download_bytes(&default_name, &bytes);
-                                self.state
-                                    .toast
-                                    .show_notice(format!("Exported {default_name}"), now_secs());
+                                self.state.toast.show_notice(
+                                    format!("Exported {default_name}"),
+                                    TOAST_STAMP_SENTINEL,
+                                );
                             }
                             Err(e) => {
-                                self.state
-                                    .toast
-                                    .show_notice(format!("Export failed: {e}"), now_secs());
+                                self.state.toast.show_notice(
+                                    format!("Export failed: {e}"),
+                                    TOAST_STAMP_SENTINEL,
+                                );
                                 ctx.requests.push(NativePluginRequest::Log(
                                     Level::Error,
                                     format!("Animation export failed: {e}"),
@@ -983,7 +1006,7 @@ impl AnimationEditorPlugin {
                 self.step_rig(ctx.doc);
                 self.state
                     .toast
-                    .show_notice("Animation sanitized", now_secs());
+                    .show_notice("Animation sanitized", TOAST_STAMP_SENTINEL);
             }
             MenuCommand::SetPriority(prio) => {
                 if self.state.animation_data.is_some() {
@@ -995,23 +1018,19 @@ impl AnimationEditorPlugin {
                 }
             }
             MenuCommand::DeleteSaved(anim_ref) => {
+                if self.state.active_clip_ref == Some(anim_ref) {
+                    self.state.active_clip_ref = None;
+                }
                 ctx.doc.remove(&[anim_ref]);
-                if let Some(root) = self.state.rig_cache.root_ref {
-                    let (entries, is_legacy) = rig::list_anim_saves(ctx.doc, root);
-                    self.state.rig_cache.anim_saves = entries
-                        .iter()
-                        .filter(|e| !e.is_legacy_anim_saves)
-                        .cloned()
-                        .collect();
-                    self.state.rig_cache.legacy_anim_saves = entries
-                        .into_iter()
-                        .filter(|e| e.is_legacy_anim_saves)
-                        .collect();
-                    self.state.is_legacy_anim_saves = is_legacy;
+                if self.state.rig_cache.root_ref.is_some() {
+                    rig::refresh_rig_clip_lists(ctx.doc, &mut self.state.rig_cache);
+                    self.state.is_legacy_anim_saves =
+                        !self.state.rig_cache.legacy_anim_saves.is_empty();
+                    self.last_clip_list_tree_rev = Some(ctx.doc.tree_revision);
                 }
                 self.state
                     .toast
-                    .show_notice("Deleted saved animation", now_secs());
+                    .show_notice("Deleted saved animation", TOAST_STAMP_SENTINEL);
             }
         }
     }
@@ -1020,6 +1039,7 @@ impl AnimationEditorPlugin {
         match outcome {
             DialogOutcome::None => {}
             DialogOutcome::CreateNew(name) => {
+                self.state.active_clip_ref = None;
                 ops::create_new_animation(&mut self.state, name);
                 self.step_rig(ctx.doc);
             }
@@ -1070,6 +1090,7 @@ impl AnimationEditorPlugin {
                 match imported {
                     Ok(data) => {
                         ops::load_animation_data(&mut self.state, data);
+                        self.state.active_clip_ref = None;
                         self.state.is_dirty = true;
                         self.step_rig(ctx.doc);
                         self.state.toast.show_notice(
@@ -1077,13 +1098,14 @@ impl AnimationEditorPlugin {
                                 "Imported FBX: {}",
                                 path.file_name().unwrap_or_default().to_string_lossy()
                             ),
-                            now_secs(),
+                            TOAST_STAMP_SENTINEL,
                         );
                     }
                     Err(e) => {
-                        self.state
-                            .toast
-                            .show_notice(format!("FBX import failed: {e}"), now_secs());
+                        self.state.toast.show_notice(
+                            format!("FBX import failed: {e}"),
+                            TOAST_STAMP_SENTINEL,
+                        );
                         ctx.requests.push(NativePluginRequest::Log(
                             Level::Error,
                             format!("FBX import failed: {e}"),
@@ -1093,9 +1115,10 @@ impl AnimationEditorPlugin {
             }
             DialogOutcome::ApplyMigration(choices) => {
                 rig::migrate_legacy_anim_saves(ctx.doc, &mut self.state.rig_cache, &choices);
+                self.last_clip_list_tree_rev = None;
                 self.state
                     .toast
-                    .show_notice("Legacy AnimSaves migration complete", now_secs());
+                    .show_notice("Legacy AnimSaves migration complete", TOAST_STAMP_SENTINEL);
             }
             DialogOutcome::FetchExistingAnimations { group_id } => {
                 let tx = self.publish_sender();
@@ -1195,8 +1218,30 @@ impl NativePlugin for AnimationEditorPlugin {
 
     fn render_widget(&mut self, ui: &mut Ui, ctx: &mut NativeHostCtx<'_>) {
         self.poll_publish_msgs(ctx);
+        let clip_popup_was_open =
+            self.state.menus.show_clip_selector || self.state.menus.show_clip_menu;
+        if clip_popup_was_open
+            && self.state.rig_cache.root_ref.is_some()
+            && self.last_clip_list_tree_rev != Some(ctx.doc.tree_revision)
+        {
+            rig::refresh_rig_clip_lists(ctx.doc, &mut self.state.rig_cache);
+            self.last_clip_list_tree_rev = Some(ctx.doc.tree_revision);
+        }
+
         let dt = ui.ctx().input(|i| i.stable_dt).min(0.1);
         let res = ui_main::show_animation_editor_panel(ui, &mut self.state, ctx.is_playing, dt);
+
+        let clip_popup_is_open =
+            self.state.menus.show_clip_selector || self.state.menus.show_clip_menu;
+        if !clip_popup_was_open
+            && clip_popup_is_open
+            && self.state.rig_cache.root_ref.is_some()
+            && self.last_clip_list_tree_rev != Some(ctx.doc.tree_revision)
+        {
+            rig::refresh_rig_clip_lists(ctx.doc, &mut self.state.rig_cache);
+            self.last_clip_list_tree_rev = Some(ctx.doc.tree_revision);
+            ui.ctx().request_repaint();
+        }
 
         if res.needs_rig_step {
             self.step_rig(ctx.doc);
@@ -1247,8 +1292,40 @@ impl NativePlugin for AnimationEditorPlugin {
 
     fn render_viewport(&mut self, vctx: &mut NativeViewportCtx<'_>, widget_open: bool) -> bool {
         if !self.owns_viewport(widget_open, vctx.is_playing) {
+            vctx.ctx.data_mut(|d| {
+                d.remove::<egui::Rect>(egui::Id::new(
+                    crate::anim_editor::ui_main::ANIM_TIMELINE_NO_SCROLL_RECT_KEY,
+                ));
+            });
             return false;
         }
+        // Two-way sync between Studio's ribbon Move/Rotate tool and the
+        // Animation Editor's viewport gizmo tool (`ToolMode::Move` / `Rotate`).
+        // If the user switched the Animation Editor's own tool (via `R` or its
+        // toolbar pill), push that choice to Studio's ribbon; otherwise if the
+        // user clicked Move/Rotate in Studio's ribbon (or pressed `2`/`4`),
+        // adopt it immediately.
+        let cur_anim_tool = self.state.viewport_dragger.tool;
+        if self.last_anim_tool.is_some_and(|prev| prev != cur_anim_tool) {
+            let mapped = match cur_anim_tool {
+                crate::anim_editor::state::ToolMode::Move => crate::app::Tool::Move,
+                crate::anim_editor::state::ToolMode::Rotate => crate::app::Tool::Rotate,
+            };
+            self.last_studio_tool = Some(mapped);
+            vctx.requests.push(NativePluginRequest::SetTool(mapped));
+        } else if self.last_studio_tool != Some(vctx.studio_tool) {
+            self.last_studio_tool = Some(vctx.studio_tool);
+            match vctx.studio_tool {
+                crate::app::Tool::Move => {
+                    self.state.viewport_dragger.tool = crate::anim_editor::state::ToolMode::Move;
+                }
+                crate::app::Tool::Rotate => {
+                    self.state.viewport_dragger.tool = crate::anim_editor::state::ToolMode::Rotate;
+                }
+                _ => {}
+            }
+        }
+        let tool_before = self.state.viewport_dragger.tool;
         let action = viewport_dragger::handle_viewport_interaction(
             vctx.ctx,
             vctx.painter,
@@ -1261,6 +1338,16 @@ impl NativePlugin for AnimationEditorPlugin {
             vctx.snap_move,
             vctx.snap_rot,
         );
+        let tool_after = self.state.viewport_dragger.tool;
+        if tool_after != tool_before {
+            let mapped = match tool_after {
+                crate::anim_editor::state::ToolMode::Move => crate::app::Tool::Move,
+                crate::anim_editor::state::ToolMode::Rotate => crate::app::Tool::Rotate,
+            };
+            self.last_studio_tool = Some(mapped);
+            vctx.requests.push(NativePluginRequest::SetTool(mapped));
+        }
+        self.last_anim_tool = Some(tool_after);
         if let Some(rig_ref) = action.attach_rig {
             vctx.doc.selection = vec![rig_ref];
             vctx.requests.push(NativePluginRequest::Select(vec![rig_ref]));
@@ -1289,16 +1376,17 @@ impl NativePlugin for AnimationEditorPlugin {
                 match serialization::import_clip_from_rbxm(&path, self.state.frame_rate) {
                     Ok(data) => {
                         ops::load_animation_data(&mut self.state, data);
+                        self.state.active_clip_ref = None;
                         self.state.is_dirty = true;
                         self.step_rig(ctx.doc);
                         self.state
                             .toast
-                            .show_notice("Imported animation clip", now_secs());
+                            .show_notice("Imported animation clip", TOAST_STAMP_SENTINEL);
                     }
                     Err(e) => {
                         self.state
                             .toast
-                            .show_notice(format!("Import failed: {e}"), now_secs());
+                            .show_notice(format!("Import failed: {e}"), TOAST_STAMP_SENTINEL);
                         ctx.requests.push(NativePluginRequest::Log(
                             Level::Error,
                             format!("Animation import failed: {e}"),
@@ -1318,13 +1406,13 @@ impl NativePlugin for AnimationEditorPlugin {
                         Ok(()) => {
                             self.state.toast.show_notice(
                                 format!("Exported to {}", path.display()),
-                                now_secs(),
+                                TOAST_STAMP_SENTINEL,
                             );
                         }
                         Err(e) => {
                             self.state
                                 .toast
-                                .show_notice(format!("Export failed: {e}"), now_secs());
+                                .show_notice(format!("Export failed: {e}"), TOAST_STAMP_SENTINEL);
                             ctx.requests.push(NativePluginRequest::Log(
                                 Level::Error,
                                 format!("Animation export failed: {e}"),
@@ -1364,16 +1452,17 @@ impl NativePlugin for AnimationEditorPlugin {
                 ) {
                     Ok(data) => {
                         ops::load_animation_data(&mut self.state, data);
+                        self.state.active_clip_ref = None;
                         self.state.is_dirty = true;
                         self.step_rig(ctx.doc);
                         self.state
                             .toast
-                            .show_notice("Imported animation clip", now_secs());
+                            .show_notice("Imported animation clip", TOAST_STAMP_SENTINEL);
                     }
                     Err(e) => {
                         self.state
                             .toast
-                            .show_notice(format!("Import failed: {e}"), now_secs());
+                            .show_notice(format!("Import failed: {e}"), TOAST_STAMP_SENTINEL);
                         ctx.requests.push(NativePluginRequest::Log(
                             Level::Error,
                             format!("Animation import failed: {e}"),
@@ -1382,6 +1471,46 @@ impl NativePlugin for AnimationEditorPlugin {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::anim_editor::state::ToastKind;
+
+    #[test]
+    fn now_secs_returns_real_unix_clock_while_toasts_use_zero_sentinel() {
+        let now = now_secs();
+        assert!(
+            now > 1_000_000_000.0,
+            "now_secs() must return real Unix epoch seconds for autosave & recovery timestamps, got {now}"
+        );
+
+        let mut plugin = AnimationEditorPlugin::default();
+        let mut doc = Document::new_place();
+        let mut cam = rustudio_render::camera::Camera::default();
+        let mut requests = Vec::new();
+        let mut host_ctx = NativeHostCtx {
+            doc: &mut doc,
+            cam: &mut cam,
+            is_playing: false,
+            play_side: None,
+            interactive: false,
+            requests: &mut requests,
+        };
+        plugin.handle_menu_cmd(MenuCommand::SanitizeAnimation, &mut host_ctx);
+        match plugin.state.toast.active.as_ref() {
+            Some(ToastKind::Notice {
+                started_at_secs, ..
+            }) => {
+                assert_eq!(
+                    *started_at_secs, 0.0,
+                    "toast notifications must start with 0.0 sentinel so draw_toast stamps egui uptime"
+                );
+            }
+            other => panic!("expected active Notice toast, got {other:?}"),
         }
     }
 }

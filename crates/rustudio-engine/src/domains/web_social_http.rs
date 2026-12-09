@@ -261,6 +261,56 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "__ws_begin",
         lua.create_function(|lua, (name, a): (String, mlua::Table)| {
             let request = read(lua, &name, &a)?;
+            if let Read::Users(ref ids) = request {
+                let ids = ids.clone();
+                let (tx, rx) = mpsc::channel();
+                let mut jobs = lua.app_data_mut::<Jobs>().ok_or_else(|| rt_err("Web requests unavailable"))?;
+                jobs.next += 1;
+                let id = jobs.next;
+                jobs.pending.insert(id, rx);
+                let scope = jobs.scope.clone();
+                drop(jobs);
+                crate::runtime::domains::spawn_io(move || {
+                    let result = match login_session() {
+                        Ok(session) => request.fetch_in(&session, &scope).map_err(|e| e.to_string()),
+                        Err(_) => {
+                            // `POST users.roblox.com/v1/users` is public; allow it when signed out
+                            // (used by Character Loader plugins and InspectAndBuy).
+                            let body = serde_json::json!({ "userIds": ids, "excludeBannedUsers": true });
+                            rustudio_account::api::agent()
+                                .post("https://users.roblox.com/v1/users")
+                                .send_json(&body)
+                                .map_err(|e| e.to_string())
+                                .and_then(|mut r| {
+                                    let status = r.status().as_u16();
+                                    let text = r.body_mut().read_to_string().map_err(|e| e.to_string())?;
+                                    if status >= 400 {
+                                        return Err(format!("HTTP {status}"));
+                                    }
+                                    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+                                    let rows: Vec<serde_json::Value> = v
+                                        .get("data")
+                                        .and_then(|d| d.as_array())
+                                        .into_iter()
+                                        .flatten()
+                                        .map(|u| {
+                                            serde_json::json!({
+                                                "Id": u.get("id").and_then(|x| x.as_i64()).unwrap_or(0),
+                                                "Username": u.get("name").and_then(|x| x.as_str()).unwrap_or(""),
+                                                "DisplayName": u.get("displayName").and_then(|x| x.as_str()).unwrap_or(""),
+                                                "HasVerifiedBadge": u.get("hasVerifiedBadge").and_then(|x| x.as_bool()).unwrap_or(false),
+                                            })
+                                        })
+                                        .collect();
+                                    Ok(serde_json::Value::Array(rows))
+                                })
+                        }
+                    }
+                    .map(|value| value.to_string());
+                    let _ = tx.send(result);
+                });
+                return Ok(id);
+            }
             background(lua,move |session,scope|request.fetch_in(&session,&scope).map_err(|e|e.to_string()))
         })?,
     )?;

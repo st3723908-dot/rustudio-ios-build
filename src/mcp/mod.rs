@@ -18,9 +18,10 @@
 //!   and its panel; the settings persist (settings.rs).
 //!
 //! Calls arrive on connection threads and run on the UI thread between
-//! frames (`Editor::mcp_tick`, at the end of every frame): most answer at
-//! once, the rest (yielding Luau, Play, screenshots, loads, waits) are
-//! polled each frame until done.
+//! frames (`Editor::mcp_tick`, at the end of every frame, or from the event
+//! loop while the window is hidden and gets no frames): most answer at once,
+//! the rest (yielding Luau, Play, screenshots, loads, waits) are polled each
+//! tick until done.
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bridge;
@@ -44,14 +45,14 @@ pub use native_relay as web_transport;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex};
 
 use rustudio_core::log::{Level, LogLine};
 use rustudio_core::time::{Duration, Instant};
 use serde_json::{json, Value as J};
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cfg(not(target_arch = "wasm32"))]
 use server::{Server, Shared};
 use server::{Job, ReplySink, ToolResult};
 use settings::{Confirm, Group, McpSettings};
@@ -62,6 +63,16 @@ const ACTIVITY: usize = 200;
 const OUTPUT_KEEP: usize = 20_000;
 /// How long a call waits for the person to allow it.
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Cuts `s` to at most `max` bytes on a character boundary and marks the cut.
+/// `String::truncate` panics when the index falls inside a multi-byte character
+/// (Thai, emoji), which tool arguments and results are full of.
+pub(crate) fn clip_text(s: &mut String, max: usize) {
+    if s.len() > max {
+        s.truncate(s.floor_char_boundary(max));
+        s.push('…');
+    }
+}
 
 /// One call in the activity log.
 pub struct Activity {
@@ -273,6 +284,13 @@ pub(crate) enum Op {
         capture_scripts: bool,
         guard: ProfileGuard,
     },
+    /// One-shot Pixel Path Inspector capture.
+    PixelInspect {
+        uv: [f32; 2],
+        include_shader_probe: bool,
+        requested: bool,
+        start_seq: u64,
+    },
 }
 
 pub(crate) struct Pending {
@@ -287,9 +305,9 @@ pub struct Mcp {
     /// Where the settings are kept (None: this run doesn't keep them).
     #[cfg(not(target_arch = "wasm32"))]
     settings_file: Option<PathBuf>,
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) server: Option<Server>,
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    #[cfg(not(target_arch = "wasm32"))]
     shared: Arc<Mutex<Shared>>,
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     pub(crate) web: Option<web_transport::WebTransport>,
@@ -328,9 +346,9 @@ impl Default for Mcp {
             settings: McpSettings::default(),
             #[cfg(not(target_arch = "wasm32"))]
             settings_file: None,
-            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+            #[cfg(not(target_arch = "wasm32"))]
             server: None,
-            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+            #[cfg(not(target_arch = "wasm32"))]
             shared: Arc::new(Mutex::new(Shared::default())),
             #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
             web: None,
@@ -444,6 +462,36 @@ impl Mcp {
         self.settings.enabled || self.env_port.is_some()
     }
 
+    /// True when MCP has an active transport or pending work that should keep
+    /// being serviced while the window is hidden or Android is suspended.
+    pub fn is_background_active(&self) -> bool {
+        if self.wanted() || !self.pending.is_empty() || !self.confirm.is_empty() {
+            return true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.server.is_some() {
+            return true;
+        }
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+        if self.web.is_some() || !self.auth_requests.is_empty() {
+            return true;
+        }
+        false
+    }
+
+    /// True when MCP has incoming jobs or in-flight ops that should be ticked
+    /// immediately rather than waiting for the idle background poll cadence.
+    pub fn has_urgent_work(&self) -> bool {
+        if !self.pending.is_empty() {
+            return true;
+        }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        if self.web.as_ref().is_some_and(|w| w.has_pending_work()) {
+            return true;
+        }
+        false
+    }
+
     /// Saves the settings (when this run keeps them).
     pub fn save_settings(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -458,14 +506,23 @@ impl Mcp {
         }
     }
 
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn port(&self) -> Option<u16> {
         self.server.as_ref().map(|s| s.port)
     }
 
-    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    #[cfg(target_arch = "wasm32")]
     pub fn port(&self) -> Option<u16> {
         None
+    }
+
+    /// Local loopback Streamable HTTP URL (`http://127.0.0.1:<port>/mcp`),
+    /// available on desktop, Android, and iOS (for Termux, local Android AI
+    /// clients, or PC via `adb forward`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn local_url(&self) -> String {
+        let p = self.port().unwrap_or(self.env_port.unwrap_or(self.settings.port));
+        format!("http://127.0.0.1:{p}/mcp")
     }
 
     pub fn url(&self) -> Option<String> {
@@ -483,14 +540,16 @@ impl Mcp {
     }
 
     pub fn clients(&self) -> Vec<server::ClientInfo> {
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-        {
-            self.shared.lock().map(|s| s.connected()).unwrap_or_default()
+        let mut out = Vec::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(s) = self.shared.lock() {
+            out.extend(s.connected());
         }
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-        {
-            self.web.as_ref().map(|w| w.clients()).unwrap_or_default()
+        if let Some(w) = &self.web {
+            out.extend(w.clients());
         }
+        out
     }
 
     /// Reconnects the mobile cloud relay immediately after returning from background.
@@ -518,8 +577,8 @@ impl Mcp {
         }
     }
 
-    /// Starts or stops listening to match the settings.
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    /// Starts or stops the local `127.0.0.1` HTTP server to match the settings.
+    #[cfg(not(target_arch = "wasm32"))]
     fn sync_server(&mut self, ctx: &egui::Context) {
         let want = self.wanted();
         let port = self.env_port.unwrap_or(self.settings.port);
@@ -531,15 +590,26 @@ impl Mcp {
         }
         // A port change restarts it.
         if self.server.as_ref().is_some_and(|s| !(port..port.saturating_add(settings::PORT_TRIES)).contains(&s.port)) {
-            self.stop_server();
+            self.server = None;
+            self.shared.lock().unwrap().clients.clear();
         }
         if want && self.server.is_none() && self.error.is_none() {
             match Server::start(port, settings::PORT_TRIES, self.shared.clone()) {
                 Ok(s) => {
-                    self.error = None;
+                    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                    {
+                        self.error = None;
+                    }
                     self.server = Some(s);
                 }
-                Err(e) => self.error = Some(e),
+                Err(e) => {
+                    #[cfg(any(target_os = "ios", target_os = "android"))]
+                    log::warn!(target: "rustudio::mcp", "local 127.0.0.1 MCP bind failed: {e}");
+                    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                    {
+                        self.error = Some(e);
+                    }
+                }
             }
         } else if !want && self.server.is_some() {
             self.stop_server();
@@ -585,7 +655,7 @@ impl Mcp {
     }
 
     fn stop_server(&mut self) {
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        #[cfg(not(target_arch = "wasm32"))]
         {
             self.server = None;
             self.shared.lock().unwrap().clients.clear();
@@ -623,10 +693,7 @@ impl Mcp {
         let id = self.next_id;
         self.next_id += 1;
         let mut args = job.args.to_string();
-        if args.len() > 300 {
-            args.truncate(300);
-            args.push('…');
-        }
+        clip_text(&mut args, 300);
         self.activity.push_front(Activity {
             id,
             at: chrono::Local::now().format("%H:%M:%S").to_string(),
@@ -646,10 +713,7 @@ impl Mcp {
         if let Some(a) = self.activity.iter_mut().find(|a| a.id == id) {
             a.ok = Some(!r.is_error);
             let mut s = r.summary();
-            if s.len() > 2000 {
-                s.truncate(2000);
-                s.push('…');
-            }
+            clip_text(&mut s, 2000);
             a.result = s;
             a.ms = Some(a.started.elapsed().as_millis());
         }
@@ -658,6 +722,11 @@ impl Mcp {
     pub(crate) fn next_eval_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
+    }
+
+    /// Calls still running or waiting for the person to allow them.
+    pub(crate) fn has_work(&self) -> bool {
+        !self.pending.is_empty() || !self.confirm.is_empty()
     }
 }
 
@@ -678,7 +747,7 @@ impl crate::app::Editor {
     pub fn mcp_tick(&mut self, ctx: &egui::Context) {
         let keep = crate::layout_store::enabled(&self.harness);
         self.mcp.init(keep);
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        #[cfg(not(target_arch = "wasm32"))]
         self.mcp.sync_server(ctx);
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         {
@@ -691,17 +760,9 @@ impl crate::app::Editor {
             self.mcp.doc_rev = (rev.0, rev.1, Instant::now());
         }
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-        {
-            self.mcp_publish_session();
-            if self.mcp.server.is_none() {
-                return;
-            }
-        }
+        self.mcp_publish_session();
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         {
-            if self.mcp.web.is_none() {
-                return;
-            }
             if let Some(w) = &mut self.mcp.web {
                 for a in w.drain_auth_requests() {
                     self.mcp.auth_requests.push_back(a);
@@ -720,10 +781,27 @@ impl crate::app::Editor {
                 }
             }
         }
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-        let jobs: Vec<Job> = self.mcp.server.as_ref().map(|s| s.jobs.try_iter().collect()).unwrap_or_default();
+        let mut any_transport = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            any_transport |= self.mcp.server.is_some();
+        }
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-        let jobs: Vec<Job> = self.mcp.web.as_mut().map(|w| w.drain_jobs()).unwrap_or_default();
+        {
+            any_transport |= self.mcp.web.is_some();
+        }
+        if !any_transport {
+            return;
+        }
+        let mut jobs: Vec<Job> = Vec::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(s) = &self.mcp.server {
+            jobs.extend(s.jobs.try_iter());
+        }
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+        if let Some(w) = &mut self.mcp.web {
+            jobs.extend(w.drain_jobs());
+        }
         for job in jobs {
             let act = self.mcp.log_start(&job);
             match self.mcp_gate(&job) {
@@ -892,6 +970,26 @@ mod tests {
 
     fn line(at: &str, text: &str) -> LogLine {
         LogLine { at: at.into(), level: Level::Info, text: text.into() }
+    }
+
+    #[test]
+    fn clip_text_keeps_char_boundaries() {
+        // Thai is three bytes: 2000 falls inside the 667th character.
+        let mut thai = "ก".repeat(1000);
+        clip_text(&mut thai, 2000);
+        assert_eq!(thai.chars().count(), 667);
+        assert!(thai.ends_with('…'));
+
+        // Emoji are four bytes: 401 falls inside the 101st.
+        let mut emoji = "😀".repeat(101);
+        clip_text(&mut emoji, 401);
+        assert_eq!(emoji.chars().count(), 101);
+        assert!(emoji.ends_with('…'));
+
+        // Fits: untouched, no ellipsis.
+        let mut short = "สวัสดี".to_string();
+        clip_text(&mut short, 300);
+        assert_eq!(short, "สวัสดี");
     }
 
     #[test]

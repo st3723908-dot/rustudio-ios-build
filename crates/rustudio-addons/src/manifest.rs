@@ -92,12 +92,49 @@ impl ForceFieldStyleSpec {
     }
 }
 
-/// Declarative viewport visual overrides declared under `[contributes.visuals]`.
+/// Canonical color picker dialog style override declared under `[contributes.visuals]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorPickerStyleSpec {
+    Classic,
+    Modern,
+}
+
+impl ColorPickerStyleSpec {
+    /// Parses a case-insensitive manifest `color_picker_style` value (`"classic"` or `"modern"`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "classic" => Some(Self::Classic),
+            "modern" => Some(Self::Modern),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase identifier (`"classic"` or `"modern"`).
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::Modern => "modern",
+        }
+    }
+
+    /// Human-readable label shown in the Manage Addons UI.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::Modern => "Modern",
+        }
+    }
+}
+
+/// Declarative viewport and dialog visual overrides declared under `[contributes.visuals]`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VisualsSpec {
     /// Optional `ForceField` visual style override (`"studio"` or `"enhanced"`).
     pub forcefield_style: Option<String>,
+    /// Optional `Select Color` dialog style override (`"classic"` or `"modern"`).
+    pub color_picker_style: Option<String>,
 }
 
 impl VisualsSpec {
@@ -108,9 +145,16 @@ impl VisualsSpec {
             .and_then(ForceFieldStyleSpec::parse)
     }
 
-    /// Returns true if no viewport visual overrides are declared.
+    /// Returns the parsed `color_picker_style` override, if declared and valid.
+    pub fn parsed_color_picker_style(&self) -> Option<ColorPickerStyleSpec> {
+        self.color_picker_style
+            .as_deref()
+            .and_then(ColorPickerStyleSpec::parse)
+    }
+
+    /// Returns true if no visual overrides are declared.
     pub fn is_empty(&self) -> bool {
-        self.forcefield_style.is_none()
+        self.forcefield_style.is_none() && self.color_picker_style.is_none()
     }
 }
 
@@ -366,6 +410,13 @@ impl AddonManifest {
             if ForceFieldStyleSpec::parse(style).is_none() {
                 return Err(format!(
                     "addon `contributes.visuals.forcefield_style` has invalid value {style:?} (expected \"studio\" or \"enhanced\")"
+                ));
+            }
+        }
+        if let Some(style) = &self.contributes.visuals.color_picker_style {
+            if ColorPickerStyleSpec::parse(style).is_none() {
+                return Err(format!(
+                    "addon `contributes.visuals.color_picker_style` has invalid value {style:?} (expected \"classic\" or \"modern\")"
                 ));
             }
         }
@@ -633,6 +684,52 @@ forcefield_style = "{bad}"
             assert!(
                 err.contains("forcefield_style"),
                 "expected error mentioning forcefield_style for {bad:?}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_and_validates_visuals_color_picker_style() {
+        for (raw, expected) in [
+            ("modern", ColorPickerStyleSpec::Modern),
+            ("classic", ColorPickerStyleSpec::Classic),
+            ("Modern", ColorPickerStyleSpec::Modern),
+            ("CLASSIC", ColorPickerStyleSpec::Classic),
+            (" modern ", ColorPickerStyleSpec::Modern),
+        ] {
+            let src = format!(
+                r#"
+schema = 1
+id = "acme.color-picker"
+name = "Color Picker Test"
+version = "1.0.0"
+
+[contributes.visuals]
+color_picker_style = "{raw}"
+"#
+            );
+            let m = AddonManifest::parse_toml(&src).expect("valid color picker manifest");
+            assert_eq!(m.contributes.visuals.parsed_color_picker_style(), Some(expected));
+            assert!(!m.contributes.visuals.is_empty());
+            assert!(m.contributes.has_any());
+        }
+
+        for bad in ["", "   ", "retro", "neon"] {
+            let src = format!(
+                r#"
+schema = 1
+id = "acme.bad-picker"
+name = "Bad Picker"
+version = "1.0.0"
+
+[contributes.visuals]
+color_picker_style = "{bad}"
+"#
+            );
+            let err = AddonManifest::parse_toml(&src).unwrap_err();
+            assert!(
+                err.contains("color_picker_style"),
+                "expected error mentioning color_picker_style for {bad:?}, got: {err}"
             );
         }
     }

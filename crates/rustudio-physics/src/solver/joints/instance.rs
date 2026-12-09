@@ -104,8 +104,8 @@ pub enum Class {
     Fixed,
     /// Non-kinematic AnimationConstraint (`IsKinematic == false`, D3.14a + D3.15 step 2).
     AnimationConstraint { transform_pos: Vec3, transform_rot: Mat3, linear_strength: f32, linear_damping: f32, max_force: f32, angular_strength: f32, angular_damping: f32, max_torque: f32 },
-    /// Legacy 5-DOF hinge (`Rotate`, Studio).
-    Rotate,
+    /// Legacy 5-DOF hinge (`Rotate`, Studio), optionally actuated by a `VehicleSeat`.
+    Rotate { driven: bool, target_ang_vel: f32, max_torque: f32 },
     /// Legacy velocity motor hinge (`RotateV`, Studio).
     RotateV { target_ang_vel: f32, max_torque: f32 },
     /// Legacy position servo hinge (`RotateP`, Studio).
@@ -140,7 +140,7 @@ impl Class {
             Class::BodyGyro { .. } => 24,
             Class::Fixed => 25,
             Class::AnimationConstraint { .. } => 26,
-            Class::Rotate => 27,
+            Class::Rotate { .. } => 27,
             Class::RotateV { .. } => 28,
             Class::RotateP { .. } => 29,
         }
@@ -382,7 +382,7 @@ impl Inst {
             ],
             Class::Fixed => vec![bis(next), orient(next)],
             Class::AnimationConstraint { .. } => vec![achieve(next), orient(next)],
-            Class::Rotate => vec![bis(next), a2a(next)],
+            Class::Rotate { .. } => vec![bis(next), a2a(next), motor(next)],
             Class::RotateV { .. } => vec![bis(next), a2a(next), motor(next)],
             Class::RotateP { .. } => vec![bis(next), a2a(next), perp(next)],
             _ => Vec::new(),
@@ -1094,7 +1094,7 @@ impl Inst {
                 self.conns[1].floor = self.conns[1].kind.floor([0.0; 2], d::MOVER_DT);
                 active = 0b11;
             }
-            Class::Rotate => {
+            Class::Rotate { driven, target_ang_vel, max_torque } => {
                 if let Kind::BallInSocket { p_a, p_b, .. } = &mut self.conns[0].kind {
                     *p_a = a.pos;
                     *p_b = b.pos;
@@ -1105,7 +1105,17 @@ impl Inst {
                     (c.s1_b, c.s2_b) = d::perp_pair_b(c.axis_b);
                     c.servo = false;
                 }
-                active = 0b11;
+                if *driven {
+                    if let Kind::Motor(m) = &mut self.conns[2].kind {
+                        m.axis_a = -a.z();
+                        m.target = *target_ang_vel;
+                        m.max_acc = m.acc_cap;
+                        m.max_torque = clamp_f(*max_torque);
+                    }
+                    active = 0b111;
+                } else {
+                    active = 0b11;
+                }
             }
             Class::RotateV { target_ang_vel, max_torque } => {
                 if let Kind::BallInSocket { p_a, p_b, .. } = &mut self.conns[0].kind {
@@ -1370,6 +1380,7 @@ impl Inst {
                 (*linear_strength >= EPS && *max_force >= EPS && (p0_eff - p1).length_squared() > POS2)
                     || (*angular_strength >= EPS && *max_torque >= EPS && (deg(angle(r0_eff.x_axis, r1.x_axis)).abs() > DEG || deg(angle(r0_eff.y_axis, r1.y_axis)).abs() > DEG))
             }
+            Class::Rotate { driven, target_ang_vel, max_torque } => self.in_world && *driven && nz(*target_ang_vel) && nz(*max_torque),
             Class::RotateV { target_ang_vel, max_torque } => self.in_world && nz(*target_ang_vel) && nz(*max_torque),
             Class::RotateP { .. } => self.in_world && self.rotate_p.is_some_and(|rp| (rp.target_angle - rp.current_angle).abs() > 1e-4),
             // BodyForce / BodyThrust / Rocket: base slot Studio with KJ = 0; BallSocket,

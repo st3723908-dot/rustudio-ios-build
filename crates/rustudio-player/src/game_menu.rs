@@ -192,6 +192,7 @@ struct Asked {
     /// The settings the page showed (what a change starts from).
     settings: Option<MenuSettings>,
     fullscreen: Option<bool>,
+    inspect_user: Option<i64>,
 }
 
 impl Game {
@@ -296,7 +297,7 @@ hub:ToggleVisibility()"#,
     /// 20) 208 px down, the Robux total under it, "Buy items" (120 × 40) on
     /// the right; then a 100 px row per item, 16 px apart (placeholder rows
     /// while loading). Buying is not wired: it never spends Robux here.
-    fn inspect_menu(&mut self, ui: &mut egui::Ui, rect: Rect) {
+    pub(crate) fn inspect_menu(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let Some(view) = rustudio_engine::gui::share().inspect.clone() else { return };
         let ctx = ui.ctx().clone();
         let painter = ui.painter_at(rect);
@@ -550,6 +551,15 @@ hub:ToggleVisibility()"#,
                 "UserSettings():GetService(\"UserGameSettings\").CameraYInverted = {on}"
             ));
         }
+        if let Some(uid) = asked.inspect_user {
+            g.menu_open = false;
+            g.menu_events.push(false);
+            g.menu.changed_at = Some(now);
+            g.menu.back = None;
+            g.menu.lua.push(format!(
+                "game:GetService(\"GuiService\"):InspectPlayerFromUserId({uid})"
+            ));
+        }
         if asked.close || asked.reset || asked.leave {
             g.menu_open = false;
             g.menu_events.push(false);
@@ -774,7 +784,7 @@ hub:ToggleVisibility()"#,
         // (5 px top padding: PageViewInnerFrame's UIPadding)
         let top = view.min + Vec2::new(0.0, 5.0 - scroll);
         let height = match page {
-            MenuPage::People => self.menu_people(&ctx, &p, top, view.width()),
+            MenuPage::People => self.menu_people(ui, &p, top, view.width(), interactive, asked),
             MenuPage::Settings => self.menu_settings(ui, &p, view, top, interactive, asked),
             MenuPage::Captures => {
                 let c = Pos2::new(view.center().x, top.y + 120.0);
@@ -840,9 +850,19 @@ hub:ToggleVisibility()"#,
     }
 
     /// Players.lua: a 62 px row per player, 80 apart (Slate, 8 px corners),
-    /// headshot 36 at 12,12, display name over @name from x = 60.
-    fn menu_people(&self, ctx: &egui::Context, p: &egui::Painter, top: Pos2, w: f32) -> f32 {
-        let players: Vec<(String, String)> = self
+    /// headshot 36 at 12,12, display name over @name from x = 60, plus an
+    /// Examine button on the right to open the Avatar Inspect menu.
+    fn menu_people(
+        &self,
+        ui: &mut egui::Ui,
+        p: &egui::Painter,
+        top: Pos2,
+        w: f32,
+        interactive: bool,
+        asked: &mut Asked,
+    ) -> f32 {
+        let ctx = ui.ctx().clone();
+        let players: Vec<(i64, String, String)> = self
             .play
             .as_ref()
             .and_then(|s| {
@@ -856,19 +876,26 @@ hub:ToggleVisibility()"#,
                         .filter_map(|c| d.dom.get_by_ref(*c))
                         .filter(|i| i.class == "Player")
                         .map(|i| {
+                            let uid = match i.properties.get(&rbx_dom_weak::ustr("UserId")) {
+                                Some(Variant::Int64(n)) => *n,
+                                Some(Variant::Int32(n)) => *n as i64,
+                                _ => 0,
+                            };
                             let display = match i.properties.get(&rbx_dom_weak::ustr("DisplayName")) {
                                 Some(Variant::String(t)) if !t.is_empty() => t.clone(),
                                 _ => i.name.clone(),
                             };
-                            (display, i.name.clone())
+                            (uid, display, i.name.clone())
                         })
                         .collect(),
                 )
             })
             .unwrap_or_default();
-        let name_f = font(ctx, 18.0, Weight::Medium);
-        let user_f = font(ctx, 14.0, Weight::Regular);
-        for (n, (display, user)) in players.iter().enumerate() {
+        let name_f = font(&ctx, 18.0, Weight::Medium);
+        let user_f = font(&ctx, 14.0, Weight::Regular);
+        let btn_f = font(&ctx, 14.0, Weight::Medium);
+        let mut inspect_uid: Option<i64> = None;
+        for (n, (uid, display, user)) in players.iter().enumerate() {
             let r = Rect::from_min_size(top + Vec2::new(0.0, 80.0 * n as f32), Vec2::new(w, 62.0));
             p.rect_filled(r, CornerRadius::same(RADIUS as u8), SLATE);
             let head = Rect::from_min_size(r.min + Vec2::new(12.0, 12.0), Vec2::splat(36.0));
@@ -877,7 +904,7 @@ hub:ToggleVisibility()"#,
                 head.center(),
                 egui::Align2::CENTER_CENTER,
                 display.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default(),
-                font(ctx, 18.0, Weight::Bold),
+                font(&ctx, 18.0, Weight::Bold),
                 Color32::WHITE,
             );
             p.text(
@@ -894,6 +921,26 @@ hub:ToggleVisibility()"#,
                 user_f.clone(),
                 Color32::from_rgb(162, 162, 162),
             );
+            if *uid != 0 && w >= 240.0 {
+                let btn = Rect::from_min_size(
+                    Pos2::new(r.max.x - 108.0, r.center().y - 16.0),
+                    Vec2::new(96.0, 32.0),
+                );
+                let resp = if interactive {
+                    Some(ui.interact(btn, egui::Id::new(("menu_people_inspect", n)), egui::Sense::click()))
+                } else {
+                    None
+                };
+                let hovered = resp.as_ref().is_some_and(|r| r.hovered());
+                p.rect_filled(btn, CornerRadius::same(6), if hovered { white(0.22) } else { white(0.12) });
+                p.text(btn.center(), egui::Align2::CENTER_CENTER, "Examine", btn_f.clone(), Color32::WHITE);
+                if resp.is_some_and(|r| r.clicked()) {
+                    inspect_uid = Some(*uid);
+                }
+            }
+        }
+        if let Some(uid) = inspect_uid {
+            asked.inspect_user = Some(uid);
         }
         if players.is_empty() {
             p.text(

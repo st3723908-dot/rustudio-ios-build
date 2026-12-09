@@ -1102,10 +1102,10 @@ fn events(
 
     // We feed state to the undoer both before and after handling input
     // so that the undoer creates automatic saves even when there are no events for a while.
-    state.undoer.lock().feed_state(
-        ui.input(|i| i.time),
-        &(cursor_range, text.as_str().to_owned()),
-    );
+    state
+        .undoer
+        .lock()
+        .feed_text_state(ui.input(|i| i.time), cursor_range, text.as_str());
 
     let copy_if_not_password = |ui: &Ui, text: String| {
         if !password {
@@ -1141,6 +1141,10 @@ fn events(
                 if cursor_range.is_empty() {
                     None
                 } else {
+                    state
+                        .undoer
+                        .lock()
+                        .update_latest_cursor(cursor_range, text.as_str());
                     copy_if_not_password(ui, cursor_range.slice_str(text.as_str()).to_owned());
                     Some(CursorMutation::Selection(CCursorRange::one(
                         text.delete_selected(&cursor_range),
@@ -1151,6 +1155,10 @@ fn events(
                 if text_to_insert.is_empty() {
                     None
                 } else {
+                    state
+                        .undoer
+                        .lock()
+                        .update_latest_cursor(cursor_range, text.as_str());
                     let mut ccursor = text.delete_selected(&cursor_range);
                     if multiline {
                         text.insert_text_at(&mut ccursor, text_to_insert, char_limit);
@@ -1165,6 +1173,10 @@ fn events(
             Event::Text(text_to_insert) => {
                 // Newlines are handled by `Key::Enter`.
                 if !text_to_insert.is_empty() && text_to_insert != "\n" && text_to_insert != "\r" {
+                    state
+                        .undoer
+                        .lock()
+                        .update_latest_cursor(cursor_range, text.as_str());
                     let mut ccursor = text.delete_selected(&cursor_range);
 
                     text.insert_text_at(&mut ccursor, text_to_insert, char_limit);
@@ -1180,6 +1192,10 @@ fn events(
                 modifiers,
                 ..
             } if multiline => {
+                state
+                    .undoer
+                    .lock()
+                    .update_latest_cursor(cursor_range, text.as_str());
                 let mut ccursor = text.delete_selected(&cursor_range);
                 if modifiers.shift {
                     // TODO(emilk): support removing indentation over a selection?
@@ -1199,6 +1215,10 @@ fn events(
             }) =>
             {
                 if multiline {
+                    state
+                        .undoer
+                        .lock()
+                        .update_latest_cursor(cursor_range, text.as_str());
                     let mut ccursor = text.delete_selected(&cursor_range);
                     text.insert_text_at(&mut ccursor, "\n", char_limit);
                     // TODO(emilk): if code editor, auto-indent by same leading tabs, + one if the lines end on an opening bracket
@@ -1223,8 +1243,12 @@ fn events(
                     .lock()
                     .redo(&(cursor_range, text.as_str().to_owned()))
                 {
-                    text.replace_with(redo_txt);
-                    Some(CursorMutation::Selection(*redo_ccursor_range))
+                    if redo_txt.as_str() != text.as_str() {
+                        text.replace_with(redo_txt);
+                        Some(CursorMutation::Selection(*redo_ccursor_range))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -1241,8 +1265,12 @@ fn events(
                     .lock()
                     .undo(&(cursor_range, text.as_str().to_owned()))
                 {
-                    text.replace_with(undo_txt);
-                    Some(CursorMutation::Selection(*undo_ccursor_range))
+                    if undo_txt.as_str() != text.as_str() {
+                        text.replace_with(undo_txt);
+                        Some(CursorMutation::Selection(*undo_ccursor_range))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -1253,8 +1281,18 @@ fn events(
                 key,
                 pressed: true,
                 ..
-            } => check_for_mutating_key_press(os, &cursor_range, text, galley, modifiers, *key)
-                .map(CursorMutation::Selection),
+            } => {
+                if matches!(key, Key::Backspace | Key::Delete)
+                    || (modifiers.ctrl && matches!(key, Key::H | Key::K | Key::U | Key::W))
+                {
+                    state
+                        .undoer
+                        .lock()
+                        .update_latest_cursor(cursor_range, text.as_str());
+                }
+                check_for_mutating_key_press(os, &cursor_range, text, galley, modifiers, *key)
+                    .map(CursorMutation::Selection)
+            }
             Event::Ime(ime_event) if owns_ime_events => {
                 /// Both `ImeEvent::Preedit("")` and `ImeEvent::Commit("")`
                 /// might be emitted from different integrations to signify that
@@ -1327,6 +1365,10 @@ fn events(
                         text: preedit_text,
                         active_range_chars,
                     } => {
+                        state
+                            .undoer
+                            .lock()
+                            .update_latest_cursor(cursor_range, text.as_str());
                         let mut ccursor = clear_preedit_text(text, &cursor_range);
 
                         if preedit_text.is_empty() {
@@ -1343,6 +1385,10 @@ fn events(
                         }
                     }
                     ImeEvent::Commit(commit_text) => {
+                        state
+                            .undoer
+                            .lock()
+                            .update_latest_cursor(cursor_range, text.as_str());
                         state.cursor_purpose = TextEditCursorPurpose::Selection;
                         let mut ccursor = clear_preedit_text(text, &cursor_range);
 
@@ -1355,9 +1401,15 @@ fn events(
                     ImeEvent::DeleteSurrounding {
                         before_chars,
                         after_chars,
-                    } => Some(CursorMutation::ImeCompositionCursorRange(
-                        text.delete_surrounding_chars(cursor_range, *before_chars, *after_chars),
-                    )),
+                    } => {
+                        state
+                            .undoer
+                            .lock()
+                            .update_latest_cursor(cursor_range, text.as_str());
+                        Some(CursorMutation::ImeCompositionCursorRange(
+                            text.delete_surrounding_chars(cursor_range, *before_chars, *after_chars),
+                        ))
+                    }
                 }
             }
 
@@ -1392,10 +1444,10 @@ fn events(
 
     state.cursor.set_char_range(Some(cursor_range));
 
-    state.undoer.lock().feed_state(
-        ui.input(|i| i.time),
-        &(cursor_range, text.as_str().to_owned()),
-    );
+    state
+        .undoer
+        .lock()
+        .feed_text_state(ui.input(|i| i.time), cursor_range, text.as_str());
 
     (any_change, cursor_range)
 }

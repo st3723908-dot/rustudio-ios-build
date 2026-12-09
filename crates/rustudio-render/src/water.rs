@@ -58,6 +58,7 @@ impl WaterPass {
         queue: &wgpu::Queue,
         globals: &wgpu::BindGroupLayout,
         textures: &wgpu::BindGroupLayout,
+        probe: Option<&wgpu::BindGroupLayout>,
         hdr: wgpu::TextureFormat,
         samples: u32,
     ) -> Self {
@@ -105,11 +106,19 @@ impl WaterPass {
                 ),
             ],
         });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("water"),
-            bind_group_layouts: &[Some(globals), Some(textures), Some(&bgl)],
-            immediate_size: 0,
-        });
+        let layout = if let Some(probe_bgl) = probe {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("water probe"),
+                bind_group_layouts: &[Some(globals), Some(textures), Some(&bgl), Some(probe_bgl)],
+                immediate_size: 0,
+            })
+        } else {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("water"),
+                bind_group_layouts: &[Some(globals), Some(textures), Some(&bgl)],
+                immediate_size: 0,
+            })
+        };
         let buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("water"),
             size: std::mem::size_of::<WaterRaw>() as u64,

@@ -322,6 +322,8 @@ pub struct SunShadows {
     h_pipe: wgpu::RenderPipeline,
     v_pipe: wgpu::RenderPipeline,
     drawn: [Option<Drawn>; CASCADES],
+    last_tiles: Option<[u32; CASCADES]>,
+    needs_clear: bool,
     frame: u64,
 }
 
@@ -504,7 +506,22 @@ impl SunShadows {
         };
         let h_pipe = pipe("sun shadow blur across", "fs_h", &[Some(&h_layout)]);
         let v_pipe = pipe("sun shadow blur down", "fs_v", &[Some(&pass_layout), Some(&v_layout)]);
-        SunShadows { atlas_view, temp_view, scale, pass_buf, pass_layout, pass_bg, h_bg, v_bg, h_pipe, v_pipe, drawn: [None; CASCADES], frame: 0 }
+        SunShadows {
+            atlas_view,
+            temp_view,
+            scale,
+            pass_buf,
+            pass_layout,
+            pass_bg,
+            h_bg,
+            v_bg,
+            h_pipe,
+            v_pipe,
+            drawn: [None; CASCADES],
+            last_tiles: None,
+            needs_clear: true,
+            frame: 0,
+        }
     }
 
     /// Scaled square tile size in texels for cascade `tile`.
@@ -518,6 +535,12 @@ impl SunShadows {
     /// (`moving`) they also come round in turn: one of them a frame,
     /// cascade 1 every 2nd, 2 every 4th, 3 every 8th.
     pub fn plan(&mut self, cascades: &[Cascade; CASCADES], scene: u64, moving: bool) -> [bool; CASCADES] {
+        let tiles = cascades.map(|c| c.tile);
+        if self.last_tiles != Some(tiles) {
+            self.last_tiles = Some(tiles);
+            self.drawn = [None; CASCADES];
+            self.needs_clear = true;
+        }
         self.frame += 1;
         let f = self.frame;
         std::array::from_fn(|i| {
@@ -546,6 +569,39 @@ impl SunShadows {
     /// Nothing drawn is current any more (the depth map was lost / shadows off).
     pub fn forget(&mut self) {
         self.drawn = [None; CASCADES];
+        self.needs_clear = true;
+    }
+
+    /// Clears the shadow atlas to unshadowed EVSM moments whenever the atlas
+    /// is newly created, was forgotten, or cascade tile dimensions changed.
+    pub fn clear_atlas_if_needed(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if !self.needs_clear {
+            return;
+        }
+        self.needs_clear = false;
+        let far_p = mech::EVSM_POS_EXP.exp() as f64;
+        let far_n = -(-mech::EVSM_NEG_EXP).exp() as f64;
+        drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("sun shadow atlas clear"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.atlas_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: far_p,
+                        g: far_p * far_p,
+                        b: far_n,
+                        a: far_n * far_n,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        }));
     }
 
     /// Record that cascade `i` is being redrawn this frame outside `plan()`.

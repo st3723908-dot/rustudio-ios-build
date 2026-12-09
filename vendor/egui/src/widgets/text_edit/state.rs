@@ -9,7 +9,98 @@ use crate::{
     text_selection::{CCursorRange, TextCursorState},
 };
 
-pub type TextEditUndoer = crate::util::undoer::Undoer<(CCursorRange, String)>;
+/// Undo history for [`crate::TextEdit`].
+///
+/// Compares snapshots by text content only so cursor/selection navigation never
+/// creates phantom cursor-only undo points or clears the redo stack.
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+pub struct TextEditUndoer {
+    inner: crate::util::undoer::Undoer<(CCursorRange, String)>,
+}
+
+impl TextEditUndoer {
+    /// Create a new [`TextEditUndoer`] with the given [`crate::util::undoer::Settings`].
+    pub fn with_settings(settings: crate::util::undoer::Settings) -> Self {
+        Self {
+            inner: crate::util::undoer::Undoer::with_settings(settings),
+        }
+    }
+
+    /// Do we have an undo point whose text differs from `current_state`?
+    pub fn has_undo(&self, current_state: &(CCursorRange, String)) -> bool {
+        self.inner.has_undo_by(current_state.1.as_str(), |s, text| s.1 == text)
+    }
+
+    /// Do we have a redo point available for `current_state`?
+    pub fn has_redo(&self, current_state: &(CCursorRange, String)) -> bool {
+        self.inner.has_redo_by(current_state.1.as_str(), |s, text| s.1 == text)
+    }
+
+    /// Return `true` if the text state is currently changing.
+    pub fn is_in_flux(&self) -> bool {
+        self.inner.is_in_flux()
+    }
+
+    pub fn undo(
+        &mut self,
+        current_state: &(CCursorRange, String),
+    ) -> Option<&(CCursorRange, String)> {
+        self.inner.undo_by(current_state, |a, b| a.1 == b.1)
+    }
+
+    pub fn redo(
+        &mut self,
+        current_state: &(CCursorRange, String),
+    ) -> Option<&(CCursorRange, String)> {
+        self.inner.redo_by(current_state, |a, b| a.1 == b.1)
+    }
+
+    /// Add an undo point if, and only if, the text has changed since the latest undo point.
+    pub fn add_undo(&mut self, current_state: &(CCursorRange, String)) {
+        if let Some(last) = self.inner.latest_undo_mut()
+            && last.1 == current_state.1
+        {
+            last.0 = current_state.0;
+        }
+        self.inner.add_undo_by(current_state, |a, b| a.1 == b.1);
+    }
+
+    /// Feed the current state; creates an undo point once the text stabilizes.
+    pub fn feed_state(&mut self, current_time: f64, current_state: &(CCursorRange, String)) {
+        self.feed_text_state(current_time, current_state.0, current_state.1.as_str());
+    }
+
+    /// Clear all undo and redo history.
+    pub fn clear(&mut self) {
+        self.inner.clear();
+    }
+
+    /// Zero-allocation variant of [`Self::feed_state`] when text has not changed.
+    pub(crate) fn feed_text_state(
+        &mut self,
+        current_time: f64,
+        cursor_range: CCursorRange,
+        text: &str,
+    ) {
+        self.inner.feed_state_with(
+            current_time,
+            text,
+            |s, cur| s.1 == cur,
+            |cur| (cursor_range, cur.to_owned()),
+        );
+    }
+
+    /// Update the stored cursor on the latest undo entry when its text matches `text`
+    /// right before a user edit, so undoing that edit returns the caret to the edit site.
+    pub(crate) fn update_latest_cursor(&mut self, cursor_range: CCursorRange, text: &str) {
+        if let Some(last) = self.inner.latest_undo_mut()
+            && last.1 == text
+        {
+            last.0 = cursor_range;
+        }
+    }
+}
 
 /// The text edit state stored between frames.
 ///
@@ -106,5 +197,57 @@ impl TextEditCursorPurpose {
 
     pub(crate) fn is_ime_composition(&self) -> bool {
         matches!(self, Self::ImeComposition { .. })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_edit_undoer_ignores_cursor_only_changes() {
+        let mut undoer = TextEditUndoer::default();
+        let c0 = CCursorRange::one(CCursor::new(0));
+        let c4 = CCursorRange::one(CCursor::new(4));
+        let c9 = CCursorRange::one(CCursor::new(9));
+
+        undoer.feed_text_state(0.0, c0, "abcd");
+        assert!(!undoer.has_undo(&(c0, "abcd".to_owned())));
+
+        // Moving cursor without editing must not start flux or add an undo point.
+        undoer.feed_text_state(0.5, c4, "abcd");
+        undoer.feed_text_state(3.0, c4, "abcd");
+        assert!(!undoer.is_in_flux());
+        assert!(!undoer.has_undo(&(c4, "abcd".to_owned())));
+
+        // Updating cursor right before edit ensures Undo returns to the edit site.
+        undoer.update_latest_cursor(c4, "abcd");
+        undoer.feed_text_state(3.1, c9, "abcd12345");
+        undoer.feed_text_state(5.0, c9, "abcd12345");
+        assert!(undoer.has_undo(&(c9, "abcd12345".to_owned())));
+
+        // Moving cursor after edit does not create a phantom undo point.
+        undoer.feed_text_state(6.0, c0, "abcd12345");
+        undoer.feed_text_state(8.0, c0, "abcd12345");
+
+        let undone = undoer.undo(&(c0, "abcd12345".to_owned())).cloned().unwrap();
+        assert_eq!(undone.1, "abcd");
+        assert_eq!(undone.0, c4);
+        assert!(undoer.has_redo(&undone));
+
+        // Moving cursor after Undo does not clear redo.
+        undoer.feed_text_state(9.0, c0, "abcd");
+        undoer.feed_text_state(11.0, c0, "abcd");
+        assert!(undoer.has_redo(&(c0, "abcd".to_owned())));
+
+        let redone = undoer.redo(&(c0, "abcd".to_owned())).cloned().unwrap();
+        assert_eq!(redone.1, "abcd12345");
+        assert_eq!(redone.0, c9);
+
+        // New edit via add_undo clears redo.
+        let undone2 = undoer.undo(&redone).cloned().unwrap();
+        assert!(undoer.has_redo(&undone2));
+        undoer.add_undo(&(c4, "abcd!".to_owned()));
+        assert!(!undoer.has_redo(&(c4, "abcd!".to_owned())));
     }
 }

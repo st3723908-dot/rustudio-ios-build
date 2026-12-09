@@ -189,6 +189,9 @@ fn own_mass(d: &Document, r: Ref) -> PMass {
     if let Some(m) = head_mesh_mass(d, r, &class, s, rho) {
         return m;
     }
+    if let Some(pm) = unscaled_mesh_mass(d, r, &class, s, rho) {
+        return PMass { mass: pm.mass, com: pm.com, inertia: Vec3::new(pm.i[0], pm.i[4], pm.i[8]) };
+    }
     let box_i = |m: f32, s: Vec3| {
         Vec3::new(s.y * s.y + s.z * s.z, s.x * s.x + s.z * s.z, s.x * s.x + s.y * s.y) * (m / 12.0)
     };
@@ -230,8 +233,12 @@ pub fn studio_part_mass(d: &Document, r: Ref) -> Option<crate::solver::mass::Par
     }
     let size = part_size(d, r).unwrap_or(Vec3::ONE);
     let rho = phys_props(d, r).density;
-    if head_mesh_mass(d, r, &class, size.max(Vec3::splat(0.05)), rho).is_some() {
+    let clamped = size.max(Vec3::splat(0.05));
+    if head_mesh_mass(d, r, &class, clamped, rho).is_some() {
         return None;
+    }
+    if let Some(pm) = unscaled_mesh_mass(d, r, &class, clamped, rho) {
+        return Some(pm);
     }
     let code = match shape(d, r, &class) {
         Shape::Ball => mass::BALL,
@@ -241,6 +248,77 @@ pub fn studio_part_mass(d: &Document, r: Ref) -> Option<crate::solver::mass::Par
         Shape::CornerWedge => mass::CORNER_WEDGE,
     };
     Some(mass::part(code, size, rho))
+}
+
+/// Authored mesh/union mass properties (`UnscaledVolume`, `UnscaledCofm`,
+/// `UnscaledVolInertiaDiags`, `UnscaledVolInertiaOffDiags`) scaled from
+/// `InitialSize` to current `Size` by `solver::mass::scale`.
+fn unscaled_mesh_mass(
+    d: &Document,
+    r: Ref,
+    class: &str,
+    s: Vec3,
+    rho: f32,
+) -> Option<crate::solver::mass::PartMass> {
+    if class != "MeshPart" && !doc::is_a(class, "PartOperation") {
+        return None;
+    }
+    if !rho.is_finite() || rho <= 0.0 {
+        return None;
+    }
+    let vol = match d.prop(r, "UnscaledVolume") {
+        Some(Variant::Float32(v)) => v,
+        Some(Variant::Float64(v)) => v as f32,
+        _ => return None,
+    };
+    if !vol.is_finite() || vol <= 1e-6 {
+        return None;
+    }
+    let cofm = vec3_of(d.prop(r, "UnscaledCofm")).unwrap_or(Vec3::ZERO);
+    let diag = vec3_of(d.prop(r, "UnscaledVolInertiaDiags"))?;
+    let off = vec3_of(d.prop(r, "UnscaledVolInertiaOffDiags")).unwrap_or(Vec3::ZERO);
+    if !cofm.is_finite() || !diag.is_finite() || !off.is_finite() {
+        return None;
+    }
+    let initial = vec3_of(d.prop(r, "InitialSize"))
+        .or_else(|| vec3_of(d.prop(r, "MeshSize")))
+        .filter(|v| v.is_finite() && v.min_element() > 1e-4)
+        .unwrap_or(s);
+    let scale = s / initial;
+    if !scale.is_finite() || scale.min_element() <= 1e-5 {
+        return None;
+    }
+    let unit_i = [
+        diag.x, off.x, off.y,
+        off.x, diag.y, off.z,
+        off.y, off.z, diag.z,
+    ];
+    let (v, c, i) = crate::solver::mass::scale(vol, [cofm.x, cofm.y, cofm.z], unit_i, [scale.x, scale.y, scale.z]);
+    let mass = rho * v;
+    if !mass.is_finite() || mass <= 1e-6 {
+        return None;
+    }
+    let mut di = [0.0f32; 9];
+    for k in 0..9 {
+        di[k] = rho * i[k];
+        if !di[k].is_finite() {
+            return None;
+        }
+    }
+    // Sylvester's criterion: inertia tensor must be strictly positive-definite.
+    let m1 = di[0];
+    let m2 = di[0] * di[4] - di[1] * di[1];
+    let m3 = di[0] * (di[4] * di[8] - di[5] * di[5])
+        - di[1] * (di[1] * di[8] - di[5] * di[2])
+        + di[2] * (di[1] * di[5] - di[4] * di[2]);
+    if m1 <= 1e-7 || m2 <= 1e-12 || m3 <= 1e-18 {
+        return None;
+    }
+    let com = Vec3::from(c);
+    if !com.is_finite() {
+        return None;
+    }
+    Some(crate::solver::mass::PartMass { mass, com, i: di })
 }
 
 /// A Humanoid character's MeshPart Head: mass, centre and inertia of its
@@ -393,6 +471,102 @@ pub fn root_weight(doc: &Document, r: Ref) -> f32 {
         1.0
     };
     d[2] * d[1] * multiplier
+}
+
+/// A part's claim to be its assembly's root, in Studio's order: Anchored,
+/// then not Massless, then RootPriority, then `root_weight`.
+fn root_claim(doc: &Document, r: Ref) -> ((bool, bool, i32), f32) {
+    let anchored = matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true)));
+    let massless = matches!(doc.prop(r, "Massless"), Some(Variant::Bool(true)));
+    ((anchored, !massless, root_priority(doc, r)), root_weight(doc, r))
+}
+
+fn claim_cmp(a: &((bool, bool, i32), f32), b: &((bool, bool, i32), f32)) -> std::cmp::Ordering {
+    a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1))
+}
+
+/// Each assembly's root (`groups`: the parts of each rigidly joined
+/// assembly) where constraints join assemblies into a mechanism (`links`:
+/// the two parts holding each constraint's attachments). Roblox roots a
+/// mechanism at the part with the strongest claim (`root_claim`) among all
+/// its parts; every other assembly's root is the part through which the
+/// mechanism reaches it from there, the part holding the constraint's
+/// attachment, whatever that part's own claim. A car's wheel (a massless
+/// 0.5×0.9×0.9 hub welded to a 3×3×3 collision box, hung from the chassis
+/// by a CylindricalConstraint and a SpringConstraint on the hub) is rooted
+/// at its hub, though the box alone would root it; the same wheel on a
+/// lighter base roots at its box and the base at the part holding the
+/// attachment [verified: matches Roblox, `AssemblyRootPart` read by a
+/// server script for Cylindrical, Hinge, Spring, Rope and BallSocket constraints,
+/// with the base anchored or not; an AlignPosition joins nothing]. An
+/// anchored end roots the mechanism from outside it. Where several
+/// constraints reach one assembly, the strongest-claimed link joins it
+/// first (a maximum spanning tree grown from the root: an estimate of
+/// Roblox's spanning tree, not checked against it).
+pub fn mechanism_roots(doc: &Document, groups: &[Vec<Ref>], links: &[(Ref, Ref)]) -> Vec<Ref> {
+    let mut group_of: HashMap<Ref, usize> = HashMap::default();
+    for (gi, g) in groups.iter().enumerate() {
+        for r in g {
+            group_of.insert(*r, gi);
+        }
+    }
+    let best = |parts: &mut dyn Iterator<Item = Ref>| parts.max_by(|a, b| claim_cmp(&root_claim(doc, *a), &root_claim(doc, *b)));
+    let mut roots: Vec<Option<Ref>> = groups.iter().map(|g| best(&mut g.iter().copied())).collect();
+    // Each link from both ends: (from group or None for an anchored or
+    // unsimulated part, the far group, the part it enters by).
+    let mut adj: Vec<Vec<(usize, Ref, Ref)>> = vec![Vec::new(); groups.len()];
+    let mut entries: Vec<(Ref, usize)> = Vec::new();
+    for &(a, b) in links {
+        match (group_of.get(&a).copied(), group_of.get(&b).copied()) {
+            (Some(ga), Some(gb)) if ga != gb => {
+                adj[ga].push((gb, a, b));
+                adj[gb].push((ga, b, a));
+            }
+            (Some(ga), None) if root_claim(doc, b).0 .0 => entries.push((a, ga)),
+            (None, Some(gb)) if root_claim(doc, a).0 .0 => entries.push((b, gb)),
+            _ => {}
+        }
+    }
+    let mut seen = vec![false; groups.len()];
+    for start in 0..groups.len() {
+        if seen[start] || (adj[start].is_empty() && !entries.iter().any(|e| e.1 == start)) {
+            continue;
+        }
+        // The mechanism: every group the links reach from `start`.
+        let mut members = vec![start];
+        seen[start] = true;
+        let mut i = 0;
+        while i < members.len() {
+            for &(g, _, _) in &adj[members[i]] {
+                if !seen[g] {
+                    seen[g] = true;
+                    members.push(g);
+                }
+            }
+            i += 1;
+        }
+        // Grown from its anchored ends if it has any, else from the part
+        // with the strongest claim.
+        let mut placed: HashSet<usize> = HashSet::default();
+        let mut frontier: Vec<(usize, Ref)> = entries.iter().filter(|e| members.contains(&e.1)).map(|e| (e.1, e.0)).collect();
+        if frontier.is_empty() {
+            let top = members.iter().copied().filter_map(|g| roots[g].map(|r| (g, r))).max_by(|a, b| claim_cmp(&root_claim(doc, a.1), &root_claim(doc, b.1)));
+            frontier.extend(top);
+        }
+        while let Some(k) = (0..frontier.len()).max_by(|&x, &y| claim_cmp(&root_claim(doc, frontier[x].1), &root_claim(doc, frontier[y].1))) {
+            let (g, entry) = frontier.swap_remove(k);
+            if !placed.insert(g) {
+                continue;
+            }
+            roots[g] = Some(entry);
+            for &(far, _, by) in &adj[g] {
+                if !placed.contains(&far) {
+                    frontier.push((far, by));
+                }
+            }
+        }
+    }
+    roots.into_iter().zip(groups).map(|(r, g)| r.unwrap_or(g[0])).collect()
 }
 
 /// Lightweight pose + size read for `follow_client`: avoids `part_sig`'s
@@ -1602,6 +1776,9 @@ pub struct Physics {
     terrain_empty_chunks: HashSet<[i32; 3]>,
     /// Hash signature of `Terrain.SmoothGrid` bytes + `use2022` last decoded.
     terrain_grid_sig: Option<(usize, u64)>,
+    /// The shared grid `voxels` copies (`rustudio_core::terrain_store`) and
+    /// the revision the copy is at, when the SmoothGrid stands for one.
+    terrain_shared: Option<(std::sync::Arc<rustudio_core::terrain_store::Shared>, u64)>,
     /// Optional world-space focus point (camera / player spawn) for pre-streaming
     /// nearby terrain colliders.
     terrain_focus: Option<Vec3>,
@@ -1656,6 +1833,20 @@ pub struct Physics {
     env_hurried: bool,
     /// 60 Hz frames since the environment last stepped a tick.
     env_starved: u32,
+    /// Tracked ControllerManager / ControllerPartSensor / BuoyancySensor / TrussPart / VehicleSeat refs.
+    controller_refs: HashSet<Ref>,
+    sensor_refs: HashSet<Ref>,
+    truss_parts: HashSet<Ref>,
+    vehicle_seats: HashSet<Ref>,
+    /// Per-frame `VehicleSeat` drive targets `(target_ang_vel, max_torque)` for `Rotate` hinges.
+    vehicle_drives: HashMap<Ref, (f32, f32)>,
+    /// Per-frame `VehicleSeat` chassis yaw steering targets `(chassis_body, up_axis, target_yaw_rad_s, max_accel, wheel_bodies)`.
+    vehicle_yaw: Vec<(rp::RigidBodyHandle, Vec3, f32, f32, Vec<rp::RigidBodyHandle>)>,
+    /// Per-frame snapshotted ControllerManagers and Sensors (read on main thread
+    /// in `prepare_frame`, stepped on main or worker thread in `advance_world`).
+    controllers: Vec<crate::controller::ManagerCfg>,
+    sensors: Vec<crate::controller::SensorCfg>,
+    sensor_results: HashMap<Ref, crate::controller::SensorRuntime>,
 }
 
 /// Default maximum resident terrain collider chunks in Play mode.
@@ -1704,6 +1895,8 @@ const ENV_STARVE_MAX: u32 = 15;
 /// frames unforced).
 fn throttle_exempt_bodies(
     hums: &hum_body::Hums,
+    controllers: &[crate::controller::ManagerCfg],
+    link: &client_link::Link,
     parts: &rustc_hash::FxHashMap<Ref, PartBody>,
     asms: &HashMap<u32, Assembly>,
     joints: &crate::solver::joints::JointList,
@@ -1719,6 +1912,7 @@ fn throttle_exempt_bodies(
             };
             std::iter::once(hb.body).chain(seat)
         })
+        .chain(controller_assemblies(controllers, hums, link, parts, asms))
         .collect();
     if out.is_empty() {
         return out;
@@ -1741,6 +1935,24 @@ fn throttle_exempt_bodies(
         }
     }
     out
+}
+
+fn controller_assemblies<'a>(
+    controllers: &'a [crate::controller::ManagerCfg],
+    hums: &'a hum_body::Hums,
+    link: &'a client_link::Link,
+    parts: &'a rustc_hash::FxHashMap<Ref, PartBody>,
+    asms: &'a HashMap<u32, Assembly>,
+) -> impl Iterator<Item = rp::RigidBodyHandle> + 'a {
+    controllers.iter().filter_map(move |m| {
+        if let Some(pb) = parts.get(&m.root_part) {
+            pb.asm.and_then(|id| asms.get(&id)).map(|a| a.body)
+        } else {
+            link.body_of(m.root_part).or_else(|| {
+                hums.of_part.get(&m.root_part).and_then(|model| hums.by_model.get(model)).map(|h| h.body)
+            })
+        }
+    })
 }
 
 /// RUSTUDIO_PHYSICS_HURRY=0: a publication waits for the whole world's batch (A/B).
@@ -1901,6 +2113,7 @@ impl Physics {
             terrain_chunks: HashMap::default(),
             terrain_empty_chunks: HashSet::default(),
             terrain_grid_sig: None,
+            terrain_shared: None,
             terrain_focus: None,
             terrain_stream_tick: 0,
             terrain_max_chunks: DEFAULT_TERRAIN_MAX_CHUNKS,
@@ -1926,6 +2139,15 @@ impl Physics {
             env_owed: 0,
             env_hurried: false,
             env_starved: 0,
+            controller_refs: Default::default(),
+            sensor_refs: Default::default(),
+            truss_parts: Default::default(),
+            vehicle_seats: Default::default(),
+            vehicle_drives: Default::default(),
+            vehicle_yaw: Vec::new(),
+            controllers: Default::default(),
+            sensors: Default::default(),
+            sensor_results: Default::default(),
         };
         p.skip = skip;
         // Start reading the journal from here.
@@ -2038,7 +2260,7 @@ impl Physics {
         let Some(focus_only) = self.stream_pause else { return };
         let Some(sv) = self.studio.as_mut() else { return };
         sv.paused = if focus_only {
-            throttle_exempt_bodies(&self.hums, &self.parts, &self.asms, &sv.joints, &self.world.bodies)
+            throttle_exempt_bodies(&self.hums, &self.controllers, &self.link, &self.parts, &self.asms, &sv.joints, &self.world.bodies)
         } else {
             self.world.bodies.iter().filter(|(_, b)| b.is_dynamic()).map(|(h, _)| h).collect()
         };
@@ -2058,33 +2280,50 @@ impl Physics {
     }
 
     /// The moving assemblies holding an owned part: (root part, linear
-    /// velocity, angular velocity). The root is Studio's: Anchored >
-    /// non-Massless > RootPriority > `root_weight`. A server moves a
-    /// remotely owned assembly by its root's states only, so another
-    /// part's state (a car's chassis, where its seat is the root) moves
-    /// nothing [verified: matches Roblox, which interpolates assembly
-    /// roots; on a networked session, a test place's
-    /// three VehicleSeat cars: their server positions stayed at the start
-    /// while the chassis' states were sent, and followed the driver once
-    /// the seat's were].
+    /// velocity, angular velocity). The root is Studio's within the
+    /// assembly's mechanism (`mechanism_roots`). A server moves a remotely
+    /// owned assembly by its root's states only, so another part's state (a
+    /// car's chassis, where its seat is the root) moves nothing [verified:
+    /// matches Roblox, which interpolates assembly roots; on a networked
+    /// session, a test place's three VehicleSeat cars: their server
+    /// positions stayed at the start while the chassis' states were sent,
+    /// and followed the driver once the seat's were]. A car whose wheels
+    /// hang from its chassis by constraints is rooted at each wheel's hub:
+    /// the states sent for the wheels' collision boxes moved nothing, the
+    /// server's wheels stayed where the drive began while the chassis drove
+    /// off, and when the driver got out the server's constraints pulled the
+    /// two back together, flinging the car [verified: a networked session,
+    /// the server's wheel `AssemblyRootPart` and positions logged].
     pub fn owned_assemblies(&self, doc: &Document) -> Vec<(Ref, Vec3, Vec3)> {
-        let root_key = |r: Ref| {
-            let anchored = matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true)));
-            let massless = matches!(doc.prop(r, "Massless"), Some(Variant::Bool(true)));
-            let prio = root_priority(doc, r);
-            ((anchored, !massless, prio), root_weight(doc, r))
-        };
-        self.asms
-            .values()
-            .filter(|a| a.parts.iter().any(|r| self.simulates(r)))
-            .filter_map(|a| {
+        let asms: Vec<&Assembly> = self.asms.values().filter(|a| a.parts.iter().any(|r| self.simulates(r))).collect();
+        if asms.is_empty() {
+            return Vec::new();
+        }
+        let groups: Vec<Vec<Ref>> = asms.iter().map(|a| a.parts.clone()).collect();
+        let roots = mechanism_roots(doc, &groups, &self.mechanism_links(doc));
+        asms.iter()
+            .zip(roots)
+            .filter_map(|(a, root)| {
                 let b = self.world.bodies.get(a.body).filter(|b| b.is_dynamic())?;
-                let root = a.parts.iter().copied().max_by(|x, y| {
-                    let (kx, vx) = root_key(*x);
-                    let (ky, vy) = root_key(*y);
-                    kx.cmp(&ky).then_with(|| vx.total_cmp(&vy))
-                })?;
                 Some((root, gv(b.linvel()), gv(b.angvel())))
+            })
+            .collect()
+    }
+
+    /// The parts each mechanism constraint joins (`mechanism_roots`): its two
+    /// attachments' parts. NoCollisionConstraint and LineForce join nothing.
+    fn mechanism_links(&self, doc: &Document) -> Vec<(Ref, Ref)> {
+        self.joint_cons
+            .iter()
+            .chain(self.ropes.iter())
+            .filter(|c| doc.class_of(**c).is_some_and(|k| k != "NoCollisionConstraint" && k != "LineForce"))
+            .filter(|c| !matches!(doc.prop(**c, "Enabled"), Some(Variant::Bool(false))))
+            .filter_map(|&c| {
+                let part = |n: &str| match doc.prop(c, n) {
+                    Some(Variant::Ref(a)) if !a.is_none() => attachment_part(doc, a),
+                    _ => None,
+                };
+                Some((part("Attachment0")?, part("Attachment1")?))
             })
             .collect()
     }
@@ -2192,6 +2431,7 @@ impl Physics {
             terrain_chunks: HashMap::default(),
             terrain_empty_chunks: HashSet::default(),
             terrain_grid_sig: None,
+            terrain_shared: None,
             terrain_focus: None,
             terrain_stream_tick: 0,
             terrain_max_chunks: DEFAULT_TERRAIN_MAX_CHUNKS,
@@ -2218,6 +2458,15 @@ impl Physics {
             env_owed: 0,
             env_hurried: false,
             env_starved: 0,
+            controller_refs: Default::default(),
+            sensor_refs: Default::default(),
+            truss_parts: Default::default(),
+            vehicle_seats: Default::default(),
+            vehicle_drives: Default::default(),
+            vehicle_yaw: Vec::new(),
+            controllers: Default::default(),
+            sensors: Default::default(),
+            sensor_results: Default::default(),
         };
         let _ = p.journal.take_main(doc);
         let _ = p.journal.take_joints(doc);
@@ -2342,8 +2591,18 @@ impl Physics {
         self.terrain_chunks.clear();
         self.terrain_empty_chunks.clear();
         self.terrain_grid_sig = None;
+        self.terrain_shared = None;
         self.terrain_tris = 0;
         self.terrain = None;
+        self.controller_refs.clear();
+        self.sensor_refs.clear();
+        self.truss_parts.clear();
+        self.vehicle_seats.clear();
+        self.vehicle_drives.clear();
+        self.vehicle_yaw.clear();
+        self.controllers.clear();
+        self.sensors.clear();
+        self.sensor_results.clear();
         // The world is new: characters' bodies are built again by their owner.
         self.hums.new_world();
         let Some(ws) = self.root_of(doc) else {
@@ -2358,6 +2617,14 @@ impl Physics {
                 self.ropes.insert(r);
             } else if joints::is_joint_constraint(&i.class) {
                 self.joint_cons.insert(r);
+            } else if i.class == "ControllerManager" {
+                self.controller_refs.insert(r);
+            } else if matches!(i.class.as_str(), "ControllerPartSensor" | "BuoyancySensor") {
+                self.sensor_refs.insert(r);
+            } else if i.class == "TrussPart" {
+                self.truss_parts.insert(r);
+            } else if i.class == "VehicleSeat" {
+                self.vehicle_seats.insert(r);
             }
             if is_rigid_joint(&i.class) {
                 self.read_joint(doc, ws, r);
@@ -3459,6 +3726,14 @@ impl Physics {
             self.ropes.insert(r);
         } else if class.is_some_and(|c| joints::is_joint_constraint(&c)) {
             self.joint_cons.insert(r);
+        } else if class.is_some_and(|c| c == "ControllerManager") {
+            self.controller_refs.insert(r);
+        } else if class.is_some_and(|c| matches!(c.as_str(), "ControllerPartSensor" | "BuoyancySensor")) {
+            self.sensor_refs.insert(r);
+        } else if class.is_some_and(|c| c == "TrussPart") {
+            self.truss_parts.insert(r);
+        } else if class.is_some_and(|c| c == "VehicleSeat") {
+            self.vehicle_seats.insert(r);
         }
         if self.movers.contains_key(&r) || class.is_some_and(|c| is_mover_class(&c)) {
             movers.insert(r);
@@ -3540,12 +3815,58 @@ impl Physics {
             self.sync_terrain_colliders();
             return;
         }
-        let voxels = {
-            let _dec = rustudio_core::bench::scope("pt_decode");
-            terrain
-                .and_then(|_| terrain::Voxels::from_dom(&doc.dom))
-                .and_then(|result| result.map_err(|e| eprintln!("physics: terrain not loaded: {e}")).ok())
+        // A shared grid's stand-in (rustudio_core::terrain_store): the copy
+        // here takes only the chunks that changed since it last looked, and
+        // only their colliders are built again.
+        let shared = terrain
+            .and_then(|_| terrain::Voxels::smooth_grid_bytes(&doc.dom))
+            .and_then(Result::ok)
+            .and_then(rustudio_core::terrain_store::resolve)
+            .and_then(Result::ok);
+        let followed = match (&shared, self.terrain_shared.as_mut(), self.voxels.as_mut()) {
+            (Some(shared), Some((held, synced)), Some(voxels)) if terrain == self.terrain && held.id() == shared.id() => {
+                let _s = rustudio_core::bench::scope("pt_chunks");
+                Some(shared.update(voxels, synced))
+            }
+            _ => None,
         };
+        match followed {
+            Some(rustudio_core::terrain_store::Update::Whole) => {
+                // (too far behind to list the changes: everything is built
+                // again below)
+                self.voxels = None;
+            }
+            Some(update) => {
+                if let rustudio_core::terrain_store::Update::Chunks(changes) = update {
+                    self.drop_terrain_chunks(&changes.solid);
+                    self.terrain_bounds = self
+                        .voxels
+                        .as_ref()
+                        .and_then(|v| v.chunk_world_bounds())
+                        .map(|(lo, hi)| (Vec3::from(lo), Vec3::from(hi)));
+                }
+                self.terrain_grid_sig = grid_sig;
+                self.sync_terrain_colliders();
+                return;
+            }
+            None => {}
+        }
+        let (voxels, synced) = {
+            let _dec = rustudio_core::bench::scope("pt_decode");
+            match &shared {
+                Some(shared) => {
+                    let (voxels, rev) = shared.snapshot();
+                    (Some(voxels), Some(rev))
+                }
+                None => (
+                    terrain
+                        .and_then(|_| terrain::Voxels::from_dom(&doc.dom))
+                        .and_then(|result| result.map_err(|e| eprintln!("physics: terrain not loaded: {e}")).ok()),
+                    None,
+                ),
+            }
+        };
+        self.terrain_shared = shared.zip(synced);
         // Incremental path when editing the same Terrain instance: diff only the
         // changed solid chunks so edits never discard or remesh the whole map.
         if terrain == self.terrain {
@@ -3565,27 +3886,7 @@ impl Physics {
                         self.sync_terrain_colliders();
                         return;
                     }
-                    if let Some(sv) = self.studio.as_mut() {
-                        let chunk_studs = terrain::VOXEL * 32.0;
-                        let mut lo = Vec3::splat(f32::MAX);
-                        let mut hi = Vec3::splat(f32::MIN);
-                        for k in &dirty_solid {
-                            let c_lo = Vec3::new(k[0] as f32, k[1] as f32, k[2] as f32) * chunk_studs;
-                            lo = lo.min(c_lo);
-                            hi = hi.max(c_lo + Vec3::splat(chunk_studs));
-                        }
-                        if lo.x <= hi.x {
-                            sv.region_changed(lo, hi);
-                        }
-                    }
-                    for k in &dirty_solid {
-                        self.terrain_empty_chunks.remove(k);
-                        if let Some(chunk) = self.terrain_chunks.remove(k) {
-                            self.terrain_tris = self.terrain_tris.saturating_sub(chunk.tris);
-                            self.by_collider.remove(&chunk.handle);
-                            self.world.remove_collider(chunk.handle);
-                        }
-                    }
+                    self.drop_terrain_chunks(&dirty_solid);
                     self.voxels = voxels;
                     self.terrain_grid_sig = grid_sig;
                     self.terrain_bounds = new_bounds;
@@ -3618,6 +3919,32 @@ impl Physics {
             .map(|(lo, hi)| (Vec3::from(lo), Vec3::from(hi)));
         self.voxels = Some(voxels);
         self.sync_terrain_colliders();
+    }
+
+    /// Drops the colliders of terrain chunks whose solid surface changed
+    /// (built again on demand), waking what rests in them.
+    fn drop_terrain_chunks(&mut self, dirty_solid: &[[i32; 3]]) {
+        if let Some(sv) = self.studio.as_mut() {
+            let chunk_studs = terrain::VOXEL * 32.0;
+            let mut lo = Vec3::splat(f32::MAX);
+            let mut hi = Vec3::splat(f32::MIN);
+            for k in dirty_solid {
+                let c_lo = Vec3::new(k[0] as f32, k[1] as f32, k[2] as f32) * chunk_studs;
+                lo = lo.min(c_lo);
+                hi = hi.max(c_lo + Vec3::splat(chunk_studs));
+            }
+            if lo.x <= hi.x {
+                sv.region_changed(lo, hi);
+            }
+        }
+        for k in dirty_solid {
+            self.terrain_empty_chunks.remove(k);
+            if let Some(chunk) = self.terrain_chunks.remove(k) {
+                self.terrain_tris = self.terrain_tris.saturating_sub(chunk.tris);
+                self.by_collider.remove(&chunk.handle);
+                self.world.remove_collider(chunk.handle);
+            }
+        }
     }
 
     /// Streams fixed terrain triangle-mesh colliders on demand for the 32^3
@@ -5305,6 +5632,7 @@ impl Physics {
         // and 2.
         let due = h * 1e-3;
         let stepped = self.accum > due;
+        self.snapshot_controllers_and_sensors(doc);
         self.hums.frame_start = true;
         PhysicsFrame { doc_id: doc.id, journal_pos: doc.journal_end(), h, max_steps, due, stepped, owed, adaptive: self.realtime }
     }
@@ -5509,7 +5837,7 @@ impl Physics {
         // lost: `catch_up_environment` steps them while no frame is waiting.
         let can_hurry = studio && frame.adaptive && doc.is_none() && hurry_enabled();
         if let Some(sv) = self.studio.as_mut().filter(|sv| sv.throttled && sv.throttle_exempt.is_empty()) {
-            sv.throttle_exempt = throttle_exempt_bodies(&self.hums, &self.parts, &self.asms, &sv.joints, &self.world.bodies);
+            sv.throttle_exempt = throttle_exempt_bodies(&self.hums, &self.controllers, &self.link, &self.parts, &self.asms, &sv.joints, &self.world.bodies);
         }
         let mut hurried_frames = 0u64;
         // The environmental throttle decides per 60 Hz frame (a group of
@@ -5547,7 +5875,7 @@ impl Physics {
                     hurried_frames += 1;
                 }
                 if sv.throttled && (sv.ticks % 4 == 0 || !was_throttled) {
-                    sv.throttle_exempt = throttle_exempt_bodies(&self.hums, &self.parts, &self.asms, &sv.joints, &self.world.bodies);
+                    sv.throttle_exempt = throttle_exempt_bodies(&self.hums, &self.controllers, &self.link, &self.parts, &self.asms, &sv.joints, &self.world.bodies);
                 }
                 if self.env_hurried {
                     self.env_owed += 1;
@@ -5571,8 +5899,10 @@ impl Physics {
                 let _hum = rustudio_core::bench::scope("ph_humanoid_forces");
                 self.humanoid_forces(h);
             }
+            self.controller_forces(h);
             self.link_forces(h);
             self.apply_buoyancy(h);
+            self.apply_vehicle_steering(h);
             let wsc = rustudio_core::bench::scope("ph_world_step");
             self.world_step();
             drop(wsc);
@@ -5599,6 +5929,9 @@ impl Physics {
             if let Some(doc) = doc.filter(|_| tick_dump_on()) {
                 self.dump_tick(doc);
             }
+        }
+        if self.controllers.is_empty() && !self.sensors.is_empty() {
+            self.update_sensors();
         }
         rustudio_core::bench::add("count: ph_ticks", (self.steps - ticks_before) as f64, 1);
         if studio {
@@ -5631,7 +5964,7 @@ impl Physics {
         let Some(sv) = self.studio.as_mut() else { return };
         let saved = std::mem::take(&mut sv.throttle_exempt);
         let was_throttled = std::mem::replace(&mut sv.throttled, false);
-        sv.throttle_exempt = throttle_exempt_bodies(&self.hums, &self.parts, &self.asms, &sv.joints, &self.world.bodies);
+        sv.throttle_exempt = throttle_exempt_bodies(&self.hums, &self.controllers, &self.link, &self.parts, &self.asms, &sv.joints, &self.world.bodies);
         sv.throttle_exempt.extend(self.link.proxy_bodies());
         let mut ticks = 0u64;
         let mut catchup_ms = 0.0f32;
@@ -5655,6 +5988,7 @@ impl Physics {
                 self.apply_springs(doc, h);
             }
             self.apply_buoyancy(h);
+            self.apply_vehicle_steering(h);
             let wsc = rustudio_core::bench::scope("ph_world_step");
             self.world_step();
             drop(wsc);
@@ -5945,6 +6279,12 @@ impl Physics {
 
     /// FindLadder's contact normal is retained for the climbing velocity basis.
     pub fn ladder_normal_scaled(&self, doc: &Document, root: Vec3, dir: Vec3, height: f32, reach: f32, own: &std::collections::HashSet<Ref>) -> Option<Vec3> {
+        self.ladder_hit_scaled(doc, root, dir, height, reach, own).map(|(_, _, n)| n)
+    }
+
+    /// Ladder scan returning `(hit_part, hit_point, hit_normal)` for both the
+    /// legacy Humanoid ladder sensor and `ControllerPartSensor` (`SensorMode.Ladder`).
+    pub fn ladder_hit_scaled(&self, doc: &Document, root: Vec3, dir: Vec3, height: f32, reach: f32, own: &std::collections::HashSet<Ref>) -> Option<(Ref, Vec3, Vec3)> {
         if height <= mech::CLIMB_BOTTOM_MARGIN || reach <= 0.0 { return None; }
         let max_drop = height - mech::CLIMB_BOTTOM_MARGIN;
         let by_collider = &self.by_collider;
@@ -5983,17 +6323,28 @@ impl Physics {
         let limit = height / mech::CLIMB_SCAN_DIVISOR * mech::CLIMB_GAP_FACTOR;
         let mut first = None;
         let mut normal = -dir.normalize_or_zero();
+        let mut hit_part: Option<Ref> = None;
+        let mut hit_point = root;
         let mut gap = None;
         let mut gap_size = 0.0;
         let mut second = false;
         let samples = (max_drop / step) as usize + mech::CLIMB_SCAN_EXTRA_SAMPLES;
         for sample in 1..samples {
             let y = sample as f32 * step;
-            let ray = rp::Ray::new(rv(root + Vec3::Y * (y - drop)), rv(look));
+            let orig = root + Vec3::Y * (y - drop);
+            let ray = rp::Ray::new(rv(orig), rv(look));
             let contact = qp.cast_ray_and_get_normal(&ray, reach * 2.0 * mech::CLIMB_QUERY_DEPTH_FACTOR, true);
             let hit = contact.and_then(|(h, _)| self.by_collider.get(&h).copied());
-            if let Some((_, h)) = contact { normal = gv(h.normal); }
-            if hit.is_some_and(|r| doc.class_of(r).is_some_and(|c| c == "TrussPart")) { return Some(normal); }
+            if let Some((_, h)) = contact {
+                normal = gv(h.normal);
+                if let Some(pr) = hit {
+                    hit_part = Some(pr);
+                    hit_point = orig + look * h.time_of_impact;
+                }
+            }
+            if let Some(pr) = hit.filter(|r| doc.class_of(*r).is_some_and(|c| c == "TrussPart")) {
+                return Some((pr, hit_point, normal));
+            }
             if hit.is_some() {
                 if first.is_none() { first = Some(y); }
                 if gap.is_some() { second = true; }
@@ -6003,7 +6354,8 @@ impl Physics {
             }
         }
         first.filter(|f| *f < limit && gap_size > 0.0 && gap_size < limit
-            && (second || *f > limit / mech::CLIMB_SINGLE_RUNG_DIVISOR)).map(|_| normal)
+            && (second || *f > limit / mech::CLIMB_SINGLE_RUNG_DIVISOR))
+            .and_then(|_| hit_part.map(|pr| (pr, hit_point, normal)))
     }
 
 }
@@ -6206,10 +6558,490 @@ impl Physics {
                 }
             }
         }
+        st.sensors = self
+            .sensor_results
+            .iter()
+            .map(|(r, s)| (*r, s.to_live()))
+            .collect();
         if self.root.is_some() {
             live::overlay_spins(doc_id, st.spin);
         } else {
             live::publish(doc_id, st);
+        }
+    }
+
+    /// Snapshots all live `ControllerManager`, `ControllerPartSensor`, and
+    /// `BuoyancySensor` instances from `doc` so `advance_world` can run without
+    /// `&Document` (including on the async physics worker thread).
+    fn snapshot_controllers_and_sensors(&mut self, doc: &mut Document) {
+        self.controllers.clear();
+        self.sensors.clear();
+        if self.controller_refs.is_empty() && self.sensor_refs.is_empty() {
+            self.sensor_results.clear();
+            return;
+        }
+        let Some(ws) = self.root_of(doc) else {
+            self.sensor_results.clear();
+            return;
+        };
+        self.controller_refs.retain(|r| {
+            doc.exists(*r)
+                && doc.is_ancestor(ws, *r)
+                && doc.class_of(*r).as_deref() == Some("ControllerManager")
+        });
+        self.sensor_refs.retain(|r| {
+            doc.exists(*r)
+                && doc.is_ancestor(ws, *r)
+                && doc.class_of(*r).is_some_and(|c| {
+                    matches!(c.as_str(), "ControllerPartSensor" | "BuoyancySensor")
+                })
+        });
+        self.truss_parts
+            .retain(|r| doc.exists(*r) && doc.is_ancestor(ws, *r));
+
+        let air_impulses: HashMap<Ref, Vec3> = {
+            let mut m: HashMap<Ref, Vec3> = HashMap::default();
+            for (c, imp) in live::take_air_impulses(doc.id) {
+                *m.entry(c).or_default() += imp;
+            }
+            m
+        };
+
+        let sensor_host = |doc: &Document, s: Ref| -> Option<Ref> {
+            let p = doc.dom.get_by_ref(s)?.parent();
+            if doc.class_of(p).is_some_and(|c| doc::is_a(&c, "BasePart")) {
+                return Some(p);
+            }
+            if doc.class_of(p).as_deref() == Some("ControllerManager") {
+                return ref_prop(doc, p, "RootPart")
+                    .filter(|rp| doc.class_of(*rp).is_some_and(|c| doc::is_a(&c, "BasePart")));
+            }
+            None
+        };
+
+        let exclude_for = |physics: &Physics, doc: &Document, host: Ref| -> Vec<Ref> {
+            if let Some(&model) = physics.hums.of_part.get(&host) {
+                if let Some(hb) = physics.hums.by_model.get(&model) {
+                    return hb.parts.iter().map(|p| p.part).collect();
+                }
+            }
+            if let Some(asm_id) = physics.parts.get(&host).and_then(|pb| pb.asm) {
+                if let Some(a) = physics.asms.get(&asm_id) {
+                    return a.parts.clone();
+                }
+            }
+            let mut cur = doc.dom.get_by_ref(host).map(|i| i.parent());
+            while let Some(p) = cur.filter(|p| p.is_some() && *p != ws) {
+                if doc.class_of(p).as_deref() == Some("Model")
+                    && doc.dom.get_by_ref(p).is_some_and(|m| {
+                        m.children()
+                            .iter()
+                            .any(|c| doc.class_of(*c).as_deref() == Some("Humanoid"))
+                    })
+                {
+                    return doc
+                        .dom
+                        .descendants_of(p)
+                        .filter(|i| doc::is_a(&i.class, "BasePart"))
+                        .map(|i| i.referent())
+                        .collect();
+                }
+                cur = doc.dom.get_by_ref(p).map(|i| i.parent());
+            }
+            vec![host]
+        };
+
+        let mut clear_impulse: Vec<Ref> = Vec::new();
+        let mut sensor_up: HashMap<Ref, Vec3> = HashMap::default();
+        for &cm in &self.controller_refs {
+            let Some(root_part) = ref_prop(doc, cm, "RootPart") else { continue };
+            if !doc.exists(root_part) || !doc.is_ancestor(ws, root_part) {
+                continue;
+            }
+            let Some(active) = ref_prop(doc, cm, "ActiveController") else { continue };
+            if !doc.exists(active) || doc.dom.get_by_ref(active).map(|i| i.parent()) != Some(cm) {
+                continue;
+            }
+            let up = vec3_of(doc.prop(cm, "UpDirection"))
+                .and_then(|v| v.try_normalize())
+                .unwrap_or(Vec3::Y);
+            let ground_sensor = ref_prop(doc, cm, "GroundSensor").filter(|r| doc.exists(*r));
+            let climb_sensor = ref_prop(doc, cm, "ClimbSensor").filter(|r| doc.exists(*r));
+            if let Some(gs) = ground_sensor {
+                sensor_up.insert(gs, up);
+            }
+            if let Some(cs) = climb_sensor {
+                sensor_up.insert(cs, up);
+            }
+            let class = doc.class_of(active).map(|c| c.to_string()).unwrap_or_default();
+            let kind = match class.as_str() {
+                "GroundController" => crate::controller::ActiveKind::Ground(crate::controller::GroundCfg {
+                    ground_offset: num(doc, active, "GroundOffset", 2.0),
+                    acceleration_time: num(doc, active, "AccelerationTime", 0.0).max(0.0),
+                    deceleration_time: num(doc, active, "DecelerationTime", 0.0).max(0.0),
+                    balance_max_torque: num(doc, active, "BalanceMaxTorque", 10_000.0).max(0.0),
+                    balance_speed: num(doc, active, "BalanceSpeed", 100.0).max(0.0),
+                    friction: num(doc, active, "Friction", 2.0).max(0.0),
+                    friction_weight: num(doc, active, "FrictionWeight", 1.0).max(0.0),
+                    move_speed_factor: num(doc, active, "MoveSpeedFactor", 1.0),
+                    turn_speed_factor: num(doc, active, "TurnSpeedFactor", 1.0),
+                    stand_force: num(doc, active, "StandForce", 10_000.0).max(0.0),
+                    stand_speed: num(doc, active, "StandSpeed", 100.0).max(0.0),
+                    rigidity_enabled: bool_prop(doc, active, "RigidityEnabled", false),
+                    balance_rigidity_enabled: bool_prop(doc, active, "BalanceRigidityEnabled", false),
+                }),
+                "AirController" => {
+                    let stored_imp = vec(doc, active, "LinearImpulse");
+                    let imp = air_impulses.get(&active).copied().unwrap_or(stored_imp);
+                    if stored_imp != Vec3::ZERO {
+                        clear_impulse.push(active);
+                    }
+                    crate::controller::ActiveKind::Air(crate::controller::AirCfg {
+                        balance_max_torque: num(doc, active, "BalanceMaxTorque", 10_000.0).max(0.0),
+                        balance_speed: num(doc, active, "BalanceSpeed", 100.0).max(0.0),
+                        linear_impulse: imp,
+                        vector_force: vec(doc, active, "VectorForce"),
+                        maintain_angular_momentum: bool_prop(doc, active, "MaintainAngularMomentum", true),
+                        maintain_linear_momentum: bool_prop(doc, active, "MaintainLinearMomentum", true),
+                        move_max_force: num(doc, active, "MoveMaxForce", 1_000.0).max(0.0),
+                        turn_max_torque: num(doc, active, "TurnMaxTorque", 10_000.0).max(0.0),
+                        move_speed_factor: num(doc, active, "MoveSpeedFactor", 1.0),
+                        turn_speed_factor: num(doc, active, "TurnSpeedFactor", 1.0),
+                        rigidity_enabled: bool_prop(doc, active, "RigidityEnabled", false),
+                        balance_rigidity_enabled: bool_prop(doc, active, "BalanceRigidityEnabled", false),
+                    })
+                }
+                "SwimController" => crate::controller::ActiveKind::Swim(crate::controller::SwimCfg {
+                    acceleration_time: num(doc, active, "AccelerationTime", 0.0).max(0.0),
+                    move_speed_factor: num(doc, active, "MoveSpeedFactor", 1.0),
+                    turn_speed_factor: num(doc, active, "TurnSpeedFactor", 1.0),
+                    pitch_max_torque: num(doc, active, "PitchMaxTorque", 10_000.0).max(0.0),
+                    pitch_speed_factor: num(doc, active, "PitchSpeedFactor", 1.0),
+                    roll_max_torque: num(doc, active, "RollMaxTorque", 10_000.0).max(0.0),
+                    roll_speed_factor: num(doc, active, "RollSpeedFactor", 1.0),
+                    rigidity_enabled: bool_prop(doc, active, "RigidityEnabled", false),
+                }),
+                "ClimbController" => crate::controller::ActiveKind::Climb(crate::controller::ClimbCfg {
+                    acceleration_time: num(doc, active, "AccelerationTime", 0.0).max(0.0),
+                    balance_max_torque: num(doc, active, "BalanceMaxTorque", 10_000.0).max(0.0),
+                    balance_speed: num(doc, active, "BalanceSpeed", 100.0).max(0.0),
+                    move_max_force: num(doc, active, "MoveMaxForce", 10_000.0).max(0.0),
+                    move_speed_factor: num(doc, active, "MoveSpeedFactor", 1.0),
+                    turn_speed_factor: num(doc, active, "TurnSpeedFactor", 1.0),
+                    rigidity_enabled: bool_prop(doc, active, "RigidityEnabled", false),
+                }),
+                _ => continue,
+            };
+            self.controllers.push(crate::controller::ManagerCfg {
+                inst: cm,
+                root_part,
+                active_controller: active,
+                ground_sensor,
+                climb_sensor,
+                base_move_speed: num(doc, cm, "BaseMoveSpeed", 16.0).max(0.0),
+                base_turn_speed: num(doc, cm, "BaseTurnSpeed", 8.0).max(0.0),
+                moving_direction: vec(doc, cm, "MovingDirection"),
+                facing_direction: vec3_of(doc.prop(cm, "FacingDirection")).unwrap_or(Vec3::NEG_Z),
+                up_direction: up,
+                kind,
+                impulse_applied: false,
+            });
+        }
+        for ac in clear_impulse {
+            if let Some(inst) = doc.dom.get_by_ref_mut(ac) {
+                inst.properties.insert(
+                    ustr("LinearImpulse"),
+                    Variant::Vector3(rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0)),
+                );
+            }
+        }
+
+        for &s in &self.sensor_refs {
+            let Some(host_part) = sensor_host(doc, s) else { continue };
+            let class = doc.class_of(s).map(|c| c.to_string()).unwrap_or_default();
+            let kind = match class.as_str() {
+                "ControllerPartSensor" => crate::controller::SensorKind::Part {
+                    search_distance: num(doc, s, "SearchDistance", 2.0).max(0.0),
+                    ladder: enum_u32(doc.prop(s, "SensorMode")) == Some(1),
+                },
+                "BuoyancySensor" => crate::controller::SensorKind::Buoyancy,
+                _ => continue,
+            };
+            let group = match doc.prop(host_part, "CollisionGroup") {
+                Some(Variant::String(g)) if !g.is_empty() => g,
+                _ => rustudio_core::collision_groups::DEFAULT.to_string(),
+            };
+            self.sensors.push(crate::controller::SensorCfg {
+                inst: s,
+                host_part,
+                part_size: part_size(doc, host_part)
+                    .unwrap_or(Vec3::new(2.0, 2.0, 1.0))
+                    .max(Vec3::splat(0.05)),
+                up_direction: sensor_up.get(&s).copied().unwrap_or(Vec3::Y),
+                kind,
+                collision_group: group,
+                exclude_parts: exclude_for(self, doc, host_part),
+            });
+        }
+        self.sensor_results.retain(|r, _| self.sensor_refs.contains(r));
+        if !self.sensors.is_empty() {
+            self.update_sensors();
+        }
+    }
+
+    /// Live world pose of a dynamic or static part without `&Document`.
+    fn live_part_xform(&self, part: Ref) -> Option<Xform> {
+        if let Some(xf) = self.humanoid_part_xform(part) {
+            return Some(xf);
+        }
+        let pb = self.parts.get(&part)?;
+        if let Some(body) = pb.asm.and_then(|id| self.asms.get(&id)).map(|a| a.body) {
+            let b = self.world.bodies.get(body)?;
+            return Some(xform(&(*b.position() * pb.local)));
+        }
+        let c = self.world.colliders.get(pb.collider)?;
+        Some(xform(c.position()))
+    }
+
+    /// Evaluates all snapshotted `ControllerPartSensor` and `BuoyancySensor` instances
+    /// against the live Rapier query pipeline and terrain water voxels.
+    fn update_sensors(&mut self) {
+        for i in 0..self.sensors.len() {
+            let s = &self.sensors[i];
+            let Some(pxf) = self.live_part_xform(s.host_part) else {
+                let empty = match s.kind {
+                    crate::controller::SensorKind::Part { .. } => {
+                        crate::controller::SensorRuntime::Part(Default::default())
+                    }
+                    crate::controller::SensorKind::Buoyancy => {
+                        crate::controller::SensorRuntime::Buoyancy {
+                            touching_surface: false,
+                            fully_submerged: false,
+                        }
+                    }
+                };
+                self.sensor_results.insert(s.inst, empty);
+                continue;
+            };
+            let res = match s.kind {
+                crate::controller::SensorKind::Buoyancy => {
+                    let half = s.part_size * 0.5;
+                    let mut under = 0u8;
+                    for sx in [-1.0f32, 1.0] {
+                        for sy in [-1.0f32, 1.0] {
+                            for sz in [-1.0f32, 1.0] {
+                                let corner = pxf.pos + pxf.rot * Vec3::new(sx * half.x, sy * half.y, sz * half.z);
+                                if self.is_point_underwater(corner).is_some() {
+                                    under += 1;
+                                }
+                            }
+                        }
+                    }
+                    let center_under = self.is_point_underwater(pxf.pos).is_some();
+                    let fully_submerged = under == 8;
+                    let touching_surface = !fully_submerged && (under > 0 || center_under);
+                    crate::controller::SensorRuntime::Buoyancy {
+                        touching_surface,
+                        fully_submerged,
+                    }
+                }
+                crate::controller::SensorKind::Part { search_distance, ladder } => {
+                    let mut hit_out = crate::controller::SensorHit::default();
+                    if search_distance > 1e-5 {
+                        let groups = self.interaction(&s.collision_group);
+                        let by_collider = &self.by_collider;
+                        let excl = &s.exclude_parts;
+                        let keep = |h: rp::ColliderHandle, _: &rp::Collider| {
+                            by_collider.get(&h).is_none_or(|r| !excl.contains(r))
+                        };
+                        let qp = self.world.query_pipeline_with_filter(
+                            rp::QueryFilter::default()
+                                .exclude_sensors()
+                                .groups(groups)
+                                .predicate(&keep),
+                        );
+                        let dir = if ladder {
+                            let f = -pxf.rot.z_axis;
+                            (f - s.up_direction * f.dot(s.up_direction)).normalize_or(Vec3::NEG_Z)
+                        } else {
+                            -s.up_direction
+                        };
+                        let cast = |origin: Vec3| -> Option<(f32, Vec3, rp::ColliderHandle)> {
+                            let ray = rp::Ray::new(rv(origin), rv(dir));
+                            let (h0, hit0) = qp.cast_ray_and_get_normal(&ray, search_distance, true)?;
+                            if hit0.time_of_impact > 1e-5 {
+                                return Some((hit0.time_of_impact, gv(hit0.normal), h0));
+                            }
+                            None
+                        };
+                        let best = if ladder {
+                            let mut found = None;
+                            for dy in [0.0f32, -s.part_size.y * 0.35, s.part_size.y * 0.35] {
+                                let o = pxf.pos + s.up_direction * dy;
+                                if let Some((toi, nrm, ch)) = cast(o) {
+                                    let part = self.by_collider.get(&ch).copied();
+                                    let climbable = part.is_some_and(|p| self.truss_parts.contains(&p));
+                                    if climbable || found.is_none() {
+                                        found = Some((o, toi, nrm, ch, part));
+                                        if climbable {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            found.map(|(o, toi, nrm, ch, part)| (o + dir * toi, nrm, ch, part))
+                        } else {
+                            let sx = s.part_size.x * 0.35;
+                            let sz = s.part_size.z * 0.35;
+                            let mut hit_opt = cast(pxf.pos).map(|(t, n, c)| (pxf.pos + dir * t, n, c));
+                            if hit_opt.is_none() {
+                                let mut best_t = f32::INFINITY;
+                                for (cx, cz) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+                                    let o = pxf.pos + pxf.rot * Vec3::new(cx * sx, 0.0, cz * sz);
+                                    if let Some((t, n, c)) = cast(o) {
+                                        if t < best_t {
+                                            best_t = t;
+                                            hit_opt = Some((o + dir * t, n, c));
+                                        }
+                                    }
+                                }
+                            }
+                            hit_opt.map(|(p, n, c)| (p, n, c, self.by_collider.get(&c).copied()))
+                        };
+                        if let Some((hit_pos, hit_normal, ch, part)) = best {
+                            let (floor_vel, floor_dynamic) = if let Some(p) = part {
+                                if let Some(fb) = self.body_of(p) {
+                                    if let Some(b) = self.world.bodies.get(fb) {
+                                        if b.is_dynamic() {
+                                            let w = gv(b.angvel());
+                                            let c = gv(b.center_of_mass());
+                                            (gv(b.linvel()) + w.cross(hit_pos - c), true)
+                                        } else {
+                                            (self.anchored_vel.get(&p).copied().unwrap_or(Vec3::ZERO), false)
+                                        }
+                                    } else {
+                                        (Vec3::ZERO, false)
+                                    }
+                                } else {
+                                    (self.anchored_vel.get(&p).copied().unwrap_or(Vec3::ZERO), false)
+                                }
+                            } else {
+                                (Vec3::ZERO, false)
+                            };
+                            let floor_friction =
+                                self.world.colliders.get(ch).map(|c| c.friction()).unwrap_or(0.3);
+                            hit_out = crate::controller::SensorHit {
+                                sensed_part: part,
+                                hit_frame: crate::controller::hit_frame_from_normal(
+                                    hit_pos, hit_normal, pxf.rot,
+                                ),
+                                hit_normal: hit_normal.normalize_or(s.up_direction),
+                                floor_vel,
+                                floor_friction,
+                                floor_friction_weight: 1.0,
+                                floor_dynamic,
+                            };
+                        }
+                    }
+                    crate::controller::SensorRuntime::Part(hit_out)
+                }
+            };
+            self.sensor_results.insert(s.inst, res);
+        }
+    }
+
+    /// Before each world step: updates sensors and applies `ControllerManager`
+    /// forces/torques/impulses on every active `RootPart` assembly (both `HumBody`
+    /// and standard dynamic `Assembly` bodies, under both `StudioSolver` and Rapier).
+    fn controller_forces(&mut self, h: f32) {
+        if self.controllers.is_empty() {
+            return;
+        }
+        self.update_sensors();
+        for idx in 0..self.controllers.len() {
+            let root_part = self.controllers[idx].root_part;
+            let Some(body_handle) = self.body_of(root_part) else { continue };
+            let dt_step = if let Some(sv) = self.studio.as_mut() {
+                sv.set_level_request(body_handle, 3, 1);
+                let (lvl, own) = sv.next_solve(body_handle);
+                if !own {
+                    continue;
+                }
+                h * lvl as f32
+            } else {
+                h
+            };
+            let Some(root_xf) = self.live_part_xform(root_part) else { continue };
+            let Some(st) = self
+                .world
+                .bodies
+                .get(body_handle)
+                .filter(|b| b.is_dynamic())
+                .and_then(BodyState::of)
+            else {
+                continue;
+            };
+            let body_in = crate::controller::BodyIn {
+                pos: root_xf.pos,
+                rot: root_xf.rot,
+                v: st.v,
+                w: st.w,
+                mass: st.mass,
+                inertia: st.inertia,
+                gravity: self.gravity,
+            };
+            let ground = self.controllers[idx]
+                .ground_sensor
+                .and_then(|r| self.sensor_results.get(&r))
+                .and_then(|s| s.as_part())
+                .copied();
+            let climb = self.controllers[idx]
+                .climb_sensor
+                .and_then(|r| self.sensor_results.get(&r))
+                .and_then(|s| s.as_part())
+                .copied();
+            let cf = crate::controller::compute_force(
+                &self.controllers[idx],
+                &body_in,
+                ground.as_ref(),
+                climb.as_ref(),
+                dt_step,
+            );
+            if cf.dv != Vec3::ZERO {
+                self.controllers[idx].impulse_applied = true;
+            }
+            if let Some(b) = self.world.bodies.get_mut(body_handle) {
+                if cf.dv != Vec3::ZERO {
+                    let v = gv(b.linvel()) + cf.dv;
+                    b.set_linvel(rv(v), true);
+                }
+                if cf.force != Vec3::ZERO {
+                    b.add_force(rv(cf.force), true);
+                }
+                if cf.torque != Vec3::ZERO {
+                    b.add_torque(rv(cf.torque), true);
+                }
+                if b.gravity_scale() != 1.0 {
+                    b.set_gravity_scale(1.0, true);
+                }
+                self.pushed.insert(body_handle);
+            }
+            if let (Some((f_react, at)), Some(fp)) =
+                (cf.floor_reaction, ground.and_then(|g| g.sensed_part))
+            {
+                if let Some(fb) = self.body_of(fp).filter(|fb| *fb != body_handle) {
+                    let due = self.studio.as_ref().is_none_or(|sv| sv.next_solve(fb).1);
+                    if let Some(b) = self
+                        .world
+                        .bodies
+                        .get_mut(fb)
+                        .filter(|b| b.is_dynamic() && due)
+                    {
+                        b.add_force_at_point(rv(f_react), rv(at), true);
+                        self.pushed.insert(fb);
+                    }
+                }
+            }
         }
     }
 }
@@ -6220,6 +7052,19 @@ impl Physics {
 pub mod live {
     use super::*;
 
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum SensorOut {
+        Part {
+            sensed_part: Option<Ref>,
+            hit_frame: Xform,
+            hit_normal: Vec3,
+        },
+        Buoyancy {
+            touching_surface: bool,
+            fully_submerged: bool,
+        },
+    }
+
     #[derive(Default, Clone)]
     pub struct Stats {
         pub awake_assemblies: usize,
@@ -6228,6 +7073,8 @@ pub mod live {
         pub throttle_pct: Option<f64>,
         /// Part → (assembly angular velocity, assembly centre of mass).
         pub spin: HashMap<Ref, (Vec3, Vec3)>,
+        /// ControllerPartSensor / BuoyancySensor → last physics reading.
+        pub sensors: HashMap<Ref, SensorOut>,
     }
 
     /// A DragDetector Physical drag's goal for one part.
@@ -6258,6 +7105,18 @@ pub mod live {
         bp_done: HashMap<Ref, Vec3>,
         /// DragDetector Physical drags per document.
         drags: HashMap<u64, HashMap<Ref, DragGoal>>,
+        /// One-shot AirController.LinearImpulse writes per document.
+        air_impulses: HashMap<u64, Vec<(Ref, Vec3)>>,
+    }
+
+    pub fn queue_air_impulse(doc: u64, controller: Ref, impulse: Vec3) {
+        if impulse.is_finite() && impulse != Vec3::ZERO {
+            shared().air_impulses.entry(doc).or_default().push((controller, impulse));
+        }
+    }
+
+    pub(super) fn take_air_impulses(doc: u64) -> Vec<(Ref, Vec3)> {
+        shared().air_impulses.remove(&doc).unwrap_or_default()
     }
 
     pub fn set_drag(doc: u64, part: Ref, goal: Option<DragGoal>) {
@@ -6294,11 +7153,30 @@ pub mod live {
     pub fn mirror(from: u64, to: u64, s2c: &rustudio_core::RefMap) {
         let mut sh = shared();
         let Some(st) = sh.stats.get(&from) else { return };
+        let sensors = st
+            .sensors
+            .iter()
+            .filter_map(|(k, v)| {
+                let ck = *s2c.get(k)?;
+                let cv = match *v {
+                    SensorOut::Part { sensed_part, hit_frame, hit_normal } => SensorOut::Part {
+                        sensed_part: sensed_part.and_then(|p| s2c.get(&p).copied()),
+                        hit_frame,
+                        hit_normal,
+                    },
+                    SensorOut::Buoyancy { touching_surface, fully_submerged } => {
+                        SensorOut::Buoyancy { touching_surface, fully_submerged }
+                    }
+                };
+                Some((ck, cv))
+            })
+            .collect();
         let copy = Stats {
             awake_assemblies: st.awake_assemblies,
             awake_parts: st.awake_parts,
             throttle_pct: st.throttle_pct,
             spin: st.spin.iter().filter_map(|(k, v)| s2c.get(k).map(|c| (*c, *v))).collect(),
+            sensors,
         };
         sh.stats.insert(to, copy);
     }
@@ -6475,9 +7353,18 @@ impl Physics {
 
     pub fn find_floor<S: std::hash::BuildHasher>(&self, root: Vec3, rot: Quat, sh: &HumShape, had_floor: bool, own: &std::collections::HashSet<Ref, S>) -> Option<HumFloor> {
         let size = sh.root_size.max(Vec3::splat(mech::FLOOR_RAY_MIN_SIZE));
-        let s = size * mech::FLOOR_RAY_SPREAD;
         let len = mech::FLOOR_RAY_EXTRA * (sh.hip + size.y)
             + sh.hip * if had_floor { mech::FLOOR_RAY_HIP_HELD } else { mech::FLOOR_RAY_HIP_FREE };
+        self.find_floor_len(root, rot, size, len, had_floor, own)
+    }
+
+    /// Floor ray fan with an explicit ray length (`ControllerPartSensor.SearchDistance`).
+    pub fn find_floor_len<S: std::hash::BuildHasher>(&self, root: Vec3, rot: Quat, size: Vec3, len: f32, had_floor: bool, own: &std::collections::HashSet<Ref, S>) -> Option<HumFloor> {
+        let size = size.max(Vec3::splat(mech::FLOOR_RAY_MIN_SIZE));
+        let s = size * mech::FLOOR_RAY_SPREAD;
+        if len <= 0.0 {
+            return None;
+        }
         let groups = self.interaction(&self.char_group);
         let by_collider = &self.by_collider;
         let base_keep = |h: rp::ColliderHandle, _: &rp::Collider| {
@@ -7923,6 +8810,70 @@ mod tests {
         assert_eq!(sent, vec![seat], "the seat roots the car");
     }
 
+    /// A wheel hung from a chassis by a CylindricalConstraint and a
+    /// SpringConstraint on its hub: a massless 0.5 × 0.9 × 0.9 hub welded to
+    /// a 3 × 3 × 3 collision box. Roblox roots the chassis at its
+    /// RootPriority 127 part and the wheel at the hub the constraints hold,
+    /// though alone the box would root it; the server takes the wheel's
+    /// states only for the hub. Sending the box's left the server's wheels
+    /// where the drive began, and the car flew apart when the driver got
+    /// out (a networked session).
+    #[test]
+    fn a_constraint_hung_wheel_is_rooted_at_its_hub_like_studio() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let sized = |name: &str, at: Vec3, s: Vec3| part(name, at, false).with_property("Size", Vector3::new(s.x, s.y, s.z));
+        let center = doc.dom.insert(ws, sized("Chassis", Vec3::new(0.0, 20.0, 0.0), Vec3::ONE).with_property("RootPriority", 127i32));
+        let body = doc.dom.insert(ws, sized("Body", Vec3::new(0.0, 20.0, 0.0), Vec3::new(10.0, 4.0, 20.0)));
+        doc.dom.insert(center, InstanceBuilder::new("WeldConstraint").with_property("Part0", center).with_property("Part1", body));
+        let mount = doc.dom.insert(ws, sized("FL", Vec3::new(4.0, 19.0, -6.0), Vec3::new(0.6, 0.2, 0.6)));
+        doc.dom.insert(mount, InstanceBuilder::new("WeldConstraint").with_property("Part0", center).with_property("Part1", mount));
+        let hub = doc.dom.insert(ws, sized("Hub", Vec3::new(4.0, 17.0, -6.0), Vec3::new(0.5, 0.9, 0.9)).with_property("Massless", true));
+        let boxp = doc.dom.insert(ws, sized("Tire", Vec3::new(4.0, 17.0, -6.0), Vec3::splat(3.0)));
+        doc.dom.insert(hub, InstanceBuilder::new("WeldConstraint").with_property("Part0", hub).with_property("Part1", boxp));
+        let a0 = doc.dom.insert(mount, InstanceBuilder::new("Attachment"));
+        let a1 = doc.dom.insert(hub, InstanceBuilder::new("Attachment"));
+        for class in ["CylindricalConstraint", "SpringConstraint"] {
+            doc.dom.insert(mount, InstanceBuilder::new(class).with_property("Attachment0", a0).with_property("Attachment1", a1));
+        }
+        let mut p = Physics::new(&mut doc);
+        p.make_all_external(&mut doc);
+        p.set_owned(&doc, [center, boxp].into_iter().collect());
+        run(&mut p, &mut doc, 2);
+        let sent: HashSet<Ref> = p.owned_assemblies(&doc).into_iter().map(|(r, _, _)| r).collect();
+        let want: HashSet<Ref> = [center, hub].into_iter().collect();
+        assert_eq!(sent, want, "the chassis by its RootPriority part, the wheel by its hub");
+    }
+
+    /// Which side of a constraint keeps its own root: the mechanism is
+    /// rooted at its strongest-claimed part, and the other assembly at the
+    /// part holding the constraint. A 3 × 3 × 3 wheel box on a 2 × 1 × 2
+    /// base (whose 0.5-stud attachment block is welded to it) roots the
+    /// wheel at its box and the base at the block; on a 4 × 1 × 4 base, or
+    /// a RootPriority 1 one, the base keeps its own root and the wheel is
+    /// rooted at its hub; an anchored base roots the wheel at its hub
+    /// [verified: matches Roblox, `AssemblyRootPart` read by a server script].
+    #[test]
+    fn mechanism_roots_follow_the_strongest_claim() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let roots = |doc: &mut Document, base: Vec3, priority: i32, anchored: bool| {
+            let sized = |name: &str, s: Vec3| part(name, Vec3::ZERO, anchored && name == "B1").with_property("Size", Vector3::new(s.x, s.y, s.z));
+            let b1 = doc.dom.insert(ws, sized("B1", base).with_property("RootPriority", priority));
+            let b2 = doc.dom.insert(ws, sized("B2", Vec3::splat(0.5)));
+            let hub = doc.dom.insert(ws, sized("Hub", Vec3::new(0.5, 0.9, 0.9)).with_property("Massless", true));
+            let boxp = doc.dom.insert(ws, sized("Tire", Vec3::splat(3.0)));
+            let groups = if anchored { vec![vec![hub, boxp]] } else { vec![vec![b1, b2], vec![hub, boxp]] };
+            let links = if anchored { vec![(b1, hub)] } else { vec![(b2, hub)] };
+            let names = mechanism_roots(doc, &groups, &links).into_iter().map(|r| doc.dom.get_by_ref(r).unwrap().name.clone()).collect::<Vec<_>>();
+            names.join(",")
+        };
+        assert_eq!(roots(&mut doc, Vec3::new(2.0, 1.0, 2.0), 0, false), "B2,Tire");
+        assert_eq!(roots(&mut doc, Vec3::new(4.0, 1.0, 4.0), 0, false), "B1,Hub");
+        assert_eq!(roots(&mut doc, Vec3::new(2.0, 1.0, 2.0), 1, false), "B1,Hub");
+        assert_eq!(roots(&mut doc, Vec3::new(4.0, 1.0, 4.0), 0, true), "Hub");
+    }
+
     /// `root_weight`'s multipliers: a HumanoidRootPart outweighs a Torso of
     /// the same size, and a plain part needs ten times its face to match it.
     #[test]
@@ -8974,6 +9925,56 @@ mod tests {
         t
     }
 
+    /// A SmoothGrid that stands for a shared grid (terrain_store) builds the
+    /// colliders of the grid it names, and a write to that grid rebuilds
+    /// only the changed chunks' colliders, ending where a full build of the
+    /// same voxels ends.
+    #[test]
+    fn shared_terrain_colliders_follow_by_chunk_as_a_full_build() {
+        use rustudio_core::terrain_store::Shared;
+        let rock = terrain::material_index("Rock").unwrap();
+        let cells = |x: std::ops::Range<i32>, y: std::ops::Range<i32>, z: std::ops::Range<i32>, mat: u8| {
+            let mut out = Vec::new();
+            for xi in x {
+                for yi in y.clone() {
+                    for zi in z.clone() {
+                        out.push(([xi, yi, zi], (mat, 255, 0)));
+                    }
+                }
+            }
+            out
+        };
+        let focus = Vec3::new(64.0, 10.0, 64.0);
+        let shared = Shared::new();
+        shared.write(cells(0..64, 0..2, 0..64, rock));
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let bp = doc.find_named(ws, "Baseplate").unwrap();
+        doc.dom.destroy(bp);
+        let t = set_smooth_grid(&mut doc, shared.stand_in().into());
+        let mut p = Physics::new(&mut doc);
+        p.set_terrain_focus(Some(focus));
+        let before = p.terrain_triangles();
+        assert!(before > 0);
+        // a pit dug at the focus, a mound beside it
+        shared.write(cells(12..20, 0..2, 12..20, 0));
+        shared.write(cells(24..28, 2..6, 24..28, rock));
+        doc.set_prop_live(t, ustr("SmoothGrid"), Variant::BinaryString(shared.stand_in().into()));
+        p.sync(&mut doc);
+        let copy = p.voxels.as_ref().unwrap().encode();
+        assert_eq!(copy, shared.read(terrain::Voxels::encode), "the physics' copy is the grid");
+        assert_eq!(p.terrain_shared.as_ref().map(|(_, rev)| *rev), Some(shared.snapshot().1));
+        let mut full = Document::new_place();
+        let bp = full.find_named(full.workspace().unwrap(), "Baseplate").unwrap();
+        full.dom.destroy(bp);
+        set_smooth_grid(&mut full, copy.into());
+        let mut q = Physics::new(&mut full);
+        q.set_terrain_focus(Some(focus));
+        let (p_tris, q_tris) = (p.terrain_triangles(), q.terrain_triangles());
+        let (p_chunks, q_chunks) = (p.terrain_collider_chunks(), q.terrain_collider_chunks());
+        assert_eq!((p_tris, p_chunks), (q_tris, q_chunks), "by chunk vs full build (before: {before} tris)");
+    }
+
     #[test]
     fn ball_comes_to_rest_on_terrain() {
         let mut doc = Document::new_place();
@@ -9902,6 +10903,82 @@ mod tests {
             p.parts[&b].collider, col_b_before,
             "DFS must stop at Terrain so breaking PartA's weld does not rebuild PartB"
         );
+    }
+
+    #[test]
+    fn controller_manager_ground_and_air_with_part_sensor() {
+        use rbx_dom_weak::{types::Vector3 as RVec3, InstanceBuilder};
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let floor = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Floor")
+                .with_property("Anchored", true)
+                .with_property("Size", Variant::Vector3(RVec3::new(200.0, 1.0, 200.0)))
+                .with_property("CFrame", Variant::CFrame(Xform { pos: Vec3::new(0.0, 0.0, 0.0), rot: Mat3::IDENTITY }.to_cframe())),
+        );
+        let root = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Root")
+                .with_property("Anchored", false)
+                .with_property("Size", Variant::Vector3(RVec3::new(2.0, 2.0, 1.0)))
+                .with_property("CFrame", Variant::CFrame(Xform { pos: Vec3::new(0.0, 3.5, 0.0), rot: Mat3::IDENTITY }.to_cframe())),
+        );
+        let sensor = doc.dom.insert(
+            root,
+            InstanceBuilder::new("ControllerPartSensor")
+                .with_name("GroundSensor")
+                .with_property("SearchDistance", 4.0f32),
+        );
+        let cm = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("ControllerManager")
+                .with_name("ControllerManager")
+                .with_property("RootPart", Variant::Ref(root))
+                .with_property("GroundSensor", Variant::Ref(sensor))
+                .with_property("BaseMoveSpeed", 16.0f32)
+                .with_property("BaseTurnSpeed", 8.0f32)
+                .with_property("MovingDirection", Variant::Vector3(RVec3::new(1.0, 0.0, 0.0)))
+                .with_property("FacingDirection", Variant::Vector3(RVec3::new(1.0, 0.0, 0.0))),
+        );
+        let gc = doc.dom.insert(
+            cm,
+            InstanceBuilder::new("GroundController")
+                .with_name("GroundController")
+                .with_property("GroundOffset", 2.5f32),
+        );
+        let ac = doc.dom.insert(
+            cm,
+            InstanceBuilder::new("AirController")
+                .with_name("AirController")
+                .with_property("LinearImpulse", Variant::Vector3(RVec3::new(0.0, 200.0, 0.0))),
+        );
+        doc.dom.get_by_ref_mut(cm).unwrap().properties.insert(ustr("ActiveController"), Variant::Ref(gc));
+        doc.mark_all();
+
+        let mut phys = Physics::new(&mut doc);
+        for _ in 0..90 {
+            phys.sync(&mut doc);
+            phys.step(&mut doc, 1.0 / 60.0);
+        }
+        let xf = xform_of(&doc, root).unwrap();
+        assert!((xf.pos.y - 3.0).abs() < 0.25, "expected standing near y=3.0 (0.5+2.5), got {}", xf.pos.y);
+        assert!(xf.pos.x > 10.0, "expected walking +X, got x={}", xf.pos.x);
+        assert!(xf.rot.y_axis.y > 0.95, "expected upright, got up={:?}", xf.rot.y_axis);
+        let sensed = live::with_stats(doc.id, |s| s.sensors.get(&sensor).copied()).flatten();
+        assert!(matches!(sensed, Some(live::SensorOut::Part { sensed_part: Some(p), .. }) if p == floor), "sensed={sensed:?}");
+
+        let y_before = xf.pos.y;
+        doc.dom.get_by_ref_mut(cm).unwrap().properties.insert(ustr("ActiveController"), Variant::Ref(ac));
+        doc.mark_prop(cm, ustr("ActiveController"));
+        for _ in 0..20 {
+            phys.sync(&mut doc);
+            phys.step(&mut doc, 1.0 / 60.0);
+        }
+        let y_after = xform_of(&doc, root).unwrap().pos.y;
+        assert!(y_after > y_before + 1.5, "expected jump lift, before={y_before} after={y_after}");
     }
 }
 

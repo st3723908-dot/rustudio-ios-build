@@ -29,20 +29,22 @@ fn json(s: &Session, url: &str) -> Result<serde_json::Value> {
     Ok(serde_json::from_str(&text)?)
 }
 
-/// An outfit's description (`avatar.roblox.com/v1/outfits/{id}/details`):
-/// assets, bodyColors (BrickColor ids), `scale` and playerAvatarType; the
-/// same shape `avatar::parse_avatar` reads once `scale` is renamed.
+/// An outfit's description (`avatar.roblox.com/v3/outfits/{id}/details`,
+/// falling back to `v1` if needed): assets (with `meta` adjustments in v3),
+/// bodyColors, `scale` and playerAvatarType.
 pub fn outfit_details(s: &Session, id: u64) -> Result<serde_json::Value> {
-    let mut v = json(s, &format!("https://avatar.roblox.com/v1/outfits/{id}/details"))?;
+    let mut v = json(s, &format!("https://avatar.roblox.com/v3/outfits/{id}/details"))
+        .or_else(|_| json(s, &format!("https://avatar.roblox.com/v1/outfits/{id}/details")))?;
     if let Some(scale) = v.get("scale").cloned() {
         v["scales"] = scale;
     }
     Ok(v)
 }
 
-/// Anyone's current avatar (`avatar.roblox.com/v1/users/{id}/avatar`).
+/// Anyone's current avatar (`avatar.roblox.com/v2/avatar/users/{id}/avatar`,
+/// which includes per-accessory `meta` adjustments).
 pub fn user_avatar(s: &Session, user_id: u64) -> Result<serde_json::Value> {
-    json(s, &format!("https://avatar.roblox.com/v1/users/{user_id}/avatar"))
+    json(s, &format!("https://avatar.roblox.com/v2/avatar/users/{user_id}/avatar"))
 }
 
 /// The person's saved avatar outfits (first 50).

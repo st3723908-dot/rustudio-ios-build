@@ -272,6 +272,18 @@ impl Game {
     /// delayed into `sa_input_queue` and recorded in `sa_client_inputs` for
     /// forward resimulation replay.
     fn copy_inputs(&mut self, frame: u64) {
+        // Replicate any server-declared ControlState fields (e.g. custom
+        // AvatarAbilities fields like Interact/Carry) to the client's copy so
+        // PlayerModule/InputSlots can write them without "unknown field".
+        if let Some(schemas) = self.with_side(Side::Server, |rt, _, _| {
+            rustudio_engine::runtime::domains::world::controls::export_schemas(&rt.lua)
+        }) {
+            if !schemas.is_empty() {
+                self.with_side(Side::Client, |rt, _, map| {
+                    rustudio_engine::runtime::domains::world::controls::import_schemas(&rt.lua, &schemas, &map.s2c);
+                });
+            }
+        }
         let input = self.with_side(Side::Client, |rt, _, _| {
             rustudio_engine::input_stream::collect_client(&rt.lua, frame).map_err(|e| {
                 if let Some(mut w) = rt.world_mut() {
@@ -916,15 +928,10 @@ impl Game {
         }
         for idx in 0..client_count {
             self.swap_client(idx);
-            if let Some((model, seat, seat_root)) = self
-                .play
-                .as_ref()
-                .and_then(|s| s.character.as_ref())
-                .and_then(|c| c.seat.map(|seat| (c.model, seat)))
-                .and_then(|(m, seat)| self.seat_root_xform().map(|xf| (m, seat, xf)))
-            {
+            let model = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model);
+            if let Some((model, hold)) = model.zip(self.character_hold()) {
                 if let Some(s) = self.play.as_mut() {
-                    s.physics.seat_humanoid(model, Some((seat, seat_root)));
+                    s.physics.seat_humanoid(model, Some(hold));
                 }
             }
         }

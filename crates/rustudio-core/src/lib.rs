@@ -36,7 +36,7 @@ pub mod platform;
 pub mod ios_ffi;
 #[cfg(target_os = "android")]
 pub mod android_ffi;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 pub mod android_telemetry;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 pub mod ios_dialog;
@@ -44,6 +44,7 @@ pub mod ios_dialog;
 pub use ios_dialog as android_dialog;
 pub mod time;
 pub mod task;
+pub mod apply_budget;
 pub mod assets;
 pub mod asset_import;
 pub mod asset_work;
@@ -65,6 +66,7 @@ pub mod editable_source;
 pub mod attachment;
 pub mod authority;
 pub mod game_settings;
+pub mod experience_security;
 pub mod mobile_layout;
 pub mod rustudio_settings;
 pub mod fbx;
@@ -85,6 +87,7 @@ pub mod cage_rbf;
 pub mod terrain;
 pub mod terrain_region;
 pub mod terrain_mat;
+pub mod terrain_store;
 pub mod texture;
 pub mod texture_pack;
 pub mod vertex;

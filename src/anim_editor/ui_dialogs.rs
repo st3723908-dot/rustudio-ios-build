@@ -922,7 +922,7 @@ fn show_publish_to_roblox_window(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("Close").color(Color32::WHITE))
+                            egui::Button::new(RichText::new("Close").color(theme.accent_text))
                                 .fill(theme.accent)
                                 .min_size(Vec2::new(88.0, 26.0)),
                         )
@@ -1177,7 +1177,7 @@ fn show_publish_to_roblox_window(
                 if ui
                     .add_enabled(
                         can_submit,
-                        egui::Button::new(RichText::new(submit_label).color(Color32::WHITE))
+                        egui::Button::new(RichText::new(submit_label).color(theme.accent_text))
                             .fill(theme.accent)
                             .min_size(Vec2::new(96.0, 26.0)),
                     )
@@ -1303,7 +1303,7 @@ pub fn show_toasts(
                 show_secs,
                 fade_secs,
             } => {
-                if *started_at_secs <= 0.0 {
+                if *started_at_secs <= 0.0 || *started_at_secs > now + 1.0 {
                     *started_at_secs = now;
                 }
                 let elapsed = (now - *started_at_secs).max(0.0);

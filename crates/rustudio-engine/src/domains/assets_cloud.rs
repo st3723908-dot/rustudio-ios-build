@@ -250,7 +250,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     }
     Ok(match key {
         "BaseUrl" => Some(Value::String(lua.create_string("https://www.roblox.com/")?)),
-        "RequestQueueSize" => Some(Value::Integer(
+        "RequestQueueSize" => Some(crate::lua_int(
             rustudio_core::assets::content_queue_size() as i64,
         )),
         _ => None,
@@ -433,6 +433,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 crate::runtime::ext::call_routed(lua, "CreateMeshPartAsync", this, &args, 0)
             })?,
         )?;
+        // On mobile (Android / iOS), cap the synchronous VHACD convex-hull wait
+        // to ~2s so cutscene rig/prop instantiation never stalls for minutes;
+        // collision hulls swap in asynchronously once background VHACD finishes.
+        let coll_wait_secs: f64 = if cfg!(any(target_os = "android", target_os = "ios")) {
+            2.0
+        } else {
+            120.0
+        };
+        lua.globals().set("__rs_mesh_collision_timeout", coll_wait_secs)?;
         lua.load(
             r#"
 local M = __rs_lua_methods
@@ -442,7 +451,7 @@ function M.CreateMeshPartAsync(self, content, ...)
         while __rs_mesh_prefetch_pending(content) and os.clock() < deadline do
             task.wait()
         end
-        local coll_deadline = os.clock() + 120
+        local coll_deadline = os.clock() + __rs_mesh_collision_timeout
         while __rs_mesh_collision_pending(content, ...) and os.clock() < coll_deadline do
             task.wait()
         end

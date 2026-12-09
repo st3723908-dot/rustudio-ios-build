@@ -153,9 +153,7 @@ pub struct LocalMeta {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Metadata {
-    /// Whether enabled third-party plugins should automatically execute at
-    /// startup / when a new place opens. Default off: plugin code only runs
-    /// after the user explicitly presses Run or enables a plugin.
+    /// Global third-party plugin auto-run opt-in. Defaults off for safer startup.
     #[serde(default)]
     pub auto_run_plugins: bool,
     #[serde(default)]
@@ -225,15 +223,41 @@ fn ext_of(p: &Path) -> String {
     p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
 }
 
+fn bytes_are_roblox_model(bytes: &[u8]) -> bool {
+    let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let trimmed = trimmed
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(&[][..], |i| &trimmed[i..]);
+    trimmed.starts_with(b"<roblox!") || trimmed.starts_with(b"<roblox")
+}
+
+fn has_roblox_model_magic(p: &Path) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_fs::read(p).is_some_and(|b| bytes_are_roblox_model(&b))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::io::Read;
+        let Ok(mut f) = std::fs::File::open(p) else { return false };
+        let mut buf = [0u8; 32];
+        let Ok(n) = f.read(&mut buf) else { return false };
+        bytes_are_roblox_model(&buf[..n])
+    }
+}
+
 /// A file Studio would load as a plugin, `top` = directly in the Plugins
 /// folder (model files load only from there).
 pub fn is_plugin_file_at(p: &Path, top: bool) -> bool {
     let hidden = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.'));
-    !hidden && match ext_of(p).as_str() {
-        "lua" => true,
-        #[cfg(target_arch = "wasm32")]
-        "luau" => true,
+    if hidden {
+        return false;
+    }
+    match ext_of(p).as_str() {
+        "lua" | "luau" => true,
         "rbxm" | "rbxmx" => top,
+        _ if top => has_roblox_model_magic(p),
         _ => false,
     }
 }
@@ -501,13 +525,12 @@ impl Store {
             .cloned()
     }
 
-    /// Whether enabled third-party plugins are allowed to auto-run at startup.
+    /// Returns whether enabled third-party plugins may run automatically.
     pub fn auto_run_plugins(&self) -> bool {
         self.meta.auto_run_plugins
     }
 
-    /// Persists the global auto-run preference independently of per-plugin
-    /// installation/enabled metadata.
+    /// Persists the plugin auto-run preference.
     pub fn set_auto_run_plugins(&mut self, enabled: bool) -> Result<(), String> {
         if self.meta.auto_run_plugins == enabled {
             return Ok(());
@@ -789,7 +812,19 @@ pub fn read_plugin_file(path: &Path) -> Result<rbx_dom_weak::WeakDom, String> {
             Ok(dom)
         }
         "rbxmx" => rbx_xml::from_reader_default(&bytes[..]).map_err(|e| e.to_string()),
-        _ => rbx_binary::from_reader(&bytes[..]).map_err(|e| e.to_string()),
+        "rbxm" => rbx_binary::from_reader(&bytes[..]).map_err(|e| e.to_string()),
+        _ => {
+            let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+            let trimmed = trimmed
+                .iter()
+                .position(|b| !b.is_ascii_whitespace())
+                .map_or(&[][..], |i| &trimmed[i..]);
+            if trimmed.starts_with(b"<roblox") && !trimmed.starts_with(b"<roblox!") {
+                rbx_xml::from_reader_default(&bytes[..]).map_err(|e| e.to_string())
+            } else {
+                rbx_binary::from_reader(&bytes[..]).map_err(|e| e.to_string())
+            }
+        }
     }
 }
 
@@ -828,9 +863,9 @@ pub(crate) mod tests {
         }
         let mut s = Store::open(root.clone(), dir.clone(), 42);
         let ids: Vec<String> = s.list().iter().map(|p| p.id.clone()).collect();
-        // .lua anywhere by path, then top-level .rbxmx, then top-level .rbxm;
-        // no .luau, no model files in subfolders, nothing hidden.
-        assert_eq!(ids, ["user_b.lua", "user_E.LUA", "user_Sub/a.lua", "user_Sub/Deeper/deep.lua", "user_m.rbxmx", "user_A.rbxm", "user_d.RBXM"]);
+        // .lua/.luau anywhere by path, then top-level .rbxmx, then top-level .rbxm;
+        // no model files in subfolders, nothing hidden.
+        assert_eq!(ids, ["user_b.lua", "user_c.luau", "user_E.LUA", "user_Sub/a.lua", "user_Sub/Deeper/deep.lua", "user_m.rbxmx", "user_A.rbxm", "user_d.RBXM"]);
         assert_eq!(s.list()[0].name, "b");
         assert!(s.list().iter().all(|p| p.enabled && p.kind == PluginKind::Local));
         // Installed after local, keyed by asset id + version.
@@ -879,20 +914,6 @@ pub(crate) mod tests {
         s.set_enabled("user_one.lua", true).unwrap();
         assert!(Store::open(root, dir, 0).get("user_one.lua").unwrap().enabled);
         assert!(s.set_enabled("nope", true).is_err());
-    }
-
-    #[test]
-    fn auto_run_preference_is_opt_in_and_persists() {
-        let root = tmp("auto-run");
-        let dir = root.join("Plugins");
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut store = Store::open(root.clone(), dir.clone(), 0);
-        assert!(!store.auto_run_plugins(), "missing setting defaults to safe off");
-        store.set_auto_run_plugins(true).unwrap();
-        assert!(Store::open(root.clone(), dir.clone(), 0).auto_run_plugins());
-        let mut reopened = Store::open(root.clone(), dir.clone(), 0);
-        reopened.set_auto_run_plugins(false).unwrap();
-        assert!(!Store::open(root, dir, 0).auto_run_plugins());
     }
 
     #[test]

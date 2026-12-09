@@ -128,7 +128,6 @@ pub const PLACEMENTS: &[Placement] = &[
     // Bottom, under the 3D view (tool groups; Output first).
     row("output", "Output", Bottom, &[], 0.24),
     row("drafts", "Drafts", Bottom, &[TabWith("output")], 0.24),
-    row("avatar_settings", "Avatar Settings", Bottom, &[TabWith("output")], 0.24),
     // Shipped default Bottom (the survey's own Studio had moved it left).
     row("asset_manager", "Asset Manager", Bottom, &[TabWith("output")], 0.24),
     row("script_analysis", "Script Analysis", Bottom, &[TabWith("output")], 0.22),
@@ -143,6 +142,7 @@ pub const PLACEMENTS: &[Placement] = &[
     // A narrow full-width strip under all the panes.
     row("command_bar", "Command Bar", BottomFull, &[], 0.05),
     // Studio opens these floating.
+    float("avatar_settings", "Avatar Settings"),
     float("manage_plugins", "Manage Plugins"),
     float("version_history", "Version History"),
     float("microprofiler", "MicroProfiler"),

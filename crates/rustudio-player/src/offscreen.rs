@@ -313,8 +313,11 @@ pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
                 d.required_features |= rustudio_render::gpu_timing::features(adapter.features());
                 // The driver's pipeline cache, kept between runs (Vulkan;
                 // pipeline_cache.rs): a second start skips the shader compiles
-                // of its first.
-                d.required_features |= adapter.features() & egui_wgpu::wgpu::Features::PIPELINE_CACHE;
+                // of its first. Skipped on PowerVR / low-limit Android Vulkan
+                // drivers whose pipeline-cache IO crashes on launch.
+                if !rustudio_render::gpu_caps::skip_pipeline_cache(&adapter.get_info(), &adapter.limits()) {
+                    d.required_features |= adapter.features() & egui_wgpu::wgpu::Features::PIPELINE_CACHE;
+                }
                 // GPU memory in blocks sized for memory use (8-64 MB), not
                 // wgpu's default 128-256 MB device blocks: the allocator keeps
                 // its last empty block, so a 1440 island settled 2.18-2.19 GB

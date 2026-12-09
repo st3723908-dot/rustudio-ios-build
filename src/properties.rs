@@ -27,10 +27,102 @@ use crate::props_layout::{Category, Frame, Row};
 pub(crate) const ROW_H: f32 = 21.0;
 pub(crate) const CAT_H: f32 = 25.0;
 pub(crate) const INDENT: f32 = 25.0;
-pub(crate) const DIVIDER: f32 = 0.48;
+pub(crate) const DIVIDER: f32 = 0.50;
+/// Minimum name column width when space allows so common property names like
+/// `MaterialVariant` fit cleanly without clipping.
+const MIN_NAME_COL: f32 = 136.0;
+/// Minimum value column width preserved so narrow panels never starve values.
+const MIN_VALUE_COL: f32 = 104.0;
+/// Upper bound on the name column's share of total width.
+const MAX_NAME_FRAC: f32 = 0.58;
+/// Breathing room between a property label and the vertical column divider.
+const LABEL_RIGHT_PAD: f32 = 6.0;
+
 #[inline]
 fn is_dark_theme() -> bool {
     rustudio_engine::theme::appearance() == rustudio_engine::theme::Appearance::Dark
+}
+
+fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let lum = |c: Color32| {
+        let lin = |ch: u8| {
+            let s = ch as f32 / 255.0;
+            if s <= 0.039_28 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    };
+    let (la, lb) = (lum(a), lum(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// Ensures foreground text painted on `bg` (e.g. `row_sel()`) maintains strong
+/// WCAG contrast across both dark and light themes.
+fn contrast_fg_on(bg: Color32, base: Color32, text_col: Color32, sel_text: Color32) -> Color32 {
+    if contrast_ratio(base, bg) >= 4.5 {
+        return base;
+    }
+    if contrast_ratio(sel_text, bg) >= contrast_ratio(text_col, bg) {
+        sel_text
+    } else {
+        text_col
+    }
+}
+
+#[inline]
+fn row_sel_fg(base: Color32) -> Color32 {
+    contrast_fg_on(
+        row_sel(),
+        base,
+        text(),
+        rustudio_engine::theme::selection_text(),
+    )
+}
+
+/// Computes the x-coordinate of the vertical divider between the property name
+/// and value columns inside row rect `r`.
+pub(crate) fn divider_x(r: Rect) -> f32 {
+    let w = r.width().max(0.0);
+    let ideal = (w * DIVIDER).round();
+    let max_name = (w - MIN_VALUE_COL).clamp(ideal, (w * MAX_NAME_FRAC).round());
+    let name_w = ideal.max(MIN_NAME_COL.min(max_name));
+    r.min.x + name_w.clamp(0.0, w)
+}
+
+/// 1-px row/column separator line: crisp `divider()` in light theme, Studio's
+/// `band()` colour in dark theme.
+#[inline]
+fn grid_line() -> Color32 {
+    if is_dark_theme() {
+        band()
+    } else {
+        rustudio_engine::theme::divider()
+    }
+}
+
+/// Layouts a single-line property label with clean ellipsis (`…`) truncation
+/// inside `max_width` so text never hard-clips mid-character.
+fn layout_elided_label(
+    ui: &egui::Ui,
+    name: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(
+        name.to_string(),
+        egui::TextFormat {
+            font_id: font,
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_width.max(0.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    ui.fonts_mut(|f| f.layout_job(job))
 }
 
 /// Property row primary text colour, derived dynamically from the active UI theme.
@@ -152,6 +244,12 @@ pub struct PropertiesState {
     /// True while any Properties enum dropdown popup is open (suppresses
     /// viewport WASD and editor shortcuts so typing selects enum entries).
     pub enum_popup_open: bool,
+    /// Cached undirected rigid-joint adjacency map `(doc_id, journal_end, links)`
+    /// used by Edit-mode Mass/Assembly readouts so multi-selecting parts never
+    /// rescans the entire DataModel per part per property row.
+    rigid_links: std::cell::RefCell<
+        Option<(u64, u64, std::rc::Rc<rustc_hash::FxHashMap<Ref, Vec<Ref>>>)>,
+    >,
 }
 
 #[derive(Clone, Debug)]
@@ -210,12 +308,21 @@ fn has_prop(class: &str, name: &str) -> bool {
             return true;
         }
     }
-    // Fall back to the Studio API dump for properties omitted from rbx_reflection_database
-    // (such as MaterialService.<Material>Name overrides).
-    class == "MaterialService"
-        && rustudio_core::api::get()
-            .and_then(|api| api.classes.get(class))
-            .is_some_and(|k| k.members.contains_key(name))
+    // Fall back to the Studio API dump for newer properties omitted from
+    // rbx_reflection_database (e.g. Folder.IconTint, MaterialService.<Material>Name).
+    if let Some(api) = rustudio_core::api::get() {
+        let mut cur = Some(class);
+        while let Some(c) = cur {
+            let Some(k) = api.classes.get(c) else { break };
+            if let Some(m) = k.members.get(name) {
+                if m.kind == rustudio_core::api::Kind::Property {
+                    return true;
+                }
+            }
+            cur = k.superclass.as_deref();
+        }
+    }
+    false
 }
 
 /// Timeout (seconds) before an enum dropdown's type-ahead search buffer resets,
@@ -470,8 +577,12 @@ fn part_is_anchored(doc: &doc::Document, r: Ref) -> bool {
 /// 2. Non-`Massless` beats `Massless` (even with higher `RootPriority` / volume)
 /// 3. Higher `RootPriority`
 /// 4. Larger bounding volume (tie-break by longest axis)
-fn edit_assembly_info(doc: &doc::Document, r: Ref) -> (Ref, bool, Vec<Ref>) {
-    let members = crate::part_drag::rigid_assembly(doc, &[r]);
+fn edit_assembly_info_with_links(
+    doc: &doc::Document,
+    r: Ref,
+    links: &rustc_hash::FxHashMap<Ref, Vec<Ref>>,
+) -> (Ref, bool, Vec<Ref>) {
+    let members = crate::part_drag::rigid_assembly_with_links(links, &[r]);
     if part_is_anchored(doc, r) {
         return (r, true, members);
     }
@@ -841,9 +952,41 @@ impl SubEdit {
 enum Edit {
     Prop(String, Variant),
     SubProp(String, SubEdit),
+    CustomPhysField(usize, f32),
     Frame(Frame, Option<Vec3>, Option<Vec3>),
     AddTag(String),
     RemoveTag(String),
+}
+
+fn part_phys_array(doc: &doc::Document, r: Ref) -> [f32; 6] {
+    let p = rustudio_physics::physics::phys_props(doc, r);
+    let acoustic = match doc.prop(r, "CustomPhysicalProperties") {
+        Some(Variant::PhysicalProperties(PhysicalProperties::Custom(c))) => c.acoustic_absorption(),
+        _ => 1.0,
+    };
+    [p.density, p.friction, p.elasticity, p.friction_weight, p.elasticity_weight, acoustic]
+}
+
+fn material_variants_in_service(doc: &doc::Document) -> Vec<(String, u32)> {
+    let Some(ms) = doc.find_child(doc.dom.root_ref(), "MaterialService") else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, u32)> = doc
+        .dom
+        .descendants_of(ms)
+        .filter(|i| i.class == "MaterialVariant" && !i.name.is_empty())
+        .map(|i| {
+            let base = match doc.prop(i.referent(), "BaseMaterial") {
+                Some(Variant::Enum(e)) => e.to_u32(),
+                Some(Variant::EnumItem(e)) => e.value,
+                _ => 256, // Plastic
+            };
+            (i.name.clone(), base)
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()).then(a.1.cmp(&b.1)));
+    out.dedup();
+    out
 }
 
 struct Painter<'a> {
@@ -996,9 +1139,13 @@ impl Editor {
         // Multi-selection: keep only properties common to every selected class.
         if sel.len() > 1 {
             // Each distinct class once: a 1 000-part selection is a handful of classes.
-            let mut classes: Vec<String> = sel.iter().filter_map(|r| self.game.doc.class_of(*r).map(|c| c.to_string())).collect();
-            classes.sort_unstable();
-            classes.dedup();
+            let mut classes_set: rustc_hash::FxHashSet<rbx_dom_weak::Ustr> = rustc_hash::FxHashSet::default();
+            for &r in &sel {
+                if let Some(inst) = self.game.doc.dom.get_by_ref(r) {
+                    classes_set.insert(inst.class);
+                }
+            }
+            let classes: Vec<&str> = classes_set.iter().map(|c| c.as_str()).collect();
             // Origin / Pivot rows stay while every selected class has them
             // (a Part with a WedgePart or MeshPart keeps them).
             let frame_kind = if doc::is_a(&class, "BasePart") {
@@ -1145,9 +1292,10 @@ impl Editor {
         let row_h = if rustudio_core::rustudio_settings::mobile_ui() { 28.0 } else { ROW_H };
         let (r, resp) = p.row(key, row_h + 1.0);
         let painter = p.ui.painter();
-        painter.line_segment([Pos2::new(r.min.x, r.max.y - 0.5), Pos2::new(r.max.x, r.max.y - 0.5)], Stroke::new(1.0, band()));
-        let div = r.min.x + (r.width() * DIVIDER).round();
-        painter.line_segment([Pos2::new(div, r.min.y), Pos2::new(div, r.max.y)], Stroke::new(1.0, band()));
+        let line_col = grid_line();
+        painter.line_segment([Pos2::new(r.min.x, r.max.y - 0.5), Pos2::new(r.max.x, r.max.y - 0.5)], Stroke::new(1.0, line_col));
+        let div = divider_x(r);
+        painter.line_segment([Pos2::new(div, r.min.y), Pos2::new(div, r.max.y)], Stroke::new(1.0, line_col));
         let value = Rect::from_min_max(Pos2::new(div + 5.0, r.min.y), Pos2::new(r.max.x - 4.0, r.max.y - 1.0));
         (r, value, resp)
     }
@@ -1157,9 +1305,15 @@ impl Editor {
     }
 
     fn name_text_styled(p: &mut Painter, r: Rect, depth: f32, name: &str, color: Color32, arrow: Option<bool>, bold: bool) {
-        // Clipped at the divider, as Studio's name column is.
-        let div = r.min.x + (r.width() * DIVIDER).round();
-        let clip = if depth < 0.0 { r } else { Rect::from_min_max(r.min, Pos2::new(div - 2.0, r.max.y)) };
+        let div = divider_x(r);
+        let (clip, text_right) = if depth < 0.0 {
+            (r, (r.max.x - LABEL_RIGHT_PAD).max(r.min.x))
+        } else {
+            (
+                Rect::from_min_max(r.min, Pos2::new((div - 1.0).max(r.min.x), r.max.y)),
+                (div - LABEL_RIGHT_PAD).max(r.min.x),
+            )
+        };
         let painter = p.ui.painter_at(clip);
         let x = r.min.x + INDENT + depth * 18.0;
         if let Some(open) = arrow {
@@ -1171,7 +1325,33 @@ impl Editor {
         } else {
             FontId::proportional(FONT)
         };
-        painter.text(Pos2::new(x, r.center().y), egui::Align2::LEFT_CENTER, name, font, color);
+        let max_text_w = (text_right - x).max(0.0);
+        if max_text_w > 1.0 {
+            let galley = layout_elided_label(p.ui, name, font, color, max_text_w);
+            let elided = galley.elided;
+            let text_pos = Pos2::new(x, r.center().y - galley.size().y * 0.5);
+            painter.galley(text_pos, galley, color);
+            if elided
+                && depth >= 0.0
+                && !egui::DragAndDrop::has_any_payload(p.ui.ctx())
+                && !p.ui.ctx().egui_is_using_pointer()
+            {
+                let name_rect = Rect::from_min_max(r.min, Pos2::new(div, r.max.y));
+                if p.ui.rect_contains_pointer(name_rect) {
+                    let tip_id = p.ui.id().with(("prop_name_tip", name, r.min.y.to_bits()));
+                    egui::Tooltip::always_open(
+                        p.ui.ctx().clone(),
+                        p.ui.layer_id(),
+                        tip_id,
+                        egui::PopupAnchor::Pointer,
+                    )
+                    .gap(12.0)
+                    .show(|ui| {
+                        ui.label(name);
+                    });
+                }
+            }
+        }
     }
 
     fn value_label(p: &mut Painter, v: Rect, text: &str, color: Color32) {
@@ -1189,6 +1369,235 @@ impl Editor {
     /// dragging after a double-click extends word by word.
     fn text_cell(&mut self, p: &mut Painter, key: &str, v: Rect, shown: &str, ro: bool, clicked: bool) -> Option<String> {
         text_cell_on(&mut self.props, self.game.frame_no, p, key, v, shown, ro, clicked)
+    }
+
+    /// Cached undirected rigid-joint adjacency map for the current document state.
+    fn cached_rigid_links(&self) -> std::rc::Rc<rustc_hash::FxHashMap<Ref, Vec<Ref>>> {
+        let doc = &self.game.doc;
+        let journal = doc.journal_end();
+        let mut slot = self.props.rigid_links.borrow_mut();
+        if let Some((doc_id, saved_journal, links)) = slot.as_mut() {
+            if *doc_id == doc.id && (*saved_journal == journal || self.only_camera_motion_since(*saved_journal)) {
+                *saved_journal = journal;
+                return links.clone();
+            }
+        }
+        let links = std::rc::Rc::new(crate::part_drag::build_rigid_links(doc));
+        *slot = Some((doc.id, journal, links.clone()));
+        links
+    }
+
+    /// True when `name` has no special computed override in `prop_value` or
+    /// `Document::prop_key`, so a stored entry in `inst.properties` can be
+    /// compared by reference directly without cloning or recomputing.
+    fn is_plain_stored_prop(name: &str) -> bool {
+        !name.ends_with("Content")
+            && !matches!(
+                name,
+                "ClassName"
+                    | "Name"
+                    | "Parent"
+                    | "ResizeableFaces"
+                    | "ResizeIncrement"
+                    | "BrickColor"
+                    | "Color"
+                    | "Mass"
+                    | "AssemblyMass"
+                    | "AssemblyRootPart"
+                    | "AssemblyCenterOfMass"
+                    | "Active"
+                    | "CurrentAngle"
+                    | "CurrentPosition"
+                    | "CurrentDistance"
+                    | "CurrentLength"
+                    | "CurrentPhysicalProperties"
+                    | "CustomPhysicalProperties"
+                    | "Enabled"
+                    | "Disabled"
+                    | "IgnoreGuiInset"
+                    | "ScreenInsets"
+                    | "MaterialColors"
+                    | "LightingStyle"
+                    | "PrioritizeLightingQuality"
+                    | "ClockTime"
+                    | "TimeOfDay"
+                    | "Health"
+                    | "Health_XML"
+                    | "PlaybackSpeed"
+                    | "Pitch"
+                    | "Style"
+                    | "style"
+                    | "Use2022Materials"
+                    | "Use2022MaterialsXml"
+                    | "AbsolutePosition"
+                    | "AbsoluteSize"
+                    | "AbsoluteRotation"
+                    | "TextBounds"
+                    | "TextFits"
+                    | "AbsoluteCanvasSize"
+                    | "AbsoluteWindowSize"
+                    | "ContentText"
+                    | "Image"
+                    | "UniqueId"
+                    | "Axis"
+                    | "SecondaryAxis"
+                    | "WorldAxis"
+                    | "WorldSecondaryAxis"
+                    | "WorldCFrame"
+            )
+    }
+
+    /// Short-circuiting multi-selection mixed check without allocating a
+    /// `Vec<Option<Variant>>` or per-instance class `String`s.
+    fn is_prop_mixed(&self, sel: &[Ref], first_val: Option<&Variant>, name: &str) -> bool {
+        if sel.len() <= 1 {
+            return false;
+        }
+        let doc = &self.game.doc;
+        match name {
+            "Name" => {
+                let first_name = match first_val {
+                    Some(Variant::String(s)) => Some(s.as_str()),
+                    _ => None,
+                };
+                return sel[1..].iter().any(|&r| {
+                    doc.dom.get_by_ref(r).map(|i| i.name.as_str()) != first_name
+                });
+            }
+            "ClassName" => {
+                let first_cls = match first_val {
+                    Some(Variant::String(s)) => Some(s.as_str()),
+                    _ => None,
+                };
+                return sel[1..].iter().any(|&r| {
+                    doc.dom.get_by_ref(r).map(|i| i.class.as_str()) != first_cls
+                });
+            }
+            "Parent" => {
+                let root = doc.dom.root_ref();
+                if let Some(Variant::Ref(first_p)) = first_val {
+                    return sel[1..].iter().any(|&r| {
+                        doc.dom.get_by_ref(r).map(|i| i.parent()) != Some(*first_p)
+                            || doc.dom.get_by_ref(r).is_some_and(|i| i.parent() == root)
+                    });
+                }
+            }
+            _ => {}
+        }
+        if Self::is_plain_stored_prop(name) {
+            let key = doc::key(name);
+            let mut last_default: Option<(rbx_dom_weak::Ustr, bool)> = None;
+            for &r in &sel[1..] {
+                let Some(inst) = doc.dom.get_by_ref(r) else {
+                    let other = self.prop_value(r, "", name);
+                    if !opt_variant_eq(first_val, other.as_ref()) {
+                        return true;
+                    }
+                    continue;
+                };
+                let cls = inst.class;
+                if matches!(
+                    cls.as_str(),
+                    "BodyColors" | "UICorner" | "MaterialService" | "Sound" | "AudioPlayer"
+                ) || (cls == "Model" && name == "WorldPivot")
+                {
+                    let other = self.prop_value(r, cls.as_str(), name);
+                    if !opt_variant_eq(first_val, other.as_ref()) {
+                        return true;
+                    }
+                    continue;
+                }
+                if let Some(v) = inst.properties.get(&key) {
+                    if !first_val.is_some_and(|fv| variant_eq(fv, v)) {
+                        return true;
+                    }
+                } else {
+                    let default_matches = match last_default {
+                        Some((c, m)) if c == cls => m,
+                        _ => {
+                            let other = self.prop_value(r, cls.as_str(), name);
+                            let m = opt_variant_eq(first_val, other.as_ref());
+                            last_default = Some((cls, m));
+                            m
+                        }
+                    };
+                    if !default_matches {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        sel[1..].iter().any(|&r| {
+            let cls = doc.dom.get_by_ref(r).map_or("", |i| i.class.as_str());
+            let other = self.prop_value(r, cls, name);
+            !opt_variant_eq(first_val, other.as_ref())
+        })
+    }
+
+    /// Short-circuiting predicate over `sel[1..]`'s property values (used only
+    /// for expanded composite rows such as Vector3 / UDim2 / Rect / Font).
+    fn any_sel_other(&self, sel: &[Ref], name: &str, mut pred: impl FnMut(Option<&Variant>) -> bool) -> bool {
+        if sel.len() <= 1 {
+            return false;
+        }
+        let doc = &self.game.doc;
+        let plain = Self::is_plain_stored_prop(name);
+        let key = plain.then(|| doc::key(name));
+        for &r in &sel[1..] {
+            let Some(inst) = doc.dom.get_by_ref(r) else {
+                let other = self.prop_value(r, "", name);
+                if pred(other.as_ref()) {
+                    return true;
+                }
+                continue;
+            };
+            let cls = inst.class.as_str();
+            if let Some(k) = key {
+                if !matches!(cls, "BodyColors" | "UICorner" | "MaterialService" | "Sound" | "AudioPlayer")
+                    && !(cls == "Model" && name == "WorldPivot")
+                {
+                    if let Some(v) = inst.properties.get(&k) {
+                        if pred(Some(v)) {
+                            return true;
+                        }
+                        continue;
+                    }
+                }
+            }
+            let other = self.prop_value(r, cls, name);
+            if pred(other.as_ref()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Computes `(scale_mixed, offset_mixed)` for a `UDim` or one axis of a `UDim2`
+    /// across `sel[1..]` with early exit once both components are known mixed.
+    fn udim_mixed(&self, sel: &[Ref], name: &str, u: UDim, axis: Option<bool>) -> (bool, bool) {
+        if sel.len() <= 1 {
+            return (false, false);
+        }
+        let mut scale_mixed = false;
+        let mut offset_mixed = false;
+        let _ = self.any_sel_other(sel, name, |o| {
+            let other = match (axis, o) {
+                (Some(is_y), Some(Variant::UDim2(u2))) => Some(if is_y { u2.y } else { u2.x }),
+                (None, Some(Variant::UDim(u1))) => Some(*u1),
+                _ => None,
+            };
+            if let Some(o) = other {
+                if (o.scale - u.scale).abs() > 1e-5 {
+                    scale_mixed = true;
+                }
+                if o.offset != u.offset {
+                    offset_mixed = true;
+                }
+            }
+            scale_mixed && offset_mixed
+        });
+        (scale_mixed, offset_mixed)
     }
 
     fn prop_value(&self, r: Ref, class: &str, name: &str) -> Option<Variant> {
@@ -1215,7 +1624,27 @@ impl Editor {
             // `RigidConstraint`, kinematic `AnimationConstraint`).
             "Mass" | "AssemblyMass" | "AssemblyRootPart" | "AssemblyCenterOfMass" if doc::is_a(class, "BasePart") => {
                 let doc = &self.game.doc;
-                let (root, any_anchored, members) = edit_assembly_info(doc, r);
+                let links = self.cached_rigid_links();
+                if !links.contains_key(&r) {
+                    return Some(match name {
+                        "Mass" => Variant::Float32(rustudio_physics::physics::part_mass(doc, r).mass),
+                        "AssemblyRootPart" => Variant::Ref(r),
+                        "AssemblyMass" => {
+                            if part_is_anchored(doc, r) {
+                                Variant::String("inf".into())
+                            } else {
+                                Variant::Float32(rustudio_physics::physics::part_mass(doc, r).mass)
+                            }
+                        }
+                        _ => {
+                            let pm = rustudio_physics::physics::part_mass(doc, r);
+                            let xf = rustudio_render::scene::xform_of(doc, r)
+                                .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+                            Variant::Vector3(rustudio_core::math::rv3(xf.apply(pm.com)))
+                        }
+                    });
+                }
+                let (root, any_anchored, members) = edit_assembly_info_with_links(doc, r, &links);
                 let eff_mass = |p: Ref| -> f32 {
                     let massless = matches!(doc.prop(p, "Massless"), Some(Variant::Bool(true)));
                     if massless && p != root && !part_is_anchored(doc, p) {
@@ -1422,23 +1851,31 @@ impl Editor {
     }
 
     fn prop_row(&mut self, p: &mut Painter, sel: &[Ref], first: Ref, class: &str, name: &str, ro_api: bool, edits: &mut Vec<Edit>) {
+        let audio_content_row = name == "AudioContent" && matches!(class, "Sound" | "AudioPlayer");
+        let audio_folded = self.props.open_rows.contains("fold:AudioContent");
+        let open = self.props.open_rows.contains(name);
+        let (r, v, resp) = Self::cells(p, name);
+        self.props.row_rects.insert(name.to_string(), r);
+        self.props.drawn.push(name.to_string());
+        let is_active = self.props.active_row.as_deref() == Some(name);
+        // Cull scrolled-out closed rows before reading/comparing property values
+        // across large multi-selections; layout height, `row_rects`, and `drawn`
+        // stay identical.
+        let clip = p.ui.clip_rect();
+        if (r.max.y < clip.min.y - 2.0 || r.min.y > clip.max.y + 2.0)
+            && !open
+            && !is_active
+            && !audio_content_row
+            && !resp.clicked()
+            && self.props.editing.as_ref().is_none_or(|(k, _)| k != name)
+            && self.props.slider_drag.as_ref().is_none_or(|s| s.prop != name)
+            && !egui::Popup::is_any_open(p.ui.ctx())
+        {
+            return;
+        }
         let parent_is_root = self.game.doc.dom.get_by_ref(first).is_some_and(|i| i.parent() == self.game.doc.dom.root_ref());
         let value = self.prop_value(first, class, name);
-        let all_vals: Vec<Option<Variant>> = if sel.len() > 1 {
-            sel.iter()
-                .map(|&r| {
-                    let c = self.game.doc.class_of(r).map(|s| s.to_string()).unwrap_or_default();
-                    self.prop_value(r, &c, name)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mixed = sel.len() > 1
-            && all_vals
-                .iter()
-                .skip(1)
-                .any(|v| !opt_variant_eq(value.as_ref(), v.as_ref()));
+        let mixed = self.is_prop_mixed(sel, value.as_ref(), name);
         let ro = ro_api
             || matches!(name, "ClassName" | "UniqueId" | "IsInSandbox")
             || (name == "Parent" && parent_is_root);
@@ -1456,33 +1893,31 @@ impl Editor {
                 | Some(Variant::NumberRange(_))
                 | Some(Variant::Font(_))
         );
-        let audio_content_row = name == "AudioContent" && matches!(class, "Sound" | "AudioPlayer");
-        let audio_folded = self.props.open_rows.contains("fold:AudioContent");
-        let open = self.props.open_rows.contains(name);
-        let (r, v, resp) = Self::cells(p, name);
-        self.props.row_rects.insert(name.to_string(), r);
-        if self.props.active_row.as_deref() == Some(name) {
+        if is_active {
             // Studio's selected row: the name cell in the selection blue.
-            let div = r.min.x + (r.width() * DIVIDER).round();
+            let div = divider_x(r);
             p.ui.painter().rect_filled(Rect::from_min_max(r.min, Pos2::new(div, r.max.y - 1.0)), 0.0, row_sel());
         }
         let custom_set = name == "CustomPhysicalProperties" && matches!(value, Some(Variant::Bool(true)));
+        let phys_expandable = custom_set || name == "CurrentPhysicalProperties";
         let arrow = if audio_content_row {
             Some(!audio_folded)
+        } else if phys_expandable {
+            Some(open)
         } else {
             vec_like
                 .then_some(open)
-                .or((matches!(value, Some(Variant::Faces(_))) || matches!(name, "ResizeableFaces" | "CurrentPhysicalProperties") || custom_set).then_some(false))
+                .or((matches!(value, Some(Variant::Faces(_))) || name == "ResizeableFaces").then_some(false))
         };
-        Self::name_text_styled(p, r, 0.0, name, color, arrow, bold);
-        self.props.drawn.push(name.to_string());
+        let name_color = if is_active { row_sel_fg(color) } else { color };
+        Self::name_text_styled(p, r, 0.0, name, name_color, arrow, bold);
         let on_name = resp.interact_pointer_pos().is_some_and(|q| q.x < v.min.x);
         if resp.clicked() && on_name {
             if audio_content_row {
                 if !self.props.open_rows.remove("fold:AudioContent") {
                     self.props.open_rows.insert("fold:AudioContent".to_string());
                 }
-            } else if vec_like {
+            } else if vec_like || phys_expandable {
                 if !self.props.open_rows.remove(name) {
                     self.props.open_rows.insert(name.to_string());
                 }
@@ -1506,10 +1941,51 @@ impl Editor {
                     rustudio_engine::ti::paint(painter, br.shrink(1.0), "check", rustudio_engine::theme::panel());
                 } else {
                     painter.rect_filled(br, 2.0, box_off());
+                    if !is_dark_theme() {
+                        painter.rect_stroke(br, 2.0, Stroke::new(1.0, rustudio_engine::theme::divider()), egui::StrokeKind::Inside);
+                    }
                 }
                 if clicked_value && !ro {
                     let next = if mixed { true } else { !*b };
+                    if name == "CustomPhysicalProperties" && next {
+                        self.props.open_rows.insert(name.to_string());
+                    }
                     edits.push(Edit::Prop(name.to_string(), Variant::Bool(next)));
+                }
+                if phys_expandable && open {
+                    const FIELDS: &[(&str, f32, f32)] = &[
+                        ("Density", 0.01, 100.0),
+                        ("Friction", 0.0, 2.0),
+                        ("Elasticity", 0.0, 1.0),
+                        ("FrictionWeight", 0.0, 100.0),
+                        ("ElasticityWeight", 0.0, 100.0),
+                        ("AcousticAbsorption", 0.0, 1.0),
+                    ];
+                    let vals: Vec<[f32; 6]> = sel
+                        .iter()
+                        .copied()
+                        .filter(|r| self.game.doc.class_of(*r).is_some_and(|c| doc::is_a(&c, "BasePart")))
+                        .map(|r| part_phys_array(&self.game.doc, r))
+                        .collect();
+                    let sub_ro = ro || name == "CurrentPhysicalProperties";
+                    let sub_col = if sub_ro { read_only() } else { text() };
+                    for (idx, &(label, lo, hi)) in FIELDS.iter().enumerate() {
+                        let key = format!("{name}.{label}");
+                        let (sr, sv, sresp) = Self::cells(p, &key);
+                        Self::name_text(p, sr, 1.0, label, sub_col, None);
+                        let first_v = vals.first().map(|a| a[idx]).unwrap_or(0.0);
+                        let field_mixed = vals.len() > 1
+                            && vals.iter().skip(1).any(|a| (a[idx] - first_v).abs() > 1e-4);
+                        let shown = if field_mixed { String::new() } else { fmt_num(first_v as f64) };
+                        let on_sub_val = sresp.interact_pointer_pos().is_some_and(|q| q.x >= sv.min.x);
+                        if let Some(t) = self.text_cell(p, &key, sv, &shown, sub_ro, sresp.clicked() && on_sub_val && !sub_ro) {
+                            if let Ok(parsed) = t.trim().parse::<f32>() {
+                                if parsed.is_finite() {
+                                    edits.push(Edit::CustomPhysField(idx, parsed.clamp(lo, hi)));
+                                }
+                            }
+                        }
+                    }
                 }
             }
             Variant::Color3(_) | Variant::Color3uint8(_) | Variant::BrickColor(_) => {
@@ -1783,7 +2259,8 @@ impl Editor {
                                             let bg = if is_sel { row_sel() } else { rustudio_engine::theme::panel_alt() };
                                             ui.painter().rect_filled(r, 0.0, bg);
                                         }
-                                        ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, k, FontId::proportional(FONT), text());
+                                        let fg = if is_sel { row_sel_fg(text()) } else { text() };
+                                        ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, k, FontId::proportional(FONT), fg);
                                         if is_sel && scroll_to_sel {
                                             resp.scroll_to_me(Some(egui::Align::Center));
                                         }
@@ -1811,7 +2288,7 @@ impl Editor {
                         let key = format!("{name}.{axis}");
                         let (r, vv, resp) = Self::cells(p, &key);
                         Self::name_text(p, r, 1.0, axis, color, None);
-                        let comp_mixed = sel.len() > 1 && all_vals.iter().skip(1).any(|o| match o {
+                        let comp_mixed = self.any_sel_other(sel, name, |o| match o {
                             Some(Variant::Vector3(other)) => ([other.x, other.y, other.z][i] - g[i]).abs() > 1e-5,
                             _ => true,
                         });
@@ -1839,7 +2316,7 @@ impl Editor {
                         let key = format!("{name}.{axis}");
                         let (r, vv, resp) = Self::cells(p, &key);
                         Self::name_text(p, r, 1.0, axis, color, None);
-                        let comp_mixed = sel.len() > 1 && all_vals.iter().skip(1).any(|o| match o {
+                        let comp_mixed = self.any_sel_other(sel, name, |o| match o {
                             Some(Variant::Vector2(other)) => ([other.x, other.y][i] - comps[i]).abs() > 1e-5,
                             _ => true,
                         });
@@ -1866,11 +2343,8 @@ impl Editor {
                 if open {
                     for (is_y, axis, part) in [(false, "X", u.x), (true, "Y", u.y)] {
                         let key = format!("{name}.{axis}");
-                        let axis_vals: Vec<UDim> = all_vals.iter().filter_map(|o| match o {
-                            Some(Variant::UDim2(u2)) => Some(if is_y { u2.y } else { u2.x }),
-                            _ => None,
-                        }).collect();
-                        if let Some(sub) = self.udim_rows(p, &key, axis, 1.0, part, &axis_vals, ro, color) {
+                        let mixed_pair = self.udim_mixed(sel, name, part, Some(is_y));
+                        if let Some(sub) = self.udim_rows(p, &key, axis, 1.0, part, mixed_pair, ro, color) {
                             let se = match (is_y, sub) {
                                 (false, UDimSubEdit::Whole(n)) => SubEdit::UDim2X(n),
                                 (true, UDimSubEdit::Whole(n)) => SubEdit::UDim2Y(n),
@@ -1893,11 +2367,8 @@ impl Editor {
                     }
                 }
                 if open {
-                    let u_vals: Vec<UDim> = all_vals.iter().filter_map(|o| match o {
-                        Some(Variant::UDim(u1)) => Some(*u1),
-                        _ => None,
-                    }).collect();
-                    if let Some(sub) = self.udim_parts(p, name, 1.0, u, &u_vals, ro, color) {
+                    let mixed_pair = self.udim_mixed(sel, name, u, None);
+                    if let Some(sub) = self.udim_parts(p, name, 1.0, u, mixed_pair, ro, color) {
                         match sub {
                             UDimSubEdit::Scale(s) => edits.push(Edit::SubProp(name.to_string(), SubEdit::UDimScale(s))),
                             UDimSubEdit::Offset(o) => edits.push(Edit::SubProp(name.to_string(), SubEdit::UDimOffset(o))),
@@ -1950,7 +2421,7 @@ impl Editor {
                         let key = format!("{name}.{label}");
                         let (r, vv, resp) = Self::cells(p, &key);
                         Self::name_text(p, r, 1.0, label, color, None);
-                        let comp_mixed = sel.len() > 1 && all_vals.iter().skip(1).any(|o| match o {
+                        let comp_mixed = self.any_sel_other(sel, name, |o| match o {
                             Some(Variant::Rect(other)) => ([other.min.x, other.min.y, other.max.x, other.max.y][i] - comps[i]).abs() > 1e-5,
                             _ => true,
                         });
@@ -1978,7 +2449,7 @@ impl Editor {
                         let key = format!("{name}.{label}");
                         let (r, vv, resp) = Self::cells(p, &key);
                         Self::name_text(p, r, 1.0, label, color, None);
-                        let comp_mixed = sel.len() > 1 && all_vals.iter().skip(1).any(|o| match o {
+                        let comp_mixed = self.any_sel_other(sel, name, |o| match o {
                             Some(Variant::NumberRange(other)) => ((if is_max { other.max } else { other.min }) - cur_v).abs() > 1e-5,
                             _ => true,
                         });
@@ -2040,7 +2511,7 @@ impl Editor {
             // Studio FontPropertyItem: family picker, opening to Weight and Style.
             Variant::Font(f) => {
                 let f = f.clone();
-                let fam_mixed = sel.len() > 1 && all_vals.iter().skip(1).any(|o| match o {
+                let fam_mixed = self.any_sel_other(sel, name, |o| match o {
                     Some(Variant::Font(other)) => other.family != f.family,
                     _ => true,
                 });
@@ -2075,7 +2546,8 @@ impl Editor {
                                             let bg = if is_sel { row_sel() } else { rustudio_engine::theme::panel_alt() };
                                             ui.painter().rect_filled(r, 0.0, bg);
                                         }
-                                        ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, fam, FontId::proportional(FONT), text());
+                                        let fg = if is_sel { row_sel_fg(text()) } else { text() };
+                                        ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, fam, FontId::proportional(FONT), fg);
                                         if is_sel && clicked_value {
                                             resp.scroll_to_me(Some(egui::Align::Center));
                                         }
@@ -2097,7 +2569,7 @@ impl Editor {
                     let w_key = format!("{name}.Weight");
                     let (wr, wv, wresp) = Self::cells(p, &w_key);
                     Self::name_text(p, wr, 1.0, "Weight", color, None);
-                    let w_mixed = sel.len() > 1 && all_vals.iter().skip(1).any(|o| match o {
+                    let w_mixed = self.any_sel_other(sel, name, |o| match o {
                         Some(Variant::Font(other)) => other.weight != f.weight,
                         _ => true,
                     });
@@ -2139,7 +2611,8 @@ impl Editor {
                                         let bg = if is_sel { row_sel() } else { rustudio_engine::theme::panel_alt() };
                                         ui.painter().rect_filled(r, 0.0, bg);
                                     }
-                                    ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, *lbl, FontId::proportional(FONT), text());
+                                    let fg = if is_sel { row_sel_fg(text()) } else { text() };
+                                    ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, *lbl, FontId::proportional(FONT), fg);
                                     if resp.clicked() {
                                         picked_w = Some(*w);
                                     }
@@ -2154,7 +2627,7 @@ impl Editor {
                     let s_key = format!("{name}.Style");
                     let (sr, sv, sresp) = Self::cells(p, &s_key);
                     Self::name_text(p, sr, 1.0, "Style", color, None);
-                    let s_mixed = sel.len() > 1 && all_vals.iter().skip(1).any(|o| match o {
+                    let s_mixed = self.any_sel_other(sel, name, |o| match o {
                         Some(Variant::Font(other)) => other.style != f.style,
                         _ => true,
                     });
@@ -2186,7 +2659,8 @@ impl Editor {
                                         let bg = if is_sel { row_sel() } else { rustudio_engine::theme::panel_alt() };
                                         ui.painter().rect_filled(r, 0.0, bg);
                                     }
-                                    ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, *lbl, FontId::proportional(FONT), text());
+                                    let fg = if is_sel { row_sel_fg(text()) } else { text() };
+                                    ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, *lbl, FontId::proportional(FONT), fg);
                                     if resp.clicked() {
                                         picked_s = Some(*st);
                                     }
@@ -2316,6 +2790,118 @@ impl Editor {
                     }
                 }
             }
+            Variant::String(cur_s)
+                if !ro
+                    && ((name == "MaterialVariant" && doc::is_a(class, "BasePart"))
+                        || (class == "MaterialService"
+                            && name.ends_with("Name")
+                            && doc::enum_item_value("Material", name.strip_suffix("Name").unwrap_or("")).is_some())) =>
+            {
+                let is_part_mv = name == "MaterialVariant" && doc::is_a(class, "BasePart");
+                let target_mat: u32 = if is_part_mv {
+                    match self.game.doc.prop(first, "Material") {
+                        Some(Variant::Enum(e)) => e.to_u32(),
+                        Some(Variant::EnumItem(e)) => e.value,
+                        _ => 256, // Plastic
+                    }
+                } else {
+                    doc::enum_item_value("Material", name.strip_suffix("Name").unwrap_or("")).unwrap_or(256)
+                };
+                let all_variants = material_variants_in_service(&self.game.doc);
+                let matching: Vec<(String, u32)> = all_variants
+                    .iter()
+                    .filter(|(_, bm)| *bm == target_mat)
+                    .cloned()
+                    .collect();
+                let others: Vec<(String, u32)> = if is_part_mv {
+                    all_variants
+                        .iter()
+                        .filter(|(_, bm)| *bm != target_mat)
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let shown = if mixed { "" } else { cur_s.as_str() };
+                Self::value_label(p, v, shown, color);
+                let id = egui::Id::new(("mat_variant_popup", name));
+                if clicked_value {
+                    egui::Popup::open_id(p.ui.ctx(), id);
+                }
+                if egui::Popup::is_id_open(p.ui.ctx(), id) {
+                    self.props.enum_popup_open = true;
+                }
+                let mut picked: Option<(String, Option<u32>)> = None;
+                const ITEM_H: f32 = 19.0;
+                let width = v.width().max(160.0);
+                egui::Popup::new(id, p.ui.ctx().clone(), egui::PopupAnchor::Position(v.left_bottom()), p.ui.layer_id())
+                    .kind(egui::PopupKind::Menu)
+                    .open_memory(None)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+                    .width(width)
+                    .frame(egui::Frame::popup(p.ui.style()).inner_margin(egui::Margin::same(2)).corner_radius(0))
+                    .show(|ui| {
+                        ui.set_width(width - 4.0);
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                        egui::ScrollArea::vertical()
+                            .max_height(ITEM_H * 12.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                // Clear / Default option
+                                let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ITEM_H), Sense::click());
+                                let is_sel = !mixed && cur_s.is_empty();
+                                if is_sel || resp.hovered() {
+                                    let bg = if is_sel { row_sel() } else { rustudio_engine::theme::panel_alt() };
+                                    ui.painter().rect_filled(r, 0.0, bg);
+                                }
+                                let fg = if is_sel { row_sel_fg(read_only()) } else { read_only() };
+                                ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, "(None)", FontId::proportional(FONT), fg);
+                                if resp.clicked() {
+                                    picked = Some((String::new(), None));
+                                }
+                                for (vname, _) in &matching {
+                                    let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ITEM_H), Sense::click());
+                                    let is_sel = !mixed && cur_s == vname;
+                                    if is_sel || resp.hovered() {
+                                        let bg = if is_sel { row_sel() } else { rustudio_engine::theme::panel_alt() };
+                                        ui.painter().rect_filled(r, 0.0, bg);
+                                    }
+                                    let fg = if is_sel { row_sel_fg(text()) } else { text() };
+                                    ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, vname, FontId::proportional(FONT), fg);
+                                    if resp.clicked() {
+                                        picked = Some((vname.clone(), None));
+                                    }
+                                }
+                                if !others.is_empty() {
+                                    ui.separator();
+                                    for (vname, bm) in &others {
+                                        let bm_name = doc::enum_item_name("Material", *bm).unwrap_or_else(|| bm.to_string());
+                                        let lbl = format!("{vname} ({bm_name})");
+                                        let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ITEM_H), Sense::click());
+                                        if resp.hovered() {
+                                            ui.painter().rect_filled(r, 0.0, rustudio_engine::theme::panel_alt());
+                                        }
+                                        ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, &lbl, FontId::proportional(FONT), text());
+                                        if resp.clicked() {
+                                            picked = Some((vname.clone(), Some(*bm)));
+                                        }
+                                    }
+                                }
+                                if matching.is_empty() && others.is_empty() {
+                                    let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ITEM_H), Sense::hover());
+                                    ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, "No MaterialVariants in MaterialService", FontId::proportional(FONT - 1.0), read_only());
+                                }
+                            });
+                    });
+                if let Some((vname, switch_mat)) = picked {
+                    if let Some(bm) = switch_mat {
+                        edits.push(Edit::Prop("Material".to_string(), Variant::Enum(Enum::from_u32(bm))));
+                    }
+                    if mixed || vname != *cur_s || switch_mat.is_some() {
+                        edits.push(Edit::Prop(name.to_string(), Variant::String(vname)));
+                    }
+                }
+            }
             other if !ro && number_of(other).is_some() && crate::prop_slider::spec_for(class, name).is_some() => {
                 let spec = crate::prop_slider::spec_for(class, name).unwrap_or(crate::prop_slider::SliderSpec { min: 0.0, max: 1.0, ticks: 20.0, square: false });
                 self.slider_cell(p, name, other, mixed, spec, v, &resp, clicked_value, edits);
@@ -2365,7 +2951,7 @@ impl Editor {
 
     /// A UDim sub-row (`X` / `Y` of a UDim2) that opens to Scale and Offset.
     #[allow(clippy::too_many_arguments)]
-    fn udim_rows(&mut self, p: &mut Painter, key: &str, label: &str, depth: f32, u: UDim, all: &[UDim], ro: bool, color: Color32) -> Option<UDimSubEdit> {
+    fn udim_rows(&mut self, p: &mut Painter, key: &str, label: &str, depth: f32, u: UDim, mixed_pair: (bool, bool), ro: bool, color: Color32) -> Option<UDimSubEdit> {
         let open = self.props.open_rows.contains(key);
         let (r, vv, resp) = Self::cells(p, key);
         Self::name_text(p, r, depth, label, color, Some(open));
@@ -2373,7 +2959,7 @@ impl Editor {
         if resp.clicked() && on_name && !self.props.open_rows.remove(key) {
             self.props.open_rows.insert(key.to_string());
         }
-        let u_mixed = all.len() > 1 && all.iter().skip(1).any(|o| (o.scale - u.scale).abs() > 1e-5 || o.offset != u.offset);
+        let u_mixed = mixed_pair.0 || mixed_pair.1;
         let shown = if u_mixed { String::new() } else { value_text(&self.game.doc, &Variant::UDim(u)) };
         let mut out = None;
         if let Some(t) = self.text_cell(p, key, vv, &shown, ro, resp.clicked() && !on_name && !ro) {
@@ -2382,22 +2968,20 @@ impl Editor {
             }
         }
         if open {
-            out = self.udim_parts(p, key, depth + 1.0, u, all, ro, color).or(out);
+            out = self.udim_parts(p, key, depth + 1.0, u, mixed_pair, ro, color).or(out);
         }
         out
     }
 
     /// The `Scale` and `Offset` rows under a UDim.
     #[allow(clippy::too_many_arguments)]
-    fn udim_parts(&mut self, p: &mut Painter, key: &str, depth: f32, u: UDim, all: &[UDim], ro: bool, color: Color32) -> Option<UDimSubEdit> {
+    fn udim_parts(&mut self, p: &mut Painter, key: &str, depth: f32, u: UDim, mixed_pair: (bool, bool), ro: bool, color: Color32) -> Option<UDimSubEdit> {
         let mut out = None;
         for (i, label) in ["Scale", "Offset"].iter().enumerate() {
             let k = format!("{key}.{label}");
             let (r, vv, resp) = Self::cells(p, &k);
             Self::name_text(p, r, depth, label, color, None);
-            let comp_mixed = all.len() > 1 && all.iter().skip(1).any(|o| {
-                if i == 0 { (o.scale - u.scale).abs() > 1e-5 } else { o.offset != u.offset }
-            });
+            let comp_mixed = if i == 0 { mixed_pair.0 } else { mixed_pair.1 };
             let shown = if comp_mixed {
                 String::new()
             } else if i == 0 {
@@ -2424,7 +3008,7 @@ impl Editor {
         Self::name_text(p, row_rect, 1.0, "Preview", text(), None);
         self.props.drawn.push("Preview".to_string());
 
-        let edit = self.game.editor_interactions_enabled();
+        let edit = self.game.play.is_none();
         let (playing, pos, len) = self.game.edit_audio.preview_state(r);
         let btn = Rect::from_min_size(Pos2::new(v.min.x + 1.0, v.center().y - 9.0), Vec2::splat(18.0));
         let slider = Rect::from_min_max(Pos2::new(btn.max.x + 6.0, v.min.y + 1.0), Pos2::new(v.max.x, v.max.y - 1.0));
@@ -2533,7 +3117,8 @@ impl Editor {
         self.ui_rects.insert("props.slider", slider);
         self.ui_rects.insert("props.spin", spin);
         let painter = p.ui.painter().clone();
-        painter.rect_filled(cell, 0.0, ps::SPIN_BG);
+        let spin_bg = if is_dark_theme() { ps::SPIN_BG } else { rustudio_engine::theme::panel_alt() };
+        painter.rect_filled(cell, 0.0, spin_bg);
         let arrows = Rect::from_min_max(Pos2::new(spin.max.x - 12.0, spin.min.y), spin.max);
         let up = Rect::from_min_max(arrows.min, Pos2::new(arrows.max.x, arrows.center().y));
         let down = Rect::from_min_max(Pos2::new(arrows.min.x, arrows.center().y), arrows.max);
@@ -2876,6 +3461,16 @@ impl Editor {
         }
     }
 
+    /// Drives the floating "Select Color" dialog when opened from the Mobile
+    /// Tool Settings bar while the Properties drawer is closed.
+    pub(crate) fn mobile_color_dialog_ui(&mut self, ctx: &egui::Context) {
+        if self.props.color_dialog.is_none() {
+            return;
+        }
+        let mut edits = Vec::new();
+        self.color_editors_ui(ctx, &mut edits);
+    }
+
     /// The BrickColor popup and the Select Color dialog, when open.
     fn color_editors_ui(&mut self, ctx: &egui::Context, edits: &mut Vec<Edit>) {
         use crate::color_editors::{brick_popup_ui, color_dialog_ui, BrickPick, DialogOut};
@@ -2976,7 +3571,7 @@ impl Editor {
             Frame::ModelOrigin | Frame::WorldPivot => cf_of(self.game.doc.prop(r, "WorldPivotData")).or_else(|| {
                 let pp = match self.game.doc.prop(r, "PrimaryPart") {
                     Some(Variant::Ref(p)) if p.is_some() => p,
-                    _ => self.selected_parts().first().copied()?,
+                    _ => self.selected_parts_shared().first().copied()?,
                 };
                 cf_of(self.game.doc.prop(pp, "CFrame"))
             }),
@@ -3011,7 +3606,8 @@ impl Editor {
         }
         if tags.is_empty() {
             let (r, _, _) = Self::cells(p, "tags:none");
-            Self::name_text(p, r, -0.5, "No Tags have been added yet", read_only().gamma_multiply(1.6), None);
+            let empty_col = if is_dark_theme() { read_only().gamma_multiply(1.6) } else { read_only() };
+            Self::name_text(p, r, -0.5, "No Tags have been added yet", empty_col, None);
         }
         for t in tags {
             let (r, v, resp) = Self::cells(p, &format!("tag:{t}"));
@@ -3041,7 +3637,8 @@ impl Editor {
         };
         if attrs.is_empty() {
             let (r, _, _) = Self::cells(p, "attrs:none");
-            Self::name_text(p, r, -0.5, "No Attribute has been added yet", read_only().gamma_multiply(1.6), None);
+            let empty_col = if is_dark_theme() { read_only().gamma_multiply(1.6) } else { read_only() };
+            Self::name_text(p, r, -0.5, "No Attribute has been added yet", empty_col, None);
         }
         for (k, v) in attrs {
             let (r, vr, _) = Self::cells(p, &format!("attr:{k}"));
@@ -3182,21 +3779,44 @@ impl Editor {
                     let changes = collision_fidelity_prop_changes(&self.game.doc, sel, e);
                     self.game.doc.set_props("Set CollisionFidelity", changes, None);
                 }
-                // Ticking CustomPhysicalProperties starts from Plastic's values
-                // (density 0.7, friction 0.3, elasticity 0.5, weights 1).
+                // Ticking CustomPhysicalProperties seeds each part from its
+                // material's physical properties (or resets to Default).
                 Edit::Prop(name, Variant::Bool(on)) if name == "CustomPhysicalProperties" => {
-                    let v = Variant::PhysicalProperties(if on {
-                        PhysicalProperties::Custom(CustomPhysicalProperties::new(0.7, 0.3, 0.5, 1.0, 1.0, 1.0))
-                    } else {
-                        PhysicalProperties::Default
-                    });
-                    let changes = sel
+                    let changes: Vec<_> = sel
                         .iter()
                         .copied()
                         .filter(|r| self.game.doc.class_of(*r).is_some_and(|c| doc::is_a(&c, "BasePart")))
-                        .map(|r| (r, ustr("CustomPhysicalProperties"), v.clone()))
+                        .map(|r| {
+                            let v = Variant::PhysicalProperties(if on {
+                                let a = part_phys_array(&self.game.doc, r);
+                                PhysicalProperties::Custom(CustomPhysicalProperties::new(
+                                    a[0], a[1], a[2], a[3], a[4], a[5],
+                                ))
+                            } else {
+                                PhysicalProperties::Default
+                            });
+                            (r, ustr("CustomPhysicalProperties"), v)
+                        })
                         .collect();
                     self.game.doc.set_props("Set CustomPhysicalProperties", changes, None);
+                }
+                Edit::CustomPhysField(idx, val) => {
+                    let changes: Vec<_> = sel
+                        .iter()
+                        .copied()
+                        .filter(|r| self.game.doc.class_of(*r).is_some_and(|c| doc::is_a(&c, "BasePart")))
+                        .map(|r| {
+                            let mut a = part_phys_array(&self.game.doc, r);
+                            a[idx] = val;
+                            let v = Variant::PhysicalProperties(PhysicalProperties::Custom(
+                                CustomPhysicalProperties::new(a[0], a[1], a[2], a[3], a[4], a[5]),
+                            ));
+                            (r, ustr("CustomPhysicalProperties"), v)
+                        })
+                        .collect();
+                    if !changes.is_empty() {
+                        self.game.doc.set_props("Set CustomPhysicalProperties", changes, None);
+                    }
                 }
                 // Editing AudioContent on Sound / AudioPlayer keeps legacy
                 // SoundId / Asset in sync (Roblox treats the pair as one property).
@@ -3729,45 +4349,89 @@ fn is_non_default(class: &str, name: &str, value: &Variant, ro: bool) -> bool {
 }
 
 /// A property with no stored value and no default in the reflection
-/// database (IgnoreGuiInset, AbsoluteSize…): the empty value of its type.
+/// database (IgnoreGuiInset, AbsoluteSize, Folder.IconTint…): the empty value of its type.
 fn typed_empty(class: &str, prop: &str) -> Option<Variant> {
     use rbx_dom_weak::types::VariantType as T;
     let db = doc::db();
-    let desc = db.classes.get(class)?;
-    let dt = db.superclasses_iter(desc).find_map(|c| Some(&c.properties.get(prop)?.data_type))?;
-    match dt {
-        rbx_reflection::DataType::Enum(_) => Some(Variant::Enum(Enum::from_u32(0))),
-        rbx_reflection::DataType::Value(ty) => Some(match ty {
-            T::Bool => Variant::Bool(false),
-            T::Float32 => Variant::Float32(0.0),
-            T::Float64 => Variant::Float64(0.0),
-            T::Int32 => Variant::Int32(0),
-            T::Int64 => Variant::Int64(0),
-            T::String => Variant::String(String::new()),
-            T::Vector2 => Variant::Vector2(Vector2::new(0.0, 0.0)),
-            T::Vector3 => Variant::Vector3(rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0)),
-            T::UDim => Variant::UDim(UDim::new(0.0, 0)),
-            T::UDim2 => Variant::UDim2(UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0))),
-            T::Rect => Variant::Rect(RbxRect::new(Vector2::new(0.0, 0.0), Vector2::new(0.0, 0.0))),
-            T::NumberRange => Variant::NumberRange(NumberRange::new(0.0, 0.0)),
-            T::NumberSequence => Variant::NumberSequence(NumberSequence {
-                keypoints: vec![NumberSequenceKeypoint::new(0.0, 0.0, 0.0), NumberSequenceKeypoint::new(1.0, 0.0, 0.0)],
-            }),
-            T::ColorSequence => Variant::ColorSequence(ColorSequence {
-                keypoints: vec![
-                    ColorSequenceKeypoint::new(0.0, Color3::new(1.0, 1.0, 1.0)),
-                    ColorSequenceKeypoint::new(1.0, Color3::new(1.0, 1.0, 1.0)),
-                ],
-            }),
-            T::Color3 => Variant::Color3(Color3::new(1.0, 1.0, 1.0)),
-            T::Font => Variant::Font(RbxFont::regular("rbxasset://fonts/families/SourceSansPro.json")),
-            T::Ref => Variant::Ref(Ref::none()),
-            T::Content => Variant::Content(rbx_dom_weak::types::Content::from(String::new())),
-            T::ContentId => Variant::ContentId(String::new().into()),
-            _ => return None,
-        }),
-        _ => None,
+    if let Some(desc) = db.classes.get(class) {
+        if let Some(dt) = db.superclasses_iter(desc).find_map(|c| Some(&c.properties.get(prop)?.data_type)) {
+            return match dt {
+                rbx_reflection::DataType::Enum(_) => Some(Variant::Enum(Enum::from_u32(0))),
+                rbx_reflection::DataType::Value(ty) => Some(match ty {
+                    T::Bool => Variant::Bool(false),
+                    T::Float32 => Variant::Float32(0.0),
+                    T::Float64 => Variant::Float64(0.0),
+                    T::Int32 => Variant::Int32(0),
+                    T::Int64 => Variant::Int64(0),
+                    T::String => Variant::String(String::new()),
+                    T::Vector2 => Variant::Vector2(Vector2::new(0.0, 0.0)),
+                    T::Vector3 => Variant::Vector3(rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0)),
+                    T::UDim => Variant::UDim(UDim::new(0.0, 0)),
+                    T::UDim2 => Variant::UDim2(UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0))),
+                    T::Rect => Variant::Rect(RbxRect::new(Vector2::new(0.0, 0.0), Vector2::new(0.0, 0.0))),
+                    T::NumberRange => Variant::NumberRange(NumberRange::new(0.0, 0.0)),
+                    T::NumberSequence => Variant::NumberSequence(NumberSequence {
+                        keypoints: vec![NumberSequenceKeypoint::new(0.0, 0.0, 0.0), NumberSequenceKeypoint::new(1.0, 0.0, 0.0)],
+                    }),
+                    T::ColorSequence => Variant::ColorSequence(ColorSequence {
+                        keypoints: vec![
+                            ColorSequenceKeypoint::new(0.0, Color3::new(1.0, 1.0, 1.0)),
+                            ColorSequenceKeypoint::new(1.0, Color3::new(1.0, 1.0, 1.0)),
+                        ],
+                    }),
+                    T::Color3 => Variant::Color3(Color3::new(1.0, 1.0, 1.0)),
+                    T::Font => Variant::Font(RbxFont::regular("rbxasset://fonts/families/SourceSansPro.json")),
+                    T::Ref => Variant::Ref(Ref::none()),
+                    T::Content => Variant::Content(rbx_dom_weak::types::Content::from(String::new())),
+                    T::ContentId => Variant::ContentId(String::new().into()),
+                    _ => return None,
+                }),
+                _ => None,
+            };
+        }
     }
+    // Fall back to the Studio API dump when rbx_reflection_database predates the property
+    // (e.g. Folder.IconTint: Color3).
+    let api = rustudio_core::api::get()?;
+    let mut cur = Some(class);
+    while let Some(c) = cur {
+        let k = api.classes.get(c)?;
+        if let Some(m) = k.members.get(prop) {
+            let (cat, ty_name) = m.value_type.as_ref().map(|(a, b)| (a.as_str(), b.as_str()))?;
+            return match (cat, ty_name) {
+                ("Enum", _) => Some(Variant::Enum(Enum::from_u32(0))),
+                ("Class", _) => Some(Variant::Ref(Ref::none())),
+                ("Primitive", "bool") => Some(Variant::Bool(false)),
+                ("Primitive", "float") => Some(Variant::Float32(0.0)),
+                ("Primitive", "double") => Some(Variant::Float64(0.0)),
+                ("Primitive", "int") => Some(Variant::Int32(0)),
+                ("Primitive", "int64") => Some(Variant::Int64(0)),
+                ("Primitive", "string") => Some(Variant::String(String::new())),
+                ("DataType", "Color3") => Some(Variant::Color3(Color3::new(1.0, 1.0, 1.0))),
+                ("DataType", "Vector2") => Some(Variant::Vector2(Vector2::new(0.0, 0.0))),
+                ("DataType", "Vector3") => Some(Variant::Vector3(rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0))),
+                ("DataType", "UDim") => Some(Variant::UDim(UDim::new(0.0, 0))),
+                ("DataType", "UDim2") => Some(Variant::UDim2(UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0)))),
+                ("DataType", "Rect") => Some(Variant::Rect(RbxRect::new(Vector2::new(0.0, 0.0), Vector2::new(0.0, 0.0)))),
+                ("DataType", "NumberRange") => Some(Variant::NumberRange(NumberRange::new(0.0, 0.0))),
+                ("DataType", "NumberSequence") => Some(Variant::NumberSequence(NumberSequence {
+                    keypoints: vec![NumberSequenceKeypoint::new(0.0, 0.0, 0.0), NumberSequenceKeypoint::new(1.0, 0.0, 0.0)],
+                })),
+                ("DataType", "ColorSequence") => Some(Variant::ColorSequence(ColorSequence {
+                    keypoints: vec![
+                        ColorSequenceKeypoint::new(0.0, Color3::new(1.0, 1.0, 1.0)),
+                        ColorSequenceKeypoint::new(1.0, Color3::new(1.0, 1.0, 1.0)),
+                    ],
+                })),
+                ("DataType", "Font") => Some(Variant::Font(RbxFont::regular("rbxasset://fonts/families/SourceSansPro.json"))),
+                ("DataType", "Content") => Some(Variant::Content(rbx_dom_weak::types::Content::from(String::new()))),
+                ("DataType", "ContentId") => Some(Variant::ContentId(String::new().into())),
+                _ => None,
+            };
+        }
+        cur = k.superclass.as_deref();
+    }
+    None
 }
 
 /// Studio's single-number UDim heuristic: `|v| <= 1.0` or containing `'.'` is treated as Scale;
@@ -4638,5 +5302,156 @@ mod tests {
         assert_eq!(c0, c2, "Color row shifted while editing");
         assert_eq!(m0, m2, "Material row shifted down while Color was being edited");
         assert_eq!(v0, v2, "MaterialVariant row shifted down while Color was being edited");
+    }
+
+    #[test]
+    fn divider_and_elision_prevent_mid_character_property_label_clipping() {
+        // Typical desktop/mobile properties width (~250px): MaterialVariant gets room
+        // without starving the value column.
+        let r250 = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(250.0, 22.0));
+        let div250 = super::divider_x(r250);
+        assert!(div250 >= 134.0, "name column should give MaterialVariant breathing room, got {div250}");
+        assert!(r250.max.x - div250 >= 104.0, "value column must not be starved, got {}", r250.max.x - div250);
+
+        // Wide panel (320px): clean 50/50 split.
+        let r320 = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(320.0, 22.0));
+        assert_eq!(super::divider_x(r320), 160.0);
+
+        // Narrow panel (180px): gracefully keeps 50/50 without panicking or starving values.
+        let r180 = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(180.0, 22.0));
+        assert_eq!(super::divider_x(r180), 90.0);
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let max_w_250 = div250 - super::INDENT - super::LABEL_RIGHT_PAD;
+            let mv = super::layout_elided_label(
+                ui,
+                "MaterialVariant",
+                egui::FontId::proportional(super::FONT),
+                egui::Color32::WHITE,
+                max_w_250,
+            );
+            assert!(!mv.elided, "MaterialVariant should fit cleanly at 250px (max_w={max_w_250}, size={:?})", mv.size());
+
+            // Long ScreenGui label at narrow width cleanly elides with '…' instead of hard-clipping.
+            let max_w_narrow = 82.0;
+            let sac = super::layout_elided_label(
+                ui,
+                "SafeAreaCompatibility",
+                egui::FontId::proportional(super::FONT),
+                egui::Color32::WHITE,
+                max_w_narrow,
+            );
+            assert!(sac.elided, "SafeAreaCompatibility must elide at narrow width");
+            assert!(
+                sac.size().x <= max_w_narrow + 1.0,
+                "elided galley must fit within max_width with padding before divider: {} > {}",
+                sac.size().x,
+                max_w_narrow
+            );
+            assert!(
+                sac.rows.first().is_some_and(|row| row.text().ends_with('…')),
+                "elided label must end with ellipsis, got {:?}",
+                sac.rows.first().map(|r| r.text())
+            );
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn row_sel_contrast_keeps_labels_legible_in_light_and_dark_themes() {
+        let light_sel = egui::Color32::from_rgb(0xcc, 0xe2, 0xff);
+        let light_text = egui::Color32::from_rgb(0x1b, 0x1d, 0x22);
+        let fg_light = super::contrast_fg_on(light_sel, egui::Color32::WHITE, light_text, egui::Color32::WHITE);
+        assert_eq!(fg_light, light_text);
+        assert!(super::contrast_ratio(fg_light, light_sel) >= 7.0);
+
+        let dark_sel = egui::Color32::from_rgb(19, 35, 93);
+        let dark_ro = egui::Color32::from_rgb(73, 77, 90);
+        let fg_dark_ro = super::contrast_fg_on(dark_sel, dark_ro, egui::Color32::from_rgb(188, 190, 200), egui::Color32::WHITE);
+        assert!(super::contrast_ratio(fg_dark_ro, dark_sel) >= 7.0);
+    }
+
+    #[test]
+    fn folder_icon_tint_resolves_as_editable_color3() {
+        assert!(
+            super::has_prop("Folder", "IconTint"),
+            "Folder.IconTint must be recognized via API dump fallback"
+        );
+        match super::typed_empty("Folder", "IconTint") {
+            Some(rbx_types::Variant::Color3(c)) => {
+                assert!((c.r - 1.0).abs() < 1e-5 && (c.g - 1.0).abs() < 1e-5 && (c.b - 1.0).abs() < 1e-5);
+            }
+            other => panic!("expected Color3 default for Folder.IconTint, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fast_is_prop_mixed_and_cached_assembly_match_bruteforce() {
+        use glam::Vec3;
+        use rbx_dom_weak::InstanceBuilder;
+        use rbx_types::Variant;
+        use rustudio_core::math::rv3;
+
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = rustudio_core::doc::Document::new_place();
+        let ws = ed.game.doc.workspace().unwrap();
+        let mut parts = Vec::new();
+        for i in 0..64 {
+            let p = ed.game.doc.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_name(if i < 32 { "Same" } else { "Other" })
+                    .with_property("Size", Variant::Vector3(rv3(Vec3::new(2.0, 2.0, 2.0))))
+                    .with_property("Anchored", Variant::Bool(true))
+                    .with_property("Transparency", Variant::Float32(if i == 63 { 0.5 } else { 0.0 })),
+            );
+            parts.push(p);
+        }
+        // Weld two parts together to exercise the linked assembly path alongside unlinked parts.
+        ed.game.doc.insert(
+            parts[0],
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", Variant::Ref(parts[0]))
+                .with_property("Part1", Variant::Ref(parts[1]))
+                .with_property("Enabled", Variant::Bool(true)),
+        );
+
+        let same_slice = &parts[..32];
+        let all_slice = &parts[..];
+        for name in [
+            "Name",
+            "ClassName",
+            "Parent",
+            "Anchored",
+            "Transparency",
+            "Size",
+            "CanCollide",
+            "Mass",
+            "AssemblyMass",
+            "AssemblyRootPart",
+        ] {
+            for sel in [same_slice, all_slice] {
+                let first = sel[0];
+                let first_cls = ed.game.doc.class_of(first).unwrap().to_string();
+                let first_val = ed.prop_value(first, &first_cls, name);
+                let fast = ed.is_prop_mixed(sel, first_val.as_ref(), name);
+                let slow = sel[1..].iter().any(|&r| {
+                    let c = ed.game.doc.class_of(r).unwrap().to_string();
+                    let other = ed.prop_value(r, &c, name);
+                    !super::opt_variant_eq(first_val.as_ref(), other.as_ref())
+                });
+                assert_eq!(fast, slow, "is_prop_mixed mismatch for `{name}` (len={})", sel.len());
+            }
+        }
+        assert!(!ed.is_prop_mixed(same_slice, ed.prop_value(parts[0], "Part", "Name").as_ref(), "Name"));
+        assert!(ed.is_prop_mixed(all_slice, ed.prop_value(parts[0], "Part", "Name").as_ref(), "Name"));
+        assert!(!ed.is_prop_mixed(same_slice, ed.prop_value(parts[0], "Part", "Transparency").as_ref(), "Transparency"));
+        assert!(ed.is_prop_mixed(all_slice, ed.prop_value(parts[0], "Part", "Transparency").as_ref(), "Transparency"));
     }
 }

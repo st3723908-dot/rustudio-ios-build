@@ -35,6 +35,9 @@ fn left_out(class: &str, prop: &str) -> bool {
         // of legacy SoundId / Asset in Properties.
         || (prop == "SoundId" && is("Sound"))
         || (prop == "Asset" && is("AudioPlayer"))
+        // Decal/Texture ColorMap* are CanLoad=false/CanSave=false in Roblox;
+        // Texture / TextureContent is the canonical persisted property.
+        || (matches!(prop, "ColorMap" | "ColorMapContent") && is("Decal"))
         // shown as composite rows instead
         || (matches!(prop, "CFrame" | "PivotOffset" | "Origin" | "Position" | "Orientation") && is("BasePart"))
         || (matches!(prop, "Origin" | "WorldPivot") && is("Model"))

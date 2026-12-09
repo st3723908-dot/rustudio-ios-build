@@ -95,7 +95,7 @@ pub fn parse(bytes: &[u8]) -> Result<MeshData, String> {
 
 /// Metadata for a multi-LOD render mesh. Each consecutive pair of offsets
 /// bounds one LOD in faces, with three corners per face.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MeshLods {
     pub face_offsets: Vec<u32>,
     pub lod_type: u16,
@@ -117,15 +117,32 @@ fn parse_impl(bytes: &[u8], lods: Option<&mut MeshLods>) -> Result<MeshData, Str
         flate2::read::GzDecoder::new(bytes).take(64 * 1024 * 1024).read_to_end(&mut decoded).map_err(|e| e.to_string())?;
         return parse_impl(&decoded, lods);
     }
-    if bytes.starts_with(b"<roblox!") {
-        let dom = rbx_binary::from_reader(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    if bytes.starts_with(b"<roblox!") || bytes.starts_with(b"<roblox") {
+        let dom = if bytes.starts_with(b"<roblox!") {
+            rbx_binary::from_reader(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?
+        } else {
+            rbx_xml::from_reader_default(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?
+        };
+        let mut last_err = None;
         for inst in dom.descendants() {
             if inst.class != "PartOperationAsset" { continue; }
-            if let Some(rbx_dom_weak::types::Variant::BinaryString(blob)) = inst.properties.get(&"MeshData".into()) {
-                return parse_impl(blob.as_ref(), lods);
+            for prop in ["SolidMeshHolder", "MeshData2", "MeshData"] {
+                let raw: Option<&[u8]> = match inst.properties.get(&prop.into()) {
+                    Some(rbx_dom_weak::types::Variant::NetAssetRef(h)) if !h.data().is_empty() => Some(h.data()),
+                    Some(rbx_dom_weak::types::Variant::SharedString(s)) if !s.data().is_empty() => Some(s.data()),
+                    Some(rbx_dom_weak::types::Variant::BinaryString(b)) if !AsRef::<[u8]>::as_ref(b).is_empty() => Some(AsRef::<[u8]>::as_ref(b)),
+                    _ => None,
+                };
+                if let Some(blob) = raw {
+                    match parse_impl(blob, None) {
+                        Ok(m) if !m.positions.is_empty() => return Ok(m),
+                        Ok(_) => last_err = Some("PartOperationAsset: empty mesh".into()),
+                        Err(e) => last_err = Some(e),
+                    }
+                }
             }
         }
-        return Err("PartOperationAsset: missing MeshData".into());
+        return Err(last_err.unwrap_or_else(|| "PartOperationAsset: missing MeshData".into()));
     }
     if let Some(at) = solid_mesh_start(bytes) {
         parse_solid_mesh(&bytes[at..])
@@ -147,9 +164,9 @@ pub fn studio_format(bytes: &[u8]) -> bool {
         use std::io::Read;
         let mut head = Vec::new();
         let _ = flate2::read::GzDecoder::new(bytes).take(64).read_to_end(&mut head);
-        return studio_format(&head) || !head.is_empty() && head.starts_with(b"<roblox!");
+        return studio_format(&head) || !head.is_empty() && head.starts_with(b"<roblox");
     }
-    bytes.starts_with(b"<roblox!")
+    bytes.starts_with(b"<roblox")
         || solid_mesh_start(bytes).is_some()
         || is_csgmdl(bytes)
         || bytes.starts_with(b"version ")
@@ -945,7 +962,7 @@ fn parse_solid_mesh(b: &[u8]) -> Result<MeshData, String> {
     let mut r = Reader::new(b);
     r.take(9)?;
     let version = r.u32()?;
-    if version != 0 {
+    if version > 1 {
         return Err(format!("SolidMesh: version {version} isn't read yet"));
     }
     let vec3s = |r: &mut Reader| -> Result<Vec<Vec3>, String> {
@@ -988,6 +1005,9 @@ fn parse_solid_mesh(b: &[u8]) -> Result<MeshData, String> {
         out.push(p, nrm, uv);
     }
     let mut m = out.finish();
+    if m.positions.is_empty() || !m.positions.iter().all(|p| p.is_finite()) {
+        return Err("SolidMesh: empty or non-finite geometry".into());
+    }
     // Modern SolidMesh generates a plane for each triangle,
     // from its geometric normal, not the smooth corner normals.
     for tri in m.positions.chunks_exact(3) {
@@ -1112,10 +1132,10 @@ fn parse_csgmdl_legacy(bytes: &[u8], version: u32) -> Result<MeshData, String> {
 /// Version 4 uses the legacy reader with an explicit LOD array.
 fn parse_csgmdl(bytes: &[u8]) -> Result<MeshData, String> {
     let version = csgmdl_header(bytes).ok_or("CSGMDL: bad header")?;
-    if version == 2 || version == 4 {
+    if version == 2 || version == 3 || version == 4 {
         return parse_csgmdl_legacy(bytes, version);
     }
-    if version != 5 {
+    if version != 5 && version != 6 {
         return Err(format!("CSGMDL version {version} isn't read yet"));
     }
     let mut r = Reader::new(&bytes[10..]);
@@ -1210,6 +1230,9 @@ fn parse_csgmdl(bytes: &[u8]) -> Result<MeshData, String> {
         out.push(p, nrm, uv);
     }
     let mut m = out.finish();
+    if m.positions.is_empty() || !m.positions.iter().all(|p| p.is_finite()) {
+        return Err("CSGMDL: empty or non-finite geometry".into());
+    }
     m.projection_tags = corner_tags;
     if !colors.is_empty() {
         m.colors = corner_colors;
@@ -2459,7 +2482,25 @@ mod facs_tests {
         );
         assert!(union_mesh(&doc, ur).is_none());
 
-        let blob = b"SolidMesh\0\0\0\0".to_vec();
+        // Minimal valid 1-triangle SolidMesh blob (version 0).
+        let mut blob = Vec::new();
+        blob.extend_from_slice(b"SolidMesh");
+        blob.extend_from_slice(&0u32.to_le_bytes()); // version 0
+        blob.extend_from_slice(&3u64.to_le_bytes()); // 3 positions
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for c in p {
+                blob.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        blob.extend_from_slice(&0u64.to_le_bytes()); // normals
+        blob.extend_from_slice(&0u64.to_le_bytes()); // uvs
+        blob.extend_from_slice(&0u64.to_le_bytes()); // colors
+        blob.extend_from_slice(&3u64.to_le_bytes()); // 3 corner indices: 0, +1, +1
+        blob.extend_from_slice(&[0u8, 1u8, 1u8]);
+        blob.extend_from_slice(&0u64.to_le_bytes()); // normal_ix
+        blob.extend_from_slice(&0u64.to_le_bytes()); // uv_ix
+        blob.extend_from_slice(&0u64.to_le_bytes()); // color_ix
+
         let u2 = InstanceBuilder::new("UnionOperation")
             .with_property("MeshData", rbx_dom_weak::types::BinaryString::from(key));
         let u2r = u2.referent();
@@ -2473,6 +2514,19 @@ mod facs_tests {
         );
         let asset = union_mesh(&doc2, u2r).expect("CSGDictionaryService lookup");
         assert!(asset.id.starts_with("rbxtemp://rustudio/union/"));
+
+        // Unparseable embedded MeshData must fall back to AssetId / SolidModelContent
+        // instead of poisoning the part with a failing rbxtemp:// mesh id.
+        let u3 = InstanceBuilder::new("UnionOperation")
+            .with_property("MeshData", rbx_dom_weak::types::BinaryString::from(b"SolidMesh\x99\x00\x00\x00".to_vec()))
+            .with_property("AssetId", rbx_dom_weak::types::ContentId::from("rbxassetid://123456"));
+        let u3r = u3.referent();
+        let doc3 = Document::from_play_dom(
+            WeakDom::new(InstanceBuilder::new("DataModel").with_child(u3)),
+            "union-fallback".into(),
+        );
+        let fallback = union_mesh(&doc3, u3r).expect("AssetId fallback");
+        assert_eq!(fallback.id, "rbxassetid://123456");
     }
 }
 
@@ -2611,70 +2665,170 @@ fn union_suffix(doc: &Document, r: Ref) -> String {
 /// colours, so the union's own Color shows. With SmoothingAngle > 0 the id
 /// includes `#smooth=<tenths>` so normals smooth live.
 pub fn union_mesh(doc: &Document, r: Ref) -> Option<MeshAsset> {
-    let v = doc.prop(r, "SolidMeshHolder");
-    // The solved SolidMesh, else the legacy CSGMDL mesh (MeshData2 / MeshData).
-    let blob: Option<(Vec<u8>, String)> = match &v {
-        Some(Variant::NetAssetRef(h)) if !h.data().is_empty() => Some((
-            h.data().to_vec(),
-            h.hash().as_bytes().iter().take(16).map(|b| format!("{b:02x}")).collect(),
-        )),
-        _ => match doc.prop(r, "MeshData2") {
-            Some(Variant::SharedString(s)) if !s.data().is_empty() => {
-                Some((s.data().to_vec(), s.hash().as_bytes().iter().take(16).map(|b| format!("{b:02x}")).collect()))
-            }
-            _ => match doc.prop(r, "MeshData") {
-                Some(Variant::BinaryString(b)) if !AsRef::<[u8]>::as_ref(&b).is_empty() => {
-                    let raw: &[u8] = AsRef::<[u8]>::as_ref(&b);
-                    if raw.starts_with(b"CSGK") && raw.len() <= 64 {
-                        // Legacy CSG dictionary key (`CSGK<md5>`), not raw mesh bytes:
-                        // resolve via CSGDictionaryService if present, else fall back to Content.
-                        csg_dictionary_blob(doc, raw).map(|data| {
-                            let h = blake3_hex(&data);
-                            (data, h)
-                        })
-                    } else {
-                        let data: Vec<u8> = raw.to_vec();
-                        let h = blake3_hex(&data);
-                        Some((data, h))
-                    }
-                }
-                _ => None,
-            },
-        },
-    };
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static VALID_BLOB: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
+
     let suffix = union_suffix(doc, r);
-    let Some((bytes, hash)) = blob else {
-        let mut id = content_string(doc.prop(r, "Content"))?;
-        id.push_str(&suffix);
-        return Some(MeshAsset { id, fit_to_part: true, scale: Vec3::ONE, offset: Vec3::ZERO, vertex_colors: true, origin: false });
-    };
-    if std::env::var_os("RUSTUDIO_UNION_DENSITY_TRACE").is_some() {
-        static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
-        if SEEN.get_or_init(Default::default).lock().unwrap().insert(hash.clone()) {
-            if let Ok(m) = crate::mesh::parse(&bytes) {
-                eprintln!("UNION_DENSITY {hash} size={:?} initial={:?} mesh_size={:?} bounds={:?}..{:?} tags={:?} (UV: signed projection of normalized_position * Size; material multiplier=pack.tiling / studs_per_tile)", doc.prop(r,"Size"), doc.prop(r,"InitialSize"), doc.prop(r,"MeshSize"), m.min, m.max, { let mut counts = [0usize; 16]; for &t in &m.projection_tags { counts[t as usize] += 1; } counts });
+
+    // Check one embedded blob candidate lazily: fast-path if already registered,
+    // cache parse validity by hash so `crate::mesh::parse` runs at most once per
+    // unique blob, and only copy bytes when registering for the first time.
+    let try_candidate = |raw: &[u8], pre_hash: Option<String>| -> Option<MeshAsset> {
+        if raw.is_empty() {
+            return None;
+        }
+        let (bytes, hash): (std::borrow::Cow<'_, [u8]>, String) =
+            if raw.starts_with(b"CSGK") && raw.len() <= 64 {
+                // Legacy CSG dictionary key (`CSGK<md5>`), not raw mesh bytes:
+                // resolve via CSGDictionaryService / NonReplicatedCSGDictionaryService.
+                let data = csg_dictionary_blob(doc, raw)?;
+                let h = blake3_hex(&data);
+                (std::borrow::Cow::Owned(data), h)
+            } else {
+                let h = pre_hash.unwrap_or_else(|| blake3_hex(raw));
+                (std::borrow::Cow::Borrowed(raw), h)
+            };
+
+        let base = format!("rbxtemp://rustudio/union/{hash}");
+        if let Some(existing) = crate::assets::generated(&base) {
+            let id = if suffix.is_empty() {
+                base
+            } else {
+                let id = format!("{base}{suffix}");
+                if crate::assets::generated(&id).is_none() {
+                    crate::assets::register_generated(&id, (*existing).clone());
+                }
+                id
+            };
+            return Some(MeshAsset {
+                id,
+                fit_to_part: true,
+                scale: Vec3::ONE,
+                offset: Vec3::ZERO,
+                vertex_colors: true,
+                origin: false,
+            });
+        }
+
+        let cached_valid = VALID_BLOB
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|m| m.get(&hash).copied()));
+        let valid = match cached_valid {
+            Some(v) => v,
+            None => {
+                let v = crate::mesh::parse(&bytes).is_ok_and(|m| !m.positions.is_empty());
+                if let Ok(mut g) = VALID_BLOB.lock() {
+                    g.get_or_insert_with(HashMap::new).insert(hash.clone(), v);
+                }
+                v
+            }
+        };
+        if !valid {
+            return None;
+        }
+
+        if std::env::var_os("RUSTUDIO_UNION_DENSITY_TRACE").is_some() {
+            static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+                std::sync::OnceLock::new();
+            if SEEN.get_or_init(Default::default).lock().unwrap().insert(hash.clone()) {
+                if let Ok(m) = crate::mesh::parse(&bytes) {
+                    eprintln!(
+                        "UNION_DENSITY {hash} size={:?} initial={:?} mesh_size={:?} bounds={:?}..{:?} tags={:?} (UV: signed projection of normalized_position * Size; material multiplier=pack.tiling / studs_per_tile)",
+                        doc.prop(r, "Size"),
+                        doc.prop(r, "InitialSize"),
+                        doc.prop(r, "MeshSize"),
+                        m.min,
+                        m.max,
+                        {
+                            let mut counts = [0usize; 16];
+                            for &t in &m.projection_tags {
+                                counts[t as usize] += 1;
+                            }
+                            counts
+                        }
+                    );
+                }
             }
         }
-    }
-    let base = format!("rbxtemp://rustudio/union/{hash}");
-    if crate::assets::generated(&base).is_none() {
-        crate::assets::register_generated(&base, bytes.clone());
-    }
-    let id = if suffix.is_empty() {
-        base
-    } else {
+
+        let data = bytes.into_owned();
+        if suffix.is_empty() {
+            crate::assets::register_generated(&base, data);
+            return Some(MeshAsset {
+                id: base,
+                fit_to_part: true,
+                scale: Vec3::ONE,
+                offset: Vec3::ZERO,
+                vertex_colors: true,
+                origin: false,
+            });
+        }
+        crate::assets::register_generated(&base, data.clone());
         let id = format!("{base}{suffix}");
         if crate::assets::generated(&id).is_none() {
-            crate::assets::register_generated(&id, bytes);
+            crate::assets::register_generated(&id, data);
         }
-        id
+        Some(MeshAsset {
+            id,
+            fit_to_part: true,
+            scale: Vec3::ONE,
+            offset: Vec3::ZERO,
+            vertex_colors: true,
+            origin: false,
+        })
     };
+
+    // Try embedded blobs in priority order (SolidMeshHolder -> MeshData2 -> MeshData),
+    // verifying each parses to non-empty geometry so an unreadable/placeholder blob
+    // cleanly falls through to older embedded blobs or the cloud AssetId / SolidModelContent.
+    if let Some(Variant::NetAssetRef(h)) = doc.prop(r, "SolidMeshHolder") {
+        let hash = h.hash().as_bytes().iter().take(16).map(|b| format!("{b:02x}")).collect();
+        if let Some(asset) = try_candidate(h.data(), Some(hash)) {
+            return Some(asset);
+        }
+    }
+    match doc.prop(r, "MeshData2") {
+        Some(Variant::SharedString(s)) => {
+            let hash = s.hash().as_bytes().iter().take(16).map(|b| format!("{b:02x}")).collect();
+            if let Some(asset) = try_candidate(s.data(), Some(hash)) {
+                return Some(asset);
+            }
+        }
+        Some(Variant::BinaryString(b)) => {
+            if let Some(asset) = try_candidate(AsRef::<[u8]>::as_ref(&b), None) {
+                return Some(asset);
+            }
+        }
+        _ => {}
+    }
+    match doc.prop(r, "MeshData") {
+        Some(Variant::BinaryString(b)) => {
+            if let Some(asset) = try_candidate(AsRef::<[u8]>::as_ref(&b), None) {
+                return Some(asset);
+            }
+        }
+        Some(Variant::SharedString(s)) => {
+            let hash = s.hash().as_bytes().iter().take(16).map(|b| format!("{b:02x}")).collect();
+            if let Some(asset) = try_candidate(s.data(), Some(hash)) {
+                return Some(asset);
+            }
+        }
+        _ => {}
+    }
+
+    let mut id = content_string(doc.prop(r, "AssetId"))
+        .or_else(|| content_string(doc.prop(r, "SolidModelContent")))
+        .or_else(|| content_string(doc.prop(r, "Content")))?;
+    id.push_str(&suffix);
     Some(MeshAsset {
         id,
         fit_to_part: true,
         scale: Vec3::ONE,
         offset: Vec3::ZERO,
-        vertex_colors: true, origin: false,
+        vertex_colors: true,
+        origin: false,
     })
 }
 

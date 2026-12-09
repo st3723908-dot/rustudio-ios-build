@@ -865,8 +865,12 @@ pub fn handle_viewport_interaction(
                 };
 
                 if let Some(delta) = global_delta {
-                    if !state.read_only && state.playback.play_state == PlayState::Pause {
-                        // Add ONE undo waypoint on drag start/first move.
+                    if !state.read_only
+                        && state.playback.play_state == PlayState::Pause
+                        && (drag.amount.abs() > 1e-4 || state.viewport_dragger.has_drag_waypoint)
+                    {
+                        // Add ONE undo waypoint on the first actual move/rotate so
+                        // clicking a gizmo handle without moving never pushes a no-op waypoint.
                         if !state.viewport_dragger.has_drag_waypoint {
                             state.add_waypoint();
                             state.viewport_dragger.has_drag_waypoint = true;
@@ -1086,11 +1090,10 @@ pub fn handle_viewport_interaction(
                     })
                 });
 
-                // Push ONE undo waypoint at drag start (`TransformHandlesImplementation:beginDrag`).
-                state.add_waypoint();
-                state.viewport_dragger.has_drag_waypoint = true;
+                // Defer pushing the undo waypoint until the first non-zero drag move
+                // so a stationary click on a gizmo handle doesn't push a no-op waypoint.
+                state.viewport_dragger.has_drag_waypoint = false;
                 state.viewport_dragger.dragging = true;
-                action.commit_waypoint = true;
 
                 active_drag = Some(ActiveGizmoDrag {
                     handle,

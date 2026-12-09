@@ -73,6 +73,10 @@ pub struct ManageUi {
     pub import_report: Option<String>,
     /// Set by Manage Plugins on Web when the user clicks "Import Local Plugin…".
     pub import_local_requested: bool,
+    /// Visible feedback banner in Manage Plugins after an import attempt: `(message, is_error)`.
+    pub import_status: Option<(String, bool)>,
+    /// Snapshot `(existing_local_ids, debug_ring_len)` taken when local import starts.
+    import_local_watch: Option<(std::collections::HashSet<String>, usize)>,
     pub publish: Option<PublishDialog>,
     icons: std::collections::HashMap<u64, egui::TextureHandle>,
 }
@@ -88,10 +92,38 @@ pub struct PublishDialog {
     pub error: Option<String>,
 }
 
-const BLUE: Color32 = Color32::from_rgb(51, 95, 255);
+#[inline]
+fn accent_blue() -> Color32 {
+    theme::accent()
+}
+
 /// Studio's switch is green when on.
-const GREEN: Color32 = Color32::from_rgb(0, 176, 111);
-const LINK: Color32 = Color32::from_rgb(102, 145, 255);
+#[inline]
+fn switch_green() -> Color32 {
+    if theme::is_dark() {
+        Color32::from_rgb(0, 176, 111)
+    } else {
+        theme::success()
+    }
+}
+
+#[inline]
+fn link_color() -> Color32 {
+    if theme::is_dark() {
+        Color32::from_rgb(102, 145, 255)
+    } else {
+        theme::accent()
+    }
+}
+
+#[inline]
+fn is_syncing(m: &PluginManager, client: Option<&SharedClient>) -> bool {
+    m.synced.is_none()
+        && m.signed_in
+        && m.loading_on()
+        && client.is_some()
+        && m.store.user_id != 0
+}
 
 /// Studio's toggle switch.
 fn switch(ui: &mut egui::Ui, on: bool, enabled: bool) -> egui::Response {
@@ -106,7 +138,12 @@ fn switch_sized(ui: &mut egui::Ui, on: bool, enabled: bool, size: Vec2) -> egui:
     let (r, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
     let p = ui.painter();
     let rad = size.y * 0.5;
-    let bg = if on { GREEN } else { Color32::from_rgb(110, 110, 110) };
+    let off_bg = if theme::is_dark() {
+        Color32::from_rgb(110, 110, 110)
+    } else {
+        Color32::from_rgb(168, 174, 184)
+    };
+    let bg = if on { switch_green() } else { off_bg };
     p.rect_filled(r, rad, if enabled { bg } else { bg.gamma_multiply(0.5) });
     let x = if on { r.right() - rad } else { r.left() + rad };
     p.circle_filled(egui::pos2(x, r.center().y), rad - 2.5, Color32::WHITE);
@@ -124,6 +161,16 @@ fn date(iso: &str) -> String {
 }
 
 impl ManageUi {
+    fn arm_local_import_watch(&mut self, list: &[PluginSource]) {
+        let existing = list
+            .iter()
+            .filter(|p| p.kind == PluginKind::Local)
+            .map(|p| p.id.clone())
+            .collect();
+        self.import_local_watch = Some((existing, rustudio_core::log::debug_entry_count()));
+        self.import_status = None;
+    }
+
     fn icon(&mut self, ctx: &egui::Context, pngs: &std::collections::HashMap<u64, Vec<u8>>, id: u64) -> Option<egui::TextureHandle> {
         if let Some(t) = self.icons.get(&id) {
             return Some(t.clone());
@@ -160,6 +207,37 @@ pub fn show_with_suite(
     }
     let mut open = true;
     let list = m.store.list();
+    if let Some((prev_ids, prev_log_len)) = m.ui.import_local_watch.clone() {
+        let added: Vec<String> = list
+            .iter()
+            .filter(|p| p.kind == PluginKind::Local && !prev_ids.contains(&p.id))
+            .map(|p| p.name.clone())
+            .collect();
+        let cur_log_len = rustudio_core::log::debug_entry_count();
+        let mut err_msg: Option<String> = None;
+        if cur_log_len != prev_log_len {
+            let snap = rustudio_core::log::debug_snapshot("", None, &[]);
+            if let Some(line) = snap
+                .lines()
+                .rev()
+                .take(16)
+                .find(|l| l.contains("Import Local Plugin") && l.contains("[error]"))
+            {
+                let clean = line
+                    .split_once("Import Local Plugin")
+                    .map(|(_, rest)| format!("Import Local Plugin{rest}"))
+                    .unwrap_or_else(|| line.to_string());
+                err_msg = Some(clean);
+            }
+        }
+        if let Some(msg) = err_msg {
+            m.ui.import_status = Some((msg, true));
+            m.ui.import_local_watch = None;
+        } else if !added.is_empty() {
+            m.ui.import_status = Some((format!("Imported plugin: {}", added.join(", ")), false));
+            m.ui.import_local_watch = None;
+        }
+    }
     let ids: Vec<u64> = list.iter().filter_map(|p| p.asset_id).collect();
     m.want_icons(client.clone(), &ids);
     // Studio's window is titled "Plugin Management" (602x554, floating).
@@ -168,9 +246,14 @@ pub fn show_with_suite(
     let max_h = (screen.height() - 32.0).max(240.0);
     let win_w = 602.0_f32.min(max_w);
     let win_h = 554.0_f32.min(max_h);
+    let def_pos = egui::pos2(
+        (screen.center().x - win_w * 0.5).max(screen.min.x + 8.0),
+        (screen.center().y - win_h * 0.5).max(screen.min.y + 8.0),
+    );
     egui::Window::new("Plugin Management")
         .id(egui::Id::new("manage_plugins"))
         .open(&mut open)
+        .default_pos(def_pos)
         .default_size([win_w, win_h])
         .min_width(480.0_f32.min(max_w))
         .collapsible(false)
@@ -187,7 +270,9 @@ pub fn show_with_suite(
             if !has_suite {
                 m.ui.tab = ManageTab::Plugins;
             }
-            // Top bar: tab strip on the left, context actions on the right.
+            // Top bar: tab strip on the left, context actions on the right (or stacked
+            // on narrow mobile screens so "Import Plugin…" is never clipped off-screen).
+            let narrow_header = ui.available_width() < 520.0;
             ui.horizontal(|ui| {
                 tab_button(
                     ui,
@@ -209,16 +294,9 @@ pub fn show_with_suite(
                     );
                 }
                 if m.ui.tab == ManageTab::Plugins {
-                    match &m.synced {
-                        None if m.signed_in => {
-                            ui.spinner();
-                        }
-                        Some(Err(e)) => {
-                            ui.label(RichText::new("⚠").color(theme::warn())).on_hover_text(e);
-                        }
-                        _ => {}
+                    if !narrow_header {
+                        header_actions(ui, m, client.clone(), &list, false);
                     }
-                    header_actions(ui, m, client.clone(), &list);
                 } else {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         #[cfg(not(target_arch = "wasm32"))]
@@ -234,16 +312,18 @@ pub fn show_with_suite(
                     });
                 }
             });
+            if narrow_header && m.ui.tab == ManageTab::Plugins {
+                ui.add_space(4.0);
+                header_actions(ui, m, client.clone(), &list, true);
+            }
             if m.ui.tab == ManageTab::Plugins {
-                ui.horizontal(|ui| {
-                    let mut auto_run = m.store.auto_run_plugins();
-                    if ui.checkbox(&mut auto_run, "Auto-run enabled plugins when a place opens")
-                        .on_hover_text("Off by default. Plugins only execute after you press Run or enable them manually.")
-                        .changed()
-                    {
-                        m.set_auto_run_plugins(auto_run);
-                    }
-                });
+                let mut auto_run = m.store.auto_run_plugins();
+                if ui.checkbox(&mut auto_run, "Auto-run enabled plugins when a place opens")
+                    .on_hover_text("Off by default. Plugins run only after you press Run or enable the auto-run preference.")
+                    .changed()
+                {
+                    m.set_auto_run_plugins(auto_run);
+                }
             }
             ui.add_space(6.0);
             let plugin_matches: Vec<&PluginSource> = if m.ui.tab == ManageTab::Plugins {
@@ -296,6 +376,25 @@ pub fn show_with_suite(
                         suite_section(ui, suite_dir, suite, &m.ui.suite_filter, &mut actions);
                     }
                     ManageTab::Plugins => {
+                        if let Some((msg, is_err)) = m.ui.import_status.clone() {
+                            let tint = if is_err { theme::error() } else { switch_green() };
+                            egui::Frame::NONE
+                                .fill(tint.gamma_multiply(0.16))
+                                .stroke(egui::Stroke::new(1.0, tint.gamma_multiply(0.55)))
+                                .corner_radius(4.0)
+                                .inner_margin(egui::Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(msg).small().color(tint));
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui.small_button("×").on_hover_text("Dismiss").clicked() {
+                                                m.ui.import_status = None;
+                                            }
+                                        });
+                                    });
+                                });
+                            ui.add_space(4.0);
+                        }
                         if !m.signed_in {
                             ui.label(
                                 RichText::new("Signed out: installed plugins and updates need you to sign in (File > Account).")
@@ -324,6 +423,27 @@ pub fn show_with_suite(
                                 ui.label(
                                     RichText::new("You don't have any plugins installed.").color(theme::text_dim()),
                                 );
+                                ui.add_space(10.0);
+                                #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+                                {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Import Local Plugin (.rbxm / .lua)…").color(theme::text_on(accent_blue())),
+                                            )
+                                            .fill(accent_blue())
+                                            .min_size(Vec2::new(210.0, 30.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        m.ui.arm_local_import_watch(&list);
+                                        m.ui.import_local_requested = true;
+                                    }
+                                    ui.add_space(6.0);
+                                }
+                                if ui.button("Find Plugins in Creator Store").clicked() {
+                                    m.ui.find = true;
+                                }
                             });
                         } else if installed.is_empty() && local.is_empty() {
                             let q = m.ui.plugin_filter.trim().to_string();
@@ -374,6 +494,7 @@ pub fn show_with_suite(
                         }
                     }
                 }
+                ui.add_space(12.0);
             });
         });
     m.ui.open = open;
@@ -585,17 +706,37 @@ fn suite_row(ui: &mut egui::Ui, item: &SuiteItem, alt: bool, actions: &mut Vec<S
     });
 }
 
-fn header_actions(ui: &mut egui::Ui, m: &mut PluginManager, client: Option<SharedClient>, list: &[PluginSource]) {
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        // "+": find plugins (Studio opens the Toolbox's Plugins; rustudio
-        // searches the Creator Store here).
-        let plus = ui.add(
-            egui::Button::new(RichText::new("+").strong().color(Color32::WHITE).size(16.0))
-                .fill(BLUE)
-                .min_size(Vec2::new(26.0, 26.0)),
-        );
-        if plus.on_hover_text("Find Plugins").clicked() {
-            m.ui.find = true;
+fn header_actions(
+    ui: &mut egui::Ui,
+    m: &mut PluginManager,
+    client: Option<SharedClient>,
+    list: &[PluginSource],
+    narrow: bool,
+) {
+    let syncing = is_syncing(m, client.as_ref());
+    let sync_err = match &m.synced {
+        Some(Err(e)) => Some(e.clone()),
+        _ => None,
+    };
+    let blue = accent_blue();
+    let on_blue = theme::text_on(blue);
+    let draw_items = |ui: &mut egui::Ui| {
+        #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+        if ui
+            .add(
+                egui::Button::new(RichText::new("Import Local Plugin…").small().color(on_blue))
+                    .fill(blue)
+                    .min_size(Vec2::new(0.0, 26.0)),
+            )
+            .on_hover_text("Load a local .lua, .luau, .rbxm, or .rbxmx plugin file")
+            .clicked()
+        {
+            m.ui.arm_local_import_watch(list);
+            m.ui.import_local_requested = true;
+        }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+        if ui.small_button("Import from Studio…").clicked() {
+            m.ui.import_open = true;
         }
         let n = list.iter().filter(|p| p.has_update()).count();
         if ui
@@ -607,15 +748,67 @@ fn header_actions(ui: &mut egui::Ui, m: &mut PluginManager, client: Option<Share
         {
             m.update_all(client.clone());
         }
-        #[cfg(target_arch = "wasm32")]
-        if ui.small_button("Import Plugin…").on_hover_text("Load a local .lua, .luau, .rbxm, or .rbxmx plugin file").clicked() {
-            m.ui.import_local_requested = true;
+        // "+": find plugins (Studio opens the Toolbox's Plugins; rustudio
+        // searches the Creator Store here).
+        let plus = ui.add(
+            egui::Button::new(RichText::new("+").strong().color(on_blue).size(16.0))
+                .fill(blue)
+                .min_size(Vec2::new(26.0, 26.0)),
+        );
+        if plus.on_hover_text("Find Plugins").clicked() {
+            m.ui.find = true;
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        if ui.small_button("Import from Studio…").clicked() {
-            m.ui.import_open = true;
+        if syncing {
+            ui.add(egui::Spinner::new().size(14.0))
+                .on_hover_text("Syncing installed plugins…");
+        } else if let Some(e) = &sync_err {
+            ui.label(RichText::new("⚠").color(theme::warn())).on_hover_text(e);
         }
-    });
+    };
+    if narrow {
+        ui.horizontal_wrapped(draw_items);
+    } else {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            // Right-to-left keeps `+` at the far right, matching desktop Studio.
+            let plus = ui.add(
+                egui::Button::new(RichText::new("+").strong().color(on_blue).size(16.0))
+                    .fill(blue)
+                    .min_size(Vec2::new(26.0, 26.0)),
+            );
+            if plus.on_hover_text("Find Plugins").clicked() {
+                m.ui.find = true;
+            }
+            let n = list.iter().filter(|p| p.has_update()).count();
+            if ui
+                .add_enabled(
+                    n > 0 && client.is_some(),
+                    egui::Button::new("Update all").min_size(Vec2::new(88.0, 26.0)),
+                )
+                .clicked()
+            {
+                m.update_all(client.clone());
+            }
+            #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+            if ui
+                .small_button("Import Local Plugin…")
+                .on_hover_text("Load a local .lua, .luau, .rbxm, or .rbxmx plugin file")
+                .clicked()
+            {
+                m.ui.arm_local_import_watch(list);
+                m.ui.import_local_requested = true;
+            }
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            if ui.small_button("Import from Studio…").clicked() {
+                m.ui.import_open = true;
+            }
+            if syncing {
+                ui.add(egui::Spinner::new().size(14.0))
+                    .on_hover_text("Syncing installed plugins…");
+            } else if let Some(e) = &sync_err {
+                ui.label(RichText::new("⚠").color(theme::warn())).on_hover_text(e);
+            }
+        });
+    }
 }
 
 fn card(ui: &mut egui::Ui, m: &mut PluginManager, client: Option<SharedClient>, p: &PluginSource) {
@@ -625,6 +818,7 @@ fn card(ui: &mut egui::Ui, m: &mut PluginManager, client: Option<SharedClient>, 
         .and_then(|a| m.store.meta.plugin_metadata.iter().find(|x| x.plugin_asset_id == a))
         .map(|x| x.description.clone())
         .unwrap_or_default();
+    ui.add_space(4.0);
     ui.horizontal_top(|ui| {
         // Icon (58 px in Studio).
         let (r, _) = ui.allocate_exact_size(Vec2::splat(58.0), Sense::hover());
@@ -638,14 +832,18 @@ fn card(ui: &mut egui::Ui, m: &mut PluginManager, client: Option<SharedClient>, 
             }
         }
         ui.add_space(14.0);
-        let right_w = 286.0;
-        let text_w = (ui.available_width() - right_w).max(140.0);
+        let right_w = if p.has_update() {
+            if ui.available_width() < 360.0 { 160.0 } else { 220.0 }
+        } else {
+            104.0
+        };
+        let text_w = (ui.available_width() - right_w).max(110.0);
         ui.vertical(|ui| {
             ui.set_width(text_w);
             ui.label(RichText::new(&p.name).size(15.0));
             match (&p.creator, p.kind) {
                 (Some(c), _) => {
-                    ui.label(RichText::new(c).small().color(LINK));
+                    ui.label(RichText::new(c).small().color(link_color()));
                 }
                 (None, PluginKind::Local) => {
                     ui.label(RichText::new(p.id.trim_start_matches("user_")).small().color(theme::text_dim()));
@@ -718,7 +916,12 @@ fn card(ui: &mut egui::Ui, m: &mut PluginManager, client: Option<SharedClient>, 
                                 ui.close();
                             }
                         }
-                        #[cfg(not(target_arch = "wasm32"))]
+                        #[cfg(any(target_os = "android", target_os = "ios"))]
+                        if ui.button("Remove").clicked() {
+                            m.remove_local(&p.id);
+                            ui.close();
+                        }
+                        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
                         if ui.button("Show in Plugins Folder").clicked() {
                             open_plugins_folder(m);
                             ui.close();
@@ -735,7 +938,8 @@ fn card(ui: &mut egui::Ui, m: &mut PluginManager, client: Option<SharedClient>, 
             if p.enabled && !running {
                 ui.add_space(6.0);
                 let busy = m.busy.contains(&p.id);
-                if ui.add_enabled(!busy, egui::Button::new(if busy { "Loading…" } else { "Run" }).min_size(Vec2::new(54.0, 28.0))).clicked() {
+                let run_btn = egui::Button::new(if busy { "Loading…" } else { "Run" }).min_size(Vec2::new(54.0, 28.0));
+                if ui.add_enabled(!busy, run_btn).clicked() {
                     m.run_now(client.clone(), &p.id);
                 }
             }
@@ -837,8 +1041,14 @@ fn find_page(ui: &mut egui::Ui, m: &mut PluginManager, client: Option<SharedClie
     });
     ui.horizontal(|ui| {
         let r = ui.add(egui::TextEdit::singleline(&mut m.ui.query).hint_text("Search the Creator Store").desired_width(260.0));
-        let go = ui.button("Search").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+        if r.gained_focus() {
+            crate::android_bridge::show_keyboard_now();
+        }
+        let enter = (r.lost_focus() || r.has_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let go = ui.button("Search").clicked() || enter;
         if go && !m.ui.query.trim().is_empty() {
+            r.surrender_focus();
+            crate::android_bridge::hide_keyboard_now();
             let q = m.ui.query.trim().to_string();
             m.search(client.clone(), q);
         }
@@ -893,6 +1103,7 @@ fn find_page(ui: &mut egui::Ui, m: &mut PluginManager, client: Option<SharedClie
             });
             ui.separator();
         }
+        ui.add_space(12.0);
     });
 }
 
@@ -904,7 +1115,18 @@ fn details_window(ctx: &egui::Context, m: &mut PluginManager) {
     };
     let desc = m.store.meta.plugin_metadata.iter().find(|x| Some(x.plugin_asset_id) == p.asset_id).map(|x| x.description.clone()).unwrap_or_default();
     let mut open = true;
-    egui::Window::new(format!("{} - Details", p.name)).open(&mut open).default_width(380.0).collapsible(false).show(ctx, |ui| {
+    let screen = ctx.content_rect();
+    let win_w = 380.0_f32.min((screen.width() - 24.0).max(260.0));
+    let def_pos = egui::pos2(
+        (screen.center().x - win_w * 0.5).max(screen.min.x + 8.0),
+        (screen.center().y - 160.0).max(screen.min.y + 8.0),
+    );
+    egui::Window::new(format!("{} - Details", p.name))
+        .open(&mut open)
+        .default_pos(def_pos)
+        .default_width(win_w)
+        .collapsible(false)
+        .show(ctx, |ui| {
         egui::Grid::new("plugin-details").num_columns(2).show(ui, |ui| {
             let mut row = |k: &str, v: String| {
                 ui.label(RichText::new(k).color(theme::text_dim()));
@@ -967,7 +1189,18 @@ fn import_window(ctx: &egui::Context, m: &mut PluginManager) {
         return;
     }
     let mut open = true;
-    egui::Window::new("Import Plugins from Studio").open(&mut open).collapsible(false).default_width(460.0).show(ctx, |ui| {
+    let screen = ctx.content_rect();
+    let win_w = 460.0_f32.min((screen.width() - 24.0).max(280.0));
+    let def_pos = egui::pos2(
+        (screen.center().x - win_w * 0.5).max(screen.min.x + 8.0),
+        (screen.center().y - 150.0).max(screen.min.y + 8.0),
+    );
+    egui::Window::new("Import Plugins from Studio")
+        .open(&mut open)
+        .default_pos(def_pos)
+        .collapsible(false)
+        .default_width(win_w)
+        .show(ctx, |ui| {
         ui.label("Copies the local and installed plugins (and their settings) of a Roblox Studio install into rustudio. Studio's files are only read.");
         ui.separator();
         let found = super::import::detect();
@@ -982,14 +1215,16 @@ fn import_window(ctx: &egui::Context, m: &mut PluginManager) {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add_enabled(!plan.is_empty(), egui::Button::new("Import")).clicked() {
                         let rep = super::import::run(&mut m.store, &plan);
-                        m.ui.import_report = Some(format!(
+                        let report = format!(
                             "{}: copied {}, already there {}, failed {}{}",
                             s.label,
                             rep.copied.len(),
                             rep.skipped.len(),
                             rep.failed.len(),
                             rep.failed.first().map(|f| format!(" ({f})")).unwrap_or_default()
-                        ));
+                        );
+                        m.ui.import_status = Some((report.clone(), !rep.failed.is_empty()));
+                        m.ui.import_report = Some(report);
                         m.queue_startup();
                     }
                 });
@@ -1082,14 +1317,16 @@ fn publish_dialog(ctx: &egui::Context, m: &mut PluginManager, client: Option<Sha
 /// Plugins Folder: opens the local Plugins folder in the file manager
 /// (made if missing).
 pub fn open_plugins_folder(m: &mut PluginManager) {
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
     {
+        let list = m.store.list();
+        m.ui.arm_local_import_watch(&list);
         m.ui.import_local_requested = true;
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     match m.store.ensure_plugins_dir() {
         Ok(d) => {
-            if !cfg!(target_os = "android") && std::env::var_os("RUSTUDIO_NO_OPEN").is_none() {
+            if std::env::var_os("RUSTUDIO_NO_OPEN").is_none() {
                 let _ = rustudio_core::platform::open_path(&d);
             }
             m.lines.push(super::manager::Line { level: super::watcher::Level::Info, text: format!("Plugins folder: {}", d.display()) });
@@ -1133,5 +1370,18 @@ mod tests {
         assert!(plugin_matches_filter(&p, desc, "moon xsixx"));
         assert!(!plugin_matches_filter(&p, desc, "moon terrain"));
         assert!(!plugin_matches_filter(&p, desc, "archimedes"));
+    }
+
+    #[test]
+    fn spinner_only_shown_when_actually_syncing() {
+        let mut m = PluginManager::default();
+        // Signed out, no client, loading disabled (NoRuntime): never syncing.
+        assert!(!is_syncing(&m, None));
+        m.signed_in = true;
+        m.store.user_id = 42;
+        // Still false when runtime loading is off or client is absent.
+        assert!(!is_syncing(&m, None));
+        m.synced = Some(Ok(()));
+        assert!(!is_syncing(&m, None));
     }
 }

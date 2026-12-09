@@ -16,6 +16,9 @@ pub const CH_CONTROL0: u8 = 0;
 pub const CH_REPLICATION: u8 = 4;
 pub const CH_PING: u8 = 6;
 pub const TAG_CTRL: [u8; 4] = *b"ctrl";
+/// Client-to-server unreliable datagram lane id bound to `(CH_REPLICATION, lane 3)`.
+/// Carries `0x83 0x05/0x06` replicator ping / ping-back items [verified: capture].
+pub const DATAGRAM_LANE_REP_PING: u8 = 2;
 
 pub fn lane_tag(seq: u32) -> [u8; 4] {
     seq.to_be_bytes()

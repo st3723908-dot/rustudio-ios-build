@@ -1,8 +1,8 @@
 import AVFoundation
-import CoreFoundation
 import CoreText
 import Darwin
 import Foundation
+import GameController
 import Metal
 import ObjectiveC
 import os
@@ -16,6 +16,510 @@ private let iosTextTraitNo: @convention(c) (UnsafeRawPointer, Selector) -> Int =
     UITextAutocorrectionType.no.rawValue
 }
 
+private typealias OrigPressesImp = @convention(c) (
+    UnsafeMutableRawPointer,
+    Selector,
+    UnsafeMutableRawPointer,
+    UnsafeMutableRawPointer?
+) -> Void
+
+private typealias OrigCanPerformImp = @convention(c) (
+    UnsafeMutableRawPointer,
+    Selector,
+    Selector,
+    UnsafeMutableRawPointer?
+) -> Bool
+
+private typealias OrigBoolNoArgImp = @convention(c) (
+    UnsafeMutableRawPointer,
+    Selector
+) -> Bool
+
+private typealias OrigOpenUrlImp = @convention(c) (
+    UnsafeMutableRawPointer,
+    Selector,
+    UnsafeMutableRawPointer,
+    UnsafeMutableRawPointer,
+    UnsafeMutableRawPointer
+) -> Bool
+
+private final class RustudioIosTextPosition: UITextPosition {
+    let offset: Int
+
+    init(offset: Int) {
+        self.offset = offset
+        super.init()
+    }
+}
+
+private final class RustudioIosTextRange: UITextRange {
+    let startPos: RustudioIosTextPosition
+    let endPos: RustudioIosTextPosition
+
+    init(start: Int, end: Int) {
+        let lo = min(start, end)
+        let hi = max(start, end)
+        self.startPos = RustudioIosTextPosition(offset: lo)
+        self.endPos = RustudioIosTextPosition(offset: hi)
+        super.init()
+    }
+
+    override var start: UITextPosition { startPos }
+    override var end: UITextPosition { endPos }
+    override var isEmpty: Bool { startPos.offset == endPos.offset }
+}
+
+/// Invisible full-bounds `UITextInput` responder that owns the iOS/iPadOS
+/// software keyboard session so Rustudio gets:
+/// - Native iPadOS shortcut bar (`inputAssistantItem`) / iPhone toolbar
+///   (`inputAccessoryView`) with Undo, Redo, Select All, Cut, Copy, Paste, Done
+/// - Spacebar trackpad floating cursor (`begin/update/endFloatingCursor`)
+/// - Marked-text / IME composition support and reliable Return key delivery
+private final class RustudioIosTextInputView: UIView, UITextInput {
+    weak var bridge: RustudioIosBridge?
+    weak var inputDelegate: UITextInputDelegate?
+    var markedTextStyle: [NSAttributedString.Key: Any]?
+
+    private var markedText: String = ""
+    private var floatingLastPoint: CGPoint?
+    private var floatingAccumX: CGFloat = 0
+    private var floatingAccumY: CGFloat = 0
+    private let floatingHaptic = UISelectionFeedbackGenerator()
+    private var accessoryToolbar: UIToolbar?
+    private var inputTokenizerStorage: UITextInputStringTokenizer!
+
+    // UITextInputTraits — keep code/identifiers untouched by OS autocorrect.
+    var autocapitalizationType: UITextAutocapitalizationType = .none
+    var autocorrectionType: UITextAutocorrectionType = .no
+    var spellCheckingType: UITextSpellCheckingType = .no
+    var smartQuotesType: UITextSmartQuotesType = .no
+    var smartDashesType: UITextSmartDashesType = .no
+    var smartInsertDeleteType: UITextSmartInsertDeleteType = .no
+    var keyboardType: UIKeyboardType = .default
+    var returnKeyType: UIReturnKeyType = .default
+
+    var hasActiveMarkedText: Bool { !markedText.isEmpty }
+
+    init(bridge: RustudioIosBridge) {
+        self.bridge = bridge
+        super.init(frame: .zero)
+        self.isUserInteractionEnabled = false
+        self.backgroundColor = .clear
+        self.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        self.inputTokenizerStorage = UITextInputStringTokenizer(textInput: self)
+        configureInputBar()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var canBecomeFirstResponder: Bool { true }
+
+    override var inputAccessoryView: UIView? {
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            return nil
+        }
+        return accessoryToolbar
+    }
+
+    override func resignFirstResponder() -> Bool {
+        markedText = ""
+        endFloatingCursor()
+        return super.resignFirstResponder()
+    }
+
+    private func makeBarItem(
+        title: String,
+        systemImage: String,
+        action: Selector
+    ) -> UIBarButtonItem {
+        let item: UIBarButtonItem
+        if let image = UIImage(systemName: systemImage) {
+            item = UIBarButtonItem(image: image, style: .plain, target: self, action: action)
+            item.accessibilityLabel = title
+        } else {
+            item = UIBarButtonItem(title: title, style: .plain, target: self, action: action)
+        }
+        return item
+    }
+
+    private func configureInputBar() {
+        let undo = makeBarItem(title: "Undo", systemImage: "arrow.uturn.backward", action: #selector(handleUndoAction))
+        let redo = makeBarItem(title: "Redo", systemImage: "arrow.uturn.forward", action: #selector(handleRedoAction))
+        let selectAllItem = makeBarItem(title: "Select All", systemImage: "selection.pin.in.out", action: #selector(handleSelectAllAction))
+        let cutItem = makeBarItem(title: "Cut", systemImage: "scissors", action: #selector(handleCutAction))
+        let copyItem = makeBarItem(title: "Copy", systemImage: "doc.on.doc", action: #selector(handleCopyAction))
+        let pasteItem = makeBarItem(title: "Paste", systemImage: "doc.on.clipboard", action: #selector(handlePasteAction))
+        let dismissItem = makeBarItem(title: "Hide Keyboard", systemImage: "keyboard.chevron.compact.down", action: #selector(handleDismissKeyboardAction))
+
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            inputAssistantItem.leadingBarButtonGroups = [
+                UIBarButtonItemGroup(barButtonItems: [undo, redo], representativeItem: nil),
+            ]
+            inputAssistantItem.trailingBarButtonGroups = [
+                UIBarButtonItemGroup(
+                    barButtonItems: [selectAllItem, cutItem, copyItem, pasteItem, dismissItem],
+                    representativeItem: nil
+                ),
+            ]
+            accessoryToolbar = nil
+        } else {
+            let toolbar = UIToolbar(frame: CGRect(x: 0, y: 0, width: UIScreen.main.bounds.width, height: 44))
+            toolbar.barStyle = .default
+            toolbar.isTranslucent = true
+            let flex = { UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil) }
+            toolbar.items = [
+                undo,
+                flex(),
+                redo,
+                flex(),
+                selectAllItem,
+                flex(),
+                cutItem,
+                flex(),
+                copyItem,
+                flex(),
+                pasteItem,
+                flex(),
+                dismissItem,
+            ]
+            toolbar.sizeToFit()
+            accessoryToolbar = toolbar
+        }
+    }
+
+    @objc private func handleUndoAction() {
+        bridge?.enqueueSimpleAction("A:undo")
+    }
+
+    @objc private func handleRedoAction() {
+        bridge?.enqueueSimpleAction("A:redo")
+    }
+
+    @objc private func handleSelectAllAction() {
+        bridge?.enqueueSimpleAction("A:select_all")
+    }
+
+    @objc private func handleCutAction() {
+        bridge?.enqueueSimpleAction("A:cut")
+    }
+
+    @objc private func handleCopyAction() {
+        bridge?.enqueueSimpleAction("A:copy")
+    }
+
+    @objc private func handlePasteAction() {
+        bridge?.enqueuePaste(shift: false)
+    }
+
+    @objc private func handleDismissKeyboardAction() {
+        bridge?.dismissKeyboardFromBar()
+    }
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if bridge?.canPerformEditAction(action) == true {
+            return true
+        }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    override func copy(_ sender: Any?) {
+        bridge?.enqueueSimpleAction("A:copy")
+    }
+
+    override func cut(_ sender: Any?) {
+        bridge?.enqueueSimpleAction("A:cut")
+    }
+
+    override func paste(_ sender: Any?) {
+        bridge?.enqueuePaste(shift: false)
+    }
+
+    override func selectAll(_ sender: Any?) {
+        bridge?.enqueueSimpleAction("A:select_all")
+    }
+
+    // Virtual document: " " + markedText + " "
+    // Having a non-empty sentinel character on both sides of the caret ensures
+    // UIKit always enables Backspace and Spacebar trackpad cursor dragging.
+    private var virtualDocument: String {
+        " " + markedText + " "
+    }
+
+    private var docUtf16Length: Int {
+        2 + markedText.utf16.count
+    }
+
+    private var defaultCaretOffset: Int {
+        1 + markedText.utf16.count
+    }
+
+    private func clampOffset(_ offset: Int) -> Int {
+        max(0, min(docUtf16Length, offset))
+    }
+
+    private func flushMarkedTextToBackspace() {
+        let count = markedText.unicodeScalars.count
+        markedText = ""
+        if count > 0 {
+            bridge?.enqueueBackspace(count: count)
+        }
+    }
+
+    // MARK: - UIKeyInput
+
+    var hasText: Bool { true }
+
+    func insertText(_ text: String) {
+        flushMarkedTextToBackspace()
+        guard !text.isEmpty else { return }
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\u{3}", with: "\n")
+        let parts = normalized.split(separator: "\n", omittingEmptySubsequences: false)
+        for (idx, part) in parts.enumerated() {
+            if !part.isEmpty {
+                bridge?.enqueueTextInput(String(part))
+            }
+            if idx + 1 < parts.count {
+                bridge?.enqueueKeyTap(usage: 0x28, mods: 0)
+            }
+        }
+    }
+
+    func deleteBackward() {
+        if !markedText.isEmpty {
+            let removed = markedText.removeLast()
+            let count = max(1, removed.unicodeScalars.count)
+            bridge?.enqueueBackspace(count: count)
+        } else {
+            bridge?.enqueueBackspace(count: 1)
+        }
+    }
+
+    // MARK: - UITextInput
+
+    var beginningOfDocument: UITextPosition {
+        RustudioIosTextPosition(offset: 0)
+    }
+
+    var endOfDocument: UITextPosition {
+        RustudioIosTextPosition(offset: docUtf16Length)
+    }
+
+    var selectedTextRange: UITextRange? {
+        get {
+            let pos = defaultCaretOffset
+            return RustudioIosTextRange(start: pos, end: pos)
+        }
+        set {
+            // Selection state lives in egui/Rust.
+        }
+    }
+
+    var markedTextRange: UITextRange? {
+        guard !markedText.isEmpty else { return nil }
+        return RustudioIosTextRange(start: 1, end: 1 + markedText.utf16.count)
+    }
+
+    var tokenizer: UITextInputTokenizer {
+        inputTokenizerStorage
+    }
+
+    func text(in range: UITextRange) -> String? {
+        guard let r = range as? RustudioIosTextRange else { return nil }
+        let doc = virtualDocument
+        let utf16 = doc.utf16
+        let start = clampOffset(r.startPos.offset)
+        let end = clampOffset(r.endPos.offset)
+        guard start <= end,
+              let sIdx = utf16.index(utf16.startIndex, offsetBy: start, limitedBy: utf16.endIndex),
+              let eIdx = utf16.index(utf16.startIndex, offsetBy: end, limitedBy: utf16.endIndex)
+        else { return "" }
+        return String(utf16[sIdx..<eIdx])
+    }
+
+    func replace(_ range: UITextRange, withText text: String) {
+        insertText(text)
+    }
+
+    func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
+        let next = markedText ?? ""
+        flushMarkedTextToBackspace()
+        self.markedText = next
+        if !next.isEmpty {
+            bridge?.enqueueTextInput(next)
+        }
+    }
+
+    func unmarkText() {
+        markedText = ""
+    }
+
+    func textRange(from fromPosition: UITextPosition, to toPosition: UITextPosition) -> UITextRange? {
+        guard let a = fromPosition as? RustudioIosTextPosition,
+              let b = toPosition as? RustudioIosTextPosition
+        else { return nil }
+        return RustudioIosTextRange(start: clampOffset(a.offset), end: clampOffset(b.offset))
+    }
+
+    func position(from position: UITextPosition, offset: Int) -> UITextPosition? {
+        guard let p = position as? RustudioIosTextPosition else { return nil }
+        let target = p.offset + offset
+        guard target >= 0 && target <= docUtf16Length else { return nil }
+        return RustudioIosTextPosition(offset: target)
+    }
+
+    func position(from position: UITextPosition, in direction: UITextLayoutDirection, offset: Int) -> UITextPosition? {
+        let delta: Int
+        switch direction {
+        case .left, .up:
+            delta = -offset
+        case .right, .down:
+            delta = offset
+        @unknown default:
+            delta = offset
+        }
+        return self.position(from: position, offset: delta)
+    }
+
+    func compare(_ position: UITextPosition, to other: UITextPosition) -> ComparisonResult {
+        guard let a = position as? RustudioIosTextPosition,
+              let b = other as? RustudioIosTextPosition
+        else { return .orderedSame }
+        if a.offset < b.offset { return .orderedAscending }
+        if a.offset > b.offset { return .orderedDescending }
+        return .orderedSame
+    }
+
+    func offset(from: UITextPosition, to toPosition: UITextPosition) -> Int {
+        guard let a = from as? RustudioIosTextPosition,
+              let b = toPosition as? RustudioIosTextPosition
+        else { return 0 }
+        return b.offset - a.offset
+    }
+
+    func position(within range: UITextRange, farthestIn direction: UITextLayoutDirection) -> UITextPosition? {
+        guard let r = range as? RustudioIosTextRange else { return nil }
+        switch direction {
+        case .left, .up:
+            return r.startPos
+        case .right, .down:
+            return r.endPos
+        @unknown default:
+            return r.endPos
+        }
+    }
+
+    func characterRange(byExtending position: UITextPosition, in direction: UITextLayoutDirection) -> UITextRange? {
+        guard let p = position as? RustudioIosTextPosition else { return nil }
+        switch direction {
+        case .left, .up:
+            return RustudioIosTextRange(start: 0, end: clampOffset(p.offset))
+        case .right, .down:
+            return RustudioIosTextRange(start: clampOffset(p.offset), end: docUtf16Length)
+        @unknown default:
+            return RustudioIosTextRange(start: clampOffset(p.offset), end: docUtf16Length)
+        }
+    }
+
+    func baseWritingDirection(for position: UITextPosition, in direction: UITextStorageDirection) -> NSWritingDirection {
+        .leftToRight
+    }
+
+    func setBaseWritingDirection(_ writingDirection: NSWritingDirection, for range: UITextRange) {}
+
+    func firstRect(for range: UITextRange) -> CGRect {
+        CGRect(x: bounds.midX, y: bounds.midY, width: 2, height: 20)
+    }
+
+    func caretRect(for position: UITextPosition) -> CGRect {
+        CGRect(x: bounds.midX, y: bounds.midY, width: 2, height: 20)
+    }
+
+    func selectionRects(for range: UITextRange) -> [UITextSelectionRect] {
+        []
+    }
+
+    func closestPosition(to point: CGPoint) -> UITextPosition? {
+        RustudioIosTextPosition(offset: defaultCaretOffset)
+    }
+
+    func closestPosition(to point: CGPoint, within range: UITextRange) -> UITextPosition? {
+        range.end
+    }
+
+    func characterRange(at point: CGPoint) -> UITextRange? {
+        selectedTextRange
+    }
+
+    // MARK: - Spacebar Trackpad Floating Cursor
+
+    func beginFloatingCursor(at point: CGPoint) {
+        guard point.x.isFinite && point.y.isFinite else { return }
+        floatingLastPoint = point
+        floatingAccumX = 0
+        floatingAccumY = 0
+        floatingHaptic.prepare()
+    }
+
+    func updateFloatingCursor(at point: CGPoint) {
+        guard point.x.isFinite && point.y.isFinite else { return }
+        guard let last = floatingLastPoint else {
+            floatingLastPoint = point
+            return
+        }
+        floatingLastPoint = point
+        floatingAccumX += point.x - last.x
+        floatingAccumY += point.y - last.y
+
+        let stepX: CGFloat = 11.0
+        let stepY: CGFloat = 20.0
+        var moved = false
+
+        var hSteps = 0
+        while floatingAccumX >= stepX && hSteps < 8 {
+            floatingAccumX -= stepX
+            bridge?.enqueueKeyTap(usage: 0x4F, mods: 0) // ArrowRight
+            moved = true
+            hSteps += 1
+        }
+        while floatingAccumX <= -stepX && hSteps < 8 {
+            floatingAccumX += stepX
+            bridge?.enqueueKeyTap(usage: 0x50, mods: 0) // ArrowLeft
+            moved = true
+            hSteps += 1
+        }
+
+        var vSteps = 0
+        while floatingAccumY >= stepY && vSteps < 8 {
+            floatingAccumY -= stepY
+            bridge?.enqueueKeyTap(usage: 0x51, mods: 0) // ArrowDown
+            moved = true
+            vSteps += 1
+        }
+        while floatingAccumY <= -stepY && vSteps < 8 {
+            floatingAccumY += stepY
+            bridge?.enqueueKeyTap(usage: 0x52, mods: 0) // ArrowUp
+            moved = true
+            vSteps += 1
+        }
+
+        if moved {
+            floatingHaptic.selectionChanged()
+        }
+    }
+
+    func endFloatingCursor() {
+        floatingLastPoint = nil
+        floatingAccumX = 0
+        floatingAccumY = 0
+    }
+}
+
 /// Native UIKit/AVFoundation bridge called from Rust (`crates/rustudio-core/src/ios_ffi.rs`).
 private final class RustudioIosBridge: NSObject {
     static let shared = RustudioIosBridge()
@@ -27,19 +531,25 @@ private final class RustudioIosBridge: NSObject {
     private var imeWasVisible = false
     private var inputBlurred = false
     private var textTraitsInstalled = false
+    private var windowInputHooksInstalled = false
+    private var editActionHooksInstalled = false
+    private var responderHooksInstalled = false
+    private var openUrlHookInstalled = false
+    private var isRedirectingFirstResponder = false
+    private var textInputView: RustudioIosTextInputView?
+    private var hardwareKeyboardConnected = false
+    private var sawHardwareKey = false
+    private var modifierMask: UInt32 = 0
+    private var heldModifierUsages = Set<Int>()
+    private var heldKeyUsages = Set<Int>()
+    private var pendingInputEvents: [String] = []
+    private var inputWakeCb: (@convention(c) () -> Void)?
     private var lastMemoryWarning: Date?
     private var pendingOpenPaths: [String] = []
     private var activeScopedURLs: [URL] = []
     private var activePickerDelegate: DocumentPickerCoordinator?
-
-    // Play/Run uses only UIKit's standard, time-limited background assertion.
-    // No continued-processing task is registered, so iOS does not show a
-    // Rustudio Live Activity in the Dynamic Island or Lock Screen.
-    private var runSessionActive = false
-    private var appIsBackgrounded = false
-    private var legacyRunTaskActive = false
-    private var legacyRunTask: UIBackgroundTaskIdentifier = .invalid
-    private var backgroundWakeTimer: DispatchSourceTimer?
+    private var pickSequence: UInt64 = 0
+    private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
 
     func install() {
         if Thread.isMainThread {
@@ -47,7 +557,16 @@ private final class RustudioIosBridge: NSObject {
             lock.lock()
             cachedIsIpad = pad
             lock.unlock()
+            installAppDelegateOpenURLHookIfNeeded()
+        } else {
+            DispatchQueue.main.async {
+                self.installAppDelegateOpenURLHookIfNeeded()
+            }
         }
+        let hwKb = GCKeyboard.coalesced != nil
+        lock.lock()
+        hardwareKeyboardConnected = hwKb
+        lock.unlock()
         configureAudioSession()
         installObservers()
         ensureDocumentsDir()
@@ -96,8 +615,6 @@ private final class RustudioIosBridge: NSObject {
 
     private func installObservers() {
         let nc = NotificationCenter.default
-
-
 
         nc.addObserver(
             forName: AVAudioSession.interruptionNotification,
@@ -164,11 +681,60 @@ private final class RustudioIosBridge: NSObject {
         }
 
         nc.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.configureTextInputTraitsIfNeeded()
+            self?.installInputHooksIfNeeded()
+            self?.scanInbox()
+        }
+
+        nc.addObserver(
+            forName: NSNotification.Name.GCKeyboardDidConnect,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock()
+            self.hardwareKeyboardConnected = true
+            self.lock.unlock()
+            self.notifyInputWake()
+        }
+
+        nc.addObserver(
+            forName: NSNotification.Name.GCKeyboardDidDisconnect,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            let connected = GCKeyboard.coalesced != nil
+            self.lock.lock()
+            self.hardwareKeyboardConnected = connected
+            if !connected {
+                self.sawHardwareKey = false
+            }
+            self.lock.unlock()
+            self.notifyInputWake()
+        }
+
+        nc.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.releaseAllHardwareKeys()
+        }
+
+        // Request an iOS background execution window (~25-30s) when tabbing out
+        // so live Team Create QUIC keepalives and PingBack replies stay alive
+        // across short app switches instead of freezing the socket immediately.
+        nc.addObserver(
             forName: UIApplication.didEnterBackgroundNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.appDidEnterBackground()
+            self?.beginBackgroundKeepAliveTask()
         }
 
         nc.addObserver(
@@ -176,7 +742,7 @@ private final class RustudioIosBridge: NSObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.appWillEnterForeground()
+            self?.endBackgroundKeepAliveTask()
         }
 
         nc.addObserver(
@@ -184,148 +750,48 @@ private final class RustudioIosBridge: NSObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.configureTextInputTraitsIfNeeded()
-            self?.scanInbox()
+            self?.endBackgroundKeepAliveTask()
         }
     }
 
-    /// Called by the Rust Play/Run session only after the user starts a test.
-    func beginRunSession() {
-        lock.lock()
-        guard !runSessionActive else {
-            lock.unlock()
+    private func beginBackgroundKeepAliveTask() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.beginBackgroundKeepAliveTask() }
             return
         }
-        runSessionActive = true
-        appIsBackgrounded = false
-        legacyRunTaskActive = false
-        lock.unlock()
-    }
-
-    func endRunSession() {
-        lock.lock()
-        runSessionActive = false
-        appIsBackgrounded = false
-        let legacyID = legacyRunTask
-        legacyRunTask = .invalid
-        legacyRunTaskActive = false
-        lock.unlock()
-
-        stopBackgroundWakeTimer()
-        if legacyID != .invalid {
-            UIApplication.shared.endBackgroundTask(legacyID)
-        }
-    }
-
-    func backgroundRunActive() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return runSessionActive && appIsBackgrounded && legacyRunTaskActive
-    }
-
-    private func appDidEnterBackground() {
-        lock.lock()
-        appIsBackgrounded = true
-        let shouldBegin = runSessionActive && !legacyRunTaskActive
-        lock.unlock()
-        guard shouldBegin else { return }
-
-        let identifier = UIApplication.shared.beginBackgroundTask(
-            withName: "Rustudio Run/Play simulation"
-        ) { [weak self] in
-            self?.expireLegacyRunTask()
-        }
-
-        guard identifier != .invalid else { return }
-        lock.lock()
-        let keep = runSessionActive && appIsBackgrounded && !legacyRunTaskActive
-        if keep {
-            legacyRunTask = identifier
-            legacyRunTaskActive = true
-        }
-        lock.unlock()
-        if !keep {
-            UIApplication.shared.endBackgroundTask(identifier)
-        }
-        startBackgroundWakeTimerIfNeeded()
-    }
-
-    private func expireLegacyRunTask() {
-        lock.lock()
-        let identifier = legacyRunTask
-        legacyRunTask = .invalid
-        legacyRunTaskActive = false
-        lock.unlock()
-        if identifier != .invalid {
-            UIApplication.shared.endBackgroundTask(identifier)
-        }
-        stopBackgroundWakeTimerIfNeeded()
-    }
-
-    private func appWillEnterForeground() {
-        lock.lock()
-        appIsBackgrounded = false
-        lock.unlock()
-        stopBackgroundWakeTimer()
-        expireLegacyRunTask()
-    }
-
-    private func startBackgroundWakeTimerIfNeeded() {
-        lock.lock()
-        let shouldStart = runSessionActive
-            && appIsBackgrounded
-            && legacyRunTaskActive
-            && backgroundWakeTimer == nil
-        lock.unlock()
-        guard shouldStart else { return }
-
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
-        timer.schedule(deadline: .now(), repeating: .milliseconds(16), leeway: .milliseconds(4))
-        timer.setEventHandler { [weak self] in
-            guard let self = self else { return }
-            self.lock.lock()
-            let active = self.runSessionActive
-                && self.appIsBackgrounded
-                && self.legacyRunTaskActive
-            self.lock.unlock()
-            if active {
-                CFRunLoopWakeUp(CFRunLoopGetMain())
-            } else {
-                self.stopBackgroundWakeTimerIfNeeded()
+        endBackgroundKeepAliveTask()
+        let app = UIApplication.shared
+        var taskId: UIBackgroundTaskIdentifier = .invalid
+        taskId = app.beginBackgroundTask(withName: "RustudioNetworkKeepAlive") { [weak self] in
+            if let self {
+                self.lock.lock()
+                let current = self.backgroundTaskId
+                if current == taskId {
+                    self.backgroundTaskId = .invalid
+                }
+                self.lock.unlock()
+            }
+            if taskId != .invalid {
+                app.endBackgroundTask(taskId)
             }
         }
-        timer.resume()
-
         lock.lock()
-        let keep = runSessionActive
-            && appIsBackgrounded
-            && legacyRunTaskActive
-            && backgroundWakeTimer == nil
-        if keep {
-            backgroundWakeTimer = timer
-        }
+        backgroundTaskId = taskId
         lock.unlock()
-        if !keep {
-            timer.cancel()
-        }
     }
 
-    private func stopBackgroundWakeTimer() {
+    private func endBackgroundKeepAliveTask() {
         lock.lock()
-        let timer = backgroundWakeTimer
-        backgroundWakeTimer = nil
+        let taskId = backgroundTaskId
+        backgroundTaskId = .invalid
         lock.unlock()
-        timer?.cancel()
-    }
-
-    private func stopBackgroundWakeTimerIfNeeded() {
-        lock.lock()
-        let shouldStop = !runSessionActive
-            || !appIsBackgrounded
-            || !legacyRunTaskActive
-        lock.unlock()
-        if shouldStop {
-            stopBackgroundWakeTimer()
+        guard taskId != .invalid else { return }
+        if Thread.isMainThread {
+            UIApplication.shared.endBackgroundTask(taskId)
+        } else {
+            DispatchQueue.main.async {
+                UIApplication.shared.endBackgroundTask(taskId)
+            }
         }
     }
 
@@ -333,7 +799,9 @@ private final class RustudioIosBridge: NSObject {
     /// smart dashes, and smart insert/delete on winit's `WinitView` so Luau
     /// scripts, identifiers, and chat inputs aren't mangled by the OS keyboard.
     func configureTextInputTraitsIfNeeded() {
-        guard Thread.isMainThread, !textTraitsInstalled else { return }
+        guard Thread.isMainThread else { return }
+        installInputHooksIfNeeded()
+        guard !textTraitsInstalled else { return }
         guard let root = activeWindow()?.rootViewController?.view else { return }
         textTraitsInstalled = true
         let cls: AnyClass = type(of: root)
@@ -348,6 +816,509 @@ private final class RustudioIosBridge: NSObject {
         if root.isFirstResponder {
             root.reloadInputViews()
         }
+    }
+
+    func setInputWakeCallback(_ cb: (@convention(c) () -> Void)?) {
+        lock.lock()
+        inputWakeCb = cb
+        lock.unlock()
+    }
+
+    private func notifyInputWake() {
+        lock.lock()
+        let cb = inputWakeCb
+        lock.unlock()
+        cb?()
+    }
+
+    func hasHardwareKeyboard() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return hardwareKeyboardConnected || sawHardwareKey
+    }
+
+    func currentModifierFlags() -> UInt32 {
+        lock.lock()
+        defer { lock.unlock() }
+        return modifierMask
+    }
+
+    func popInputEvent() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !pendingInputEvents.isEmpty else { return nil }
+        return pendingInputEvents.removeFirst()
+    }
+
+    func readPasteboardText() -> String? {
+        let read: () -> String? = {
+            let pb = UIPasteboard.general
+            if let s = pb.string, !s.isEmpty {
+                return s
+            }
+            if let u = pb.url {
+                return u.absoluteString
+            }
+            return nil
+        }
+        return Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read)
+    }
+
+    private func enqueueInputEvent(_ ev: String) {
+        lock.lock()
+        if pendingInputEvents.count < 512 {
+            pendingInputEvents.append(ev)
+        }
+        lock.unlock()
+        notifyInputWake()
+    }
+
+    fileprivate func enqueuePaste(shift: Bool) {
+        // Read UIPasteboard synchronously inside paste(_:) / Cmd+V so iOS 16+
+        // treats the read as a direct user paste action.
+        let text = readPasteboardText() ?? ""
+        enqueueInputEvent("P:\(shift ? 1 : 0):\(text)")
+    }
+
+    fileprivate func enqueueSimpleAction(_ action: String) {
+        enqueueInputEvent(action)
+    }
+
+    fileprivate func enqueueTextInput(_ text: String) {
+        guard !text.isEmpty else { return }
+        enqueueInputEvent("T:\(text)")
+    }
+
+    fileprivate func enqueueBackspace(count: Int) {
+        let clamped = max(1, min(64, count))
+        enqueueInputEvent("B:\(clamped)")
+    }
+
+    fileprivate func enqueueKeyTap(usage: Int, mods: UInt32) {
+        lock.lock()
+        if pendingInputEvents.count + 2 <= 512 {
+            pendingInputEvents.append("D:\(usage):\(mods):")
+            pendingInputEvents.append("U:\(usage):\(mods):")
+        }
+        lock.unlock()
+        notifyInputWake()
+    }
+
+    fileprivate func dismissKeyboardFromBar() {
+        lock.lock()
+        inputBlurred = true
+        lock.unlock()
+        resignTextInputIfNeeded()
+        UIApplication.shared.sendAction(
+            #selector(UIResponder.resignFirstResponder),
+            to: nil,
+            from: nil,
+            for: nil
+        )
+        notifyInputWake()
+    }
+
+    fileprivate func ensureTextInputView(in root: UIView) -> RustudioIosTextInputView {
+        if let existing = textInputView {
+            if existing.superview !== root {
+                existing.removeFromSuperview()
+                existing.frame = root.bounds
+                root.addSubview(existing)
+            } else if existing.frame != root.bounds {
+                existing.frame = root.bounds
+            }
+            return existing
+        }
+        let view = RustudioIosTextInputView(bridge: self)
+        view.frame = root.bounds
+        root.addSubview(view)
+        textInputView = view
+        return view
+    }
+
+    @discardableResult
+    fileprivate func activateTextInput(in root: UIView) -> Bool {
+        guard Thread.isMainThread else { return false }
+        guard root.window?.rootViewController?.presentedViewController == nil else { return false }
+        let inputView = ensureTextInputView(in: root)
+        if inputView.isFirstResponder {
+            return true
+        }
+        return inputView.becomeFirstResponder()
+    }
+
+    fileprivate func resignTextInputIfNeeded() {
+        guard Thread.isMainThread else { return }
+        if let inputView = textInputView, inputView.isFirstResponder {
+            inputView.resignFirstResponder()
+        }
+    }
+
+    private func releaseAllHardwareKeys() {
+        lock.lock()
+        let held = heldKeyUsages
+        heldKeyUsages.removeAll()
+        heldModifierUsages.removeAll()
+        let hadMods = modifierMask != 0
+        modifierMask = 0
+        for usage in held {
+            if pendingInputEvents.count < 512 {
+                pendingInputEvents.append("U:\(usage):0:")
+            }
+        }
+        lock.unlock()
+        if !held.isEmpty || hadMods {
+            notifyInputWake()
+        }
+    }
+
+    fileprivate func shouldInterceptWindow(_ window: UIWindow) -> Bool {
+        guard window === activeWindow() else { return false }
+        return window.rootViewController?.presentedViewController == nil
+    }
+
+    fileprivate func canPerformEditAction(_ action: Selector) -> Bool {
+        if action == #selector(UIResponderStandardEditActions.paste(_:)) {
+            return UIPasteboard.general.hasStrings || UIPasteboard.general.hasURLs
+        }
+        return action == #selector(UIResponderStandardEditActions.copy(_:))
+            || action == #selector(UIResponderStandardEditActions.cut(_:))
+            || action == #selector(UIResponderStandardEditActions.selectAll(_:))
+    }
+
+    private func installAppDelegateOpenURLHookIfNeeded() {
+        guard Thread.isMainThread else { return }
+        guard !openUrlHookInstalled else { return }
+        guard let delegate = UIApplication.shared.delegate else { return }
+        guard let delegateCls: AnyClass = object_getClass(delegate) else { return }
+        openUrlHookInstalled = true
+
+        let openSel = #selector(UIApplicationDelegate.application(_:open:options:))
+        let hadMethod = class_getInstanceMethod(delegateCls, openSel) != nil
+        let origImp = hadMethod ? class_getMethodImplementation(delegateCls, openSel) : nil
+        let openBlock: @convention(block) (AnyObject, UIApplication, NSURL, NSDictionary) -> Bool = { obj, app, nsUrl, options in
+            let url = nsUrl as URL
+            if RustudioIosBridge.shared.handleIncomingOpenURL(url) {
+                return true
+            }
+            if hadMethod, let origImp {
+                let origFn = unsafeBitCast(origImp, to: OrigOpenUrlImp.self)
+                return origFn(
+                    Unmanaged.passUnretained(obj).toOpaque(),
+                    openSel,
+                    Unmanaged.passUnretained(app).toOpaque(),
+                    Unmanaged.passUnretained(nsUrl).toOpaque(),
+                    Unmanaged.passUnretained(options).toOpaque()
+                )
+            }
+            return false
+        }
+        class_replaceMethod(delegateCls, openSel, imp_implementationWithBlock(openBlock), "B@:@@@")
+        if !hadMethod {
+            // Force UIKit to refresh its cached delegate `respondsToSelector:` bitmask.
+            let app = UIApplication.shared
+            app.delegate = nil
+            app.delegate = delegate
+        }
+    }
+
+    func handleIncomingOpenURL(_ url: URL) -> Bool {
+        guard url.isFileURL else { return false }
+        let ext = url.pathExtension.lowercased()
+        let supported = ["rbxl", "rbxlx", "rbxm", "rbxmx", "lua", "luau"]
+        guard supported.contains(ext) else {
+            NSLog("[RustudioIosBridge] handleIncomingOpenURL: ignoring unsupported file %@", url.path)
+            return false
+        }
+        let importedPath = retainScopedURL(url)
+        let resolvedIn = url.resolvingSymlinksInPath().standardizedFileURL
+        if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let inboxPrefix = docs
+                .appendingPathComponent("Inbox", isDirectory: true)
+                .resolvingSymlinksInPath()
+                .standardizedFileURL
+                .path + "/"
+            if resolvedIn.path.hasPrefix(inboxPrefix) && resolvedIn.path != importedPath {
+                try? FileManager.default.removeItem(at: resolvedIn)
+            }
+        }
+        lock.lock()
+        if !pendingOpenPaths.contains(importedPath) {
+            pendingOpenPaths.append(importedPath)
+        }
+        lock.unlock()
+        notifyInputWake()
+        return true
+    }
+
+    private func installInputHooksIfNeeded() {
+        guard Thread.isMainThread else { return }
+        installAppDelegateOpenURLHookIfNeeded()
+        guard let win = activeWindow() else { return }
+
+        if !editActionHooksInstalled, let root = win.rootViewController?.view {
+            editActionHooksInstalled = true
+            let viewCls: AnyClass = type(of: root)
+            let canPerformSel = #selector(UIResponder.canPerformAction(_:withSender:))
+            let origCanPerform = class_getMethodImplementation(viewCls, canPerformSel)
+            let canPerformBlock: @convention(block) (AnyObject, Selector, AnyObject?) -> Bool = { obj, action, sender in
+                if RustudioIosBridge.shared.canPerformEditAction(action) {
+                    return true
+                }
+                guard let origCanPerform else { return false }
+                let origFn = unsafeBitCast(origCanPerform, to: OrigCanPerformImp.self)
+                return origFn(
+                    Unmanaged.passUnretained(obj).toOpaque(),
+                    canPerformSel,
+                    action,
+                    sender.map { Unmanaged.passUnretained($0).toOpaque() }
+                )
+            }
+            class_replaceMethod(viewCls, canPerformSel, imp_implementationWithBlock(canPerformBlock), "B@::@")
+
+            let pasteBlock: @convention(block) (AnyObject, AnyObject?) -> Void = { _, _ in
+                RustudioIosBridge.shared.enqueuePaste(shift: false)
+            }
+            let copyBlock: @convention(block) (AnyObject, AnyObject?) -> Void = { _, _ in
+                RustudioIosBridge.shared.enqueueSimpleAction("A:copy")
+            }
+            let cutBlock: @convention(block) (AnyObject, AnyObject?) -> Void = { _, _ in
+                RustudioIosBridge.shared.enqueueSimpleAction("A:cut")
+            }
+            let selectAllBlock: @convention(block) (AnyObject, AnyObject?) -> Void = { _, _ in
+                RustudioIosBridge.shared.enqueueSimpleAction("A:select_all")
+            }
+            class_replaceMethod(viewCls, #selector(UIResponderStandardEditActions.paste(_:)), imp_implementationWithBlock(pasteBlock), "v@:@")
+            class_replaceMethod(viewCls, #selector(UIResponderStandardEditActions.copy(_:)), imp_implementationWithBlock(copyBlock), "v@:@")
+            class_replaceMethod(viewCls, #selector(UIResponderStandardEditActions.cut(_:)), imp_implementationWithBlock(cutBlock), "v@:@")
+            class_replaceMethod(viewCls, #selector(UIResponderStandardEditActions.selectAll(_:)), imp_implementationWithBlock(selectAllBlock), "v@:@")
+        }
+
+        if !responderHooksInstalled, let root = win.rootViewController?.view {
+            responderHooksInstalled = true
+            let viewCls: AnyClass = type(of: root)
+
+            let becomeSel = #selector(UIResponder.becomeFirstResponder)
+            let origBecome = class_getMethodImplementation(viewCls, becomeSel)
+            let becomeBlock: @convention(block) (AnyObject) -> Bool = { obj in
+                let bridge = RustudioIosBridge.shared
+                if let view = obj as? UIView,
+                   !bridge.isRedirectingFirstResponder,
+                   view.window?.rootViewController?.presentedViewController == nil
+                {
+                    bridge.isRedirectingFirstResponder = true
+                    defer { bridge.isRedirectingFirstResponder = false }
+                    if bridge.activateTextInput(in: view) {
+                        return true
+                    }
+                }
+                guard let origBecome else { return false }
+                let origFn = unsafeBitCast(origBecome, to: OrigBoolNoArgImp.self)
+                return origFn(Unmanaged.passUnretained(obj).toOpaque(), becomeSel)
+            }
+            class_replaceMethod(viewCls, becomeSel, imp_implementationWithBlock(becomeBlock), "B@:")
+
+            let resignSel = #selector(UIResponder.resignFirstResponder)
+            let origResign = class_getMethodImplementation(viewCls, resignSel)
+            let resignBlock: @convention(block) (AnyObject) -> Bool = { obj in
+                let bridge = RustudioIosBridge.shared
+                if !bridge.isRedirectingFirstResponder {
+                    bridge.isRedirectingFirstResponder = true
+                    bridge.resignTextInputIfNeeded()
+                    bridge.isRedirectingFirstResponder = false
+                }
+                guard let origResign else { return true }
+                let origFn = unsafeBitCast(origResign, to: OrigBoolNoArgImp.self)
+                return origFn(Unmanaged.passUnretained(obj).toOpaque(), resignSel)
+            }
+            class_replaceMethod(viewCls, resignSel, imp_implementationWithBlock(resignBlock), "B@:")
+        }
+
+        if !windowInputHooksInstalled {
+            windowInputHooksInstalled = true
+            let winCls: AnyClass = type(of: win)
+            installPressHook(cls: winCls, selector: #selector(UIResponder.pressesBegan(_:with:)), phase: 0)
+            installPressHook(cls: winCls, selector: #selector(UIResponder.pressesEnded(_:with:)), phase: 1)
+            installPressHook(cls: winCls, selector: #selector(UIResponder.pressesCancelled(_:with:)), phase: 2)
+        }
+    }
+
+    private func installPressHook(cls: AnyClass, selector: Selector, phase: UInt8) {
+        let origImp = class_getMethodImplementation(cls, selector)
+        let block: @convention(block) (AnyObject, NSSet, UIPressesEvent?) -> Void = { obj, presses, event in
+            let forward: (NSSet) -> Void = { set in
+                guard let origImp else { return }
+                let origFn = unsafeBitCast(origImp, to: OrigPressesImp.self)
+                origFn(
+                    Unmanaged.passUnretained(obj).toOpaque(),
+                    selector,
+                    Unmanaged.passUnretained(set).toOpaque(),
+                    event.map { Unmanaged.passUnretained($0).toOpaque() }
+                )
+            }
+            guard let window = obj as? UIWindow, RustudioIosBridge.shared.shouldInterceptWindow(window) else {
+                forward(presses)
+                return
+            }
+            let unhandled = RustudioIosBridge.shared.handlePresses(window: window, presses: presses, phase: phase)
+            if !unhandled.isEmpty {
+                forward(unhandled as NSSet)
+            }
+        }
+        class_replaceMethod(cls, selector, imp_implementationWithBlock(block), "v@:@@")
+    }
+
+    private static func maskFromFlags(_ flags: UIKeyModifierFlags) -> UInt32 {
+        var m: UInt32 = 0
+        if flags.contains(.shift) { m |= 1 }
+        if flags.contains(.control) { m |= 2 }
+        if flags.contains(.alternate) { m |= 4 }
+        if flags.contains(.command) { m |= 8 }
+        return m
+    }
+
+    private static func maskFromModifierUsages(_ usages: Set<Int>) -> UInt32 {
+        var m: UInt32 = 0
+        if usages.contains(0xE1) || usages.contains(0xE5) { m |= 1 }
+        if usages.contains(0xE0) || usages.contains(0xE4) { m |= 2 }
+        if usages.contains(0xE2) || usages.contains(0xE6) { m |= 4 }
+        if usages.contains(0xE3) || usages.contains(0xE7) { m |= 8 }
+        return m
+    }
+
+    private static func isMappedHidUsage(_ u: Int) -> Bool {
+        (0x04...0x1D).contains(u)
+            || (0x1E...0x31).contains(u)
+            || (0x33...0x38).contains(u)
+            || (0x3A...0x45).contains(u)
+            || (0x49...0x52).contains(u)
+            || u == 0x54
+            || (0x56...0x63).contains(u)
+    }
+
+    private static func isTextControlKey(_ u: Int) -> Bool {
+        u == 0x29 || u == 0x2B || (0x3A...0x45).contains(u) || (0x49...0x52).contains(u)
+    }
+
+    private static func logicalTag(_ key: UIKey) -> String {
+        let s = key.charactersIgnoringModifiers
+        if s.count == 1, let sc = s.unicodeScalars.first, sc.isASCII, sc.value >= 0x21, sc.value <= 0x7E {
+            return s
+        }
+        return ""
+    }
+
+    fileprivate func handlePresses(window: UIWindow, presses: NSSet, phase: UInt8) -> Set<UIPress> {
+        var unhandled = Set<UIPress>()
+        let textFocused =
+            (window.rootViewController?.view?.isFirstResponder == true)
+            || (textInputView?.isFirstResponder == true)
+        let hasMarkedText = textInputView?.hasActiveMarkedText == true
+        var wakeNeeded = false
+
+        for case let press as UIPress in presses {
+            guard let key = press.key else {
+                unhandled.insert(press)
+                continue
+            }
+            let usage = Int(key.keyCode.rawValue)
+
+            // Pure modifier keys (Left/Right Ctrl, Shift, Alt, Command):
+            // Track live modifierMask and still forward to super so UIKeyInput
+            // knows Shift/Option state while typing into focused text fields.
+            if (0xE0...0xE7).contains(usage) {
+                lock.lock()
+                if phase == 0 {
+                    sawHardwareKey = true
+                    heldModifierUsages.insert(usage)
+                } else {
+                    heldModifierUsages.remove(usage)
+                }
+                modifierMask = Self.maskFromModifierUsages(heldModifierUsages)
+                lock.unlock()
+                wakeNeeded = true
+                unhandled.insert(press)
+                continue
+            }
+
+            // KeyUp / Cancelled: always match any key we consumed on KeyDown,
+            // even if focus changed in between, so keys never stick.
+            if phase != 0 {
+                let mods = Self.maskFromFlags(key.modifierFlags)
+                lock.lock()
+                let wasHeld = heldKeyUsages.remove(usage) != nil
+                modifierMask = mods
+                if wasHeld && pendingInputEvents.count < 512 {
+                    pendingInputEvents.append("U:\(usage):\(mods):\(Self.logicalTag(key))")
+                }
+                lock.unlock()
+                if wasHeld {
+                    wakeNeeded = true
+                } else {
+                    unhandled.insert(press)
+                }
+                continue
+            }
+
+            // KeyDown (phase == 0)
+            let mods = Self.maskFromFlags(key.modifierFlags)
+            lock.lock()
+            sawHardwareKey = true
+            modifierMask = mods
+            lock.unlock()
+
+            // Cmd/Ctrl+V / Cmd/Ctrl+Shift+V / Cmd/Ctrl+C / Cmd/Ctrl+X (regardless of text focus)
+            if (mods & (2 | 8)) != 0 && (mods & 4) == 0 {
+                let ch = key.charactersIgnoringModifiers.lowercased()
+                if ch == "v" || usage == 0x19 {
+                    enqueuePaste(shift: (mods & 1) != 0)
+                    continue
+                }
+                if (ch == "c" || usage == 0x06) && (mods & 1) == 0 {
+                    enqueueSimpleAction("A:copy")
+                    continue
+                }
+                if (ch == "x" || usage == 0x1B) && (mods & 1) == 0 {
+                    enqueueSimpleAction("A:cut")
+                    continue
+                }
+            }
+
+            guard Self.isMappedHidUsage(usage) else {
+                unhandled.insert(press)
+                continue
+            }
+
+            if textFocused {
+                // Let `RustudioIosTextInputView` (`UITextInput`) handle plain/Shift/Option
+                // typing and plain/Shift Backspace (preserves dead keys, accents, CJK
+                // composition, and OS key-repeat with zero double-input).
+                // Intercept plain Return directly unless an IME composition is active, so
+                // iPadOS hardware keyboard Return can never be dropped by focus navigation.
+                let interceptInText =
+                    (mods & (2 | 8)) != 0
+                    || Self.isTextControlKey(usage)
+                    || ((usage == 0x28 || usage == 0x58) && (mods != 0 || !hasMarkedText))
+                    || (usage == 0x2A && (mods & (2 | 4 | 8)) != 0)
+                if !interceptInText {
+                    unhandled.insert(press)
+                    continue
+                }
+            }
+
+            lock.lock()
+            heldKeyUsages.insert(usage)
+            if pendingInputEvents.count < 512 {
+                pendingInputEvents.append("D:\(usage):\(mods):\(Self.logicalTag(key))")
+            }
+            lock.unlock()
+            wakeNeeded = true
+        }
+
+        if wakeNeeded {
+            notifyInputWake()
+        }
+        return unhandled
     }
 
     private func scanInbox() {
@@ -480,78 +1451,123 @@ private final class RustudioIosBridge: NSObject {
         return pendingOpenPaths.removeFirst()
     }
 
-    private func documentsURL() -> URL? {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
-    }
+    func retainScopedURL(_ url: URL) -> String {
+        let accessed = url.startAccessingSecurityScopedResource()
+        let resolvedURL = url.resolvingSymlinksInPath().standardizedFileURL
+        let resolvedPath = resolvedURL.path
+        let fm = FileManager.default
 
-    private func importedDocumentsURL() -> URL? {
-        guard let docs = documentsURL() else { return nil }
-        let imported = docs.appendingPathComponent("Imported", isDirectory: true)
-        do {
-            try FileManager.default.createDirectory(at: imported, withIntermediateDirectories: true)
-            return imported
-        } catch { return nil }
-    }
+        // Directories (folder picker / Save-to-Folder) stay live via security-scoped URL.
+        var isDir: ObjCBool = false
+        let exists = fm.fileExists(atPath: resolvedPath, isDirectory: &isDir)
+        let resourceIsDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory)
+            ?? (try? resolvedURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory)
+            ?? false
+        if (exists && isDir.boolValue) || resourceIsDir || resolvedURL.hasDirectoryPath {
+            lock.lock()
+            activeScopedURLs.append(url)
+            lock.unlock()
+            return resolvedPath
+        }
 
-    private func localRobloxFiles(extensions: Set<String>) -> [URL] {
-        guard let docs = documentsURL() else { return [] }
-        let imported = docs.appendingPathComponent("Imported", isDirectory: true)
-        try? FileManager.default.createDirectory(at: imported, withIntermediateDirectories: true)
-        let supported = extensions.isEmpty ? Set(["rbxl", "rbxlx", "rbxm", "rbxmx"]) : extensions
-        var files: [URL] = []
-        for folder in [docs, imported] {
-            guard let entries = try? FileManager.default.contentsOfDirectory(
-                at: folder,
-                includingPropertiesForKeys: [.isRegularFileKey],
-                options: [.skipsHiddenFiles, .skipsPackageDescendants]
-            ) else { continue }
-            for url in entries {
-                guard supported.contains(url.pathExtension.lowercased()) else { continue }
-                let regular = (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) ?? false
-                if regular { files.append(url) }
+        defer {
+            if accessed {
+                url.stopAccessingSecurityScopedResource()
             }
         }
-        return files.sorted { $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending }
-    }
 
-    func retainScopedURL(_ url: URL) -> String {
-        _ = url.startAccessingSecurityScopedResource()
-        lock.lock()
-        activeScopedURLs.append(url)
-        lock.unlock()
-        return url.path
-    }
-
-    private func importPickedURL(_ url: URL) -> String? {
-        let didStartAccess = url.startAccessingSecurityScopedResource()
-        defer { if didStartAccess { url.stopAccessingSecurityScopedResource() } }
-        guard let imported = importedDocumentsURL() else { return nil }
-        let manager = FileManager.default
-        let ext = url.pathExtension.lowercased()
-        let base = url.deletingPathExtension().lastPathComponent
-        let preferredName = url.lastPathComponent.isEmpty ? "Imported File" : url.lastPathComponent
-        var destination = imported.appendingPathComponent(preferredName, isDirectory: false)
-        if manager.fileExists(atPath: destination.path) {
-            var suffix = 2
-            repeat {
-                let candidate = ext.isEmpty ? "\(base) (\(suffix))" : "\(base) (\(suffix)).\(ext)"
-                destination = imported.appendingPathComponent(candidate, isDirectory: false)
-                suffix += 1
-            } while manager.fileExists(atPath: destination.path)
+        // Unconditionally copy every picked/opened non-directory file into
+        // `Documents/Imported/pick_<ms>/<filename>` via NSFileCoordinator so
+        // iCloud/FileProvider downloads complete and UIKit sandbox/tmp purges
+        // never invalidate the path before Rust opens it asynchronously.
+        guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            NSLog("[RustudioIosBridge] retainScopedURL: missing Documents directory for %@", resolvedPath)
+            return resolvedPath
         }
-        let coordinator = NSFileCoordinator(filePresenter: nil)
-        var coordinationError: NSError?
+        let imported = docs.appendingPathComponent("Imported", isDirectory: true)
+        let stamp = Int64(Date().timeIntervalSince1970 * 1000.0)
+        let rawName = resolvedURL.lastPathComponent.isEmpty ? url.lastPathComponent : resolvedURL.lastPathComponent
+        let fileName = rawName.isEmpty ? "imported_file" : rawName
+        var slotDir = imported.appendingPathComponent("pick_\(stamp)", isDirectory: true)
+        if fm.fileExists(atPath: slotDir.appendingPathComponent(fileName).path) {
+            lock.lock()
+            pickSequence &+= 1
+            let seq = pickSequence
+            lock.unlock()
+            slotDir = imported.appendingPathComponent("pick_\(stamp)_\(seq)", isDirectory: true)
+        }
+        do {
+            try fm.createDirectory(at: slotDir, withIntermediateDirectories: true)
+        } catch {
+            NSLog("[RustudioIosBridge] retainScopedURL: createDirectory failed for %@: %@", slotDir.path, error.localizedDescription)
+            return resolvedPath
+        }
+
+        let dest = slotDir.appendingPathComponent(fileName)
+        var coordinatorError: NSError?
         var copyError: Error?
-        coordinator.coordinate(readingItemAt: url, options: [], error: &coordinationError) { coordinatedURL in
-            do { try manager.copyItem(at: coordinatedURL, to: destination) }
-            catch { copyError = error }
+        var copiedPath: String?
+
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(readingItemAt: url, options: [], error: &coordinatorError) { coordinatedURL in
+            let srcURL = coordinatedURL.resolvingSymlinksInPath().standardizedFileURL
+            do {
+                if fm.fileExists(atPath: dest.path) {
+                    try fm.removeItem(at: dest)
+                }
+                try fm.copyItem(at: srcURL, to: dest)
+                copiedPath = dest.path
+            } catch let firstErr {
+                do {
+                    let data = try Data(contentsOf: srcURL)
+                    try data.write(to: dest, options: .atomic)
+                    copiedPath = dest.path
+                } catch let secondErr {
+                    copyError = secondErr
+                    NSLog(
+                        "[RustudioIosBridge] retainScopedURL: coordinated copy failed for %@ (copyItem: %@, Data: %@)",
+                        srcURL.path,
+                        firstErr.localizedDescription,
+                        secondErr.localizedDescription
+                    )
+                }
+            }
         }
-        guard manager.fileExists(atPath: destination.path) else {
-            let reason = copyError ?? coordinationError
-            NSLog("Rustudio import failed for %@: %@", url.lastPathComponent, reason?.localizedDescription ?? "provider returned no local data")
-            return nil
+
+        if let coordinatorError {
+            NSLog(
+                "[RustudioIosBridge] retainScopedURL: NSFileCoordinator error for %@: %@",
+                url.path,
+                coordinatorError.localizedDescription
+            )
         }
-        return destination.path
+        if let copiedPath {
+            return copiedPath
+        }
+
+        if coordinatorError != nil || copyError != nil {
+            do {
+                if fm.fileExists(atPath: dest.path) {
+                    try fm.removeItem(at: dest)
+                }
+                try fm.copyItem(at: resolvedURL, to: dest)
+                return dest.path
+            } catch let directCopyErr {
+                do {
+                    let data = try Data(contentsOf: resolvedURL)
+                    try data.write(to: dest, options: .atomic)
+                    return dest.path
+                } catch let directDataErr {
+                    NSLog(
+                        "[RustudioIosBridge] retainScopedURL: direct fallback copy failed for %@ (copyItem: %@, Data: %@)",
+                        resolvedPath,
+                        directCopyErr.localizedDescription,
+                        directDataErr.localizedDescription
+                    )
+                }
+            }
+        }
+        return resolvedPath
     }
 
     func showKeyboard() {
@@ -561,13 +1577,14 @@ private final class RustudioIosBridge: NSObject {
         DispatchQueue.main.async {
             self.configureTextInputTraitsIfNeeded()
             if let root = self.activeWindow()?.rootViewController?.view {
-                root.becomeFirstResponder()
+                self.activateTextInput(in: root)
             }
         }
     }
 
     func hideKeyboard() {
         DispatchQueue.main.async {
+            self.resignTextInputIfNeeded()
             UIApplication.shared.sendAction(
                 #selector(UIResponder.resignFirstResponder),
                 to: nil,
@@ -679,97 +1696,28 @@ private final class RustudioIosBridge: NSObject {
 
             let allowMulti = (mode == 1)
             let isFolder = (mode == 2)
-            let requestedExtensions = Set(extensionsCsv.split(separator: ",").map {
-                $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            }.filter { !$0.isEmpty && $0 != "*" })
-            let robloxExtensions: Set<String> = ["rbxl", "rbxlx", "rbxm", "rbxmx"]
-            let isRobloxDocumentPicker = !requestedExtensions.isEmpty && !requestedExtensions.isDisjoint(with: robloxExtensions)
             let types: [UTType] = isFolder ? [.folder] : self.contentTypes(from: extensionsCsv)
+            let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: !isFolder)
+            picker.allowsMultipleSelection = allowMulti
+            picker.shouldShowFileExtensions = true
 
-            if mode == 0 && !isFolder && isRobloxDocumentPicker {
-                let browser = RustudioLocalFilesViewController(
-                    files: self.localRobloxFiles(extensions: requestedExtensions),
-                    title: title.isEmpty ? "Open Roblox File" : title
-                )
-                let navigation = UINavigationController(rootViewController: browser)
-                navigation.modalPresentationStyle = .formSheet
-                browser.onPick = { [weak navigation] url in
-                    guard let navigation else { sem.signal(); return }
-                    navigation.dismiss(animated: true) {
-                        resultPaths = [url.path]
-                        sem.signal()
-                    }
-                }
-                browser.onCancel = { [weak navigation] in
-                    navigation?.dismiss(animated: true) { sem.signal() }
-                }
-                browser.onBrowse = { [weak self, weak browser, weak navigation] in
-                    guard let self, let browser, let navigation else { return }
-                    self.presentExternalDocumentPicker(from: browser, types: types, allowMultiple: false) { urls in
-                        guard !urls.isEmpty else { return }
-                        DispatchQueue.global(qos: .userInitiated).async {
-                            let imported = urls.compactMap { self.importPickedURL($0) }
-                            DispatchQueue.main.async {
-                                guard !imported.isEmpty else { browser.showImportError(); return }
-                                navigation.dismiss(animated: true) {
-                                    resultPaths = imported
-                                    sem.signal()
-                                }
-                            }
-                        }
-                    }
-                }
-                presenter.present(navigation, animated: true)
-                return
-            }
-
-            if isFolder {
-                let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: false)
-                picker.allowsMultipleSelection = false
-                picker.shouldShowFileExtensions = true
-                if let docs = self.documentsURL() { picker.directoryURL = docs }
-                let coord = DocumentPickerCoordinator { [weak self] urls in
-                    guard let self else { sem.signal(); return }
-                    self.activePickerDelegate = nil
-                    if let dir = urls.first { resultPaths = [self.retainScopedURL(dir)] }
+            let coord = DocumentPickerCoordinator { [weak self] urls in
+                guard let self else {
                     sem.signal()
+                    return
                 }
-                self.activePickerDelegate = coord
-                picker.delegate = coord
-                presenter.present(picker, animated: true)
-                return
+                resultPaths = urls.map { self.retainScopedURL($0) }
+                self.activePickerDelegate = nil
+                sem.signal()
             }
-
-            self.presentExternalDocumentPicker(from: presenter, types: types, allowMultiple: allowMulti) { urls in
-                guard !urls.isEmpty else { sem.signal(); return }
-                DispatchQueue.global(qos: .userInitiated).async {
-                    resultPaths = urls.compactMap { self.importPickedURL($0) }
-                    sem.signal()
-                }
-            }
+            self.activePickerDelegate = coord
+            picker.delegate = coord
+            picker.presentationController?.delegate = coord
+            presenter.present(picker, animated: true)
         }
 
         sem.wait()
         return resultPaths.isEmpty ? nil : resultPaths.joined(separator: "\n")
-    }
-
-    private func presentExternalDocumentPicker(
-        from presenter: UIViewController,
-        types: [UTType],
-        allowMultiple: Bool,
-        completion: @escaping ([URL]) -> Void
-    ) {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
-        picker.allowsMultipleSelection = allowMultiple
-        picker.shouldShowFileExtensions = true
-        if let docs = documentsURL() { picker.directoryURL = docs }
-        let coord = DocumentPickerCoordinator { [weak self] urls in
-            self?.activePickerDelegate = nil
-            completion(urls)
-        }
-        activePickerDelegate = coord
-        picker.delegate = coord
-        presenter.present(picker, animated: true)
     }
 
     private func presentSaveDialog(
@@ -819,6 +1767,7 @@ private final class RustudioIosBridge: NSObject {
             }
             self.activePickerDelegate = coord
             picker.delegate = coord
+            picker.presentationController?.delegate = coord
             presenter.present(picker, animated: true)
         })
 
@@ -838,88 +1787,25 @@ private final class RustudioIosBridge: NSObject {
             return [.item]
         }
         var out: [UTType] = []
-        var allowAnyDocument = false
         for ext in exts {
-            let declared: UTType?
-            switch ext {
-            case "rbxl", "rbxlx": declared = UTType("com.Roblox.RobloxStudio-document")
-            case "rbxm", "rbxmx": declared = UTType("io.github.rippelz.rustudio.model")
-            default: declared = nil
+            if let ut = UTType(filenameExtension: ext), !out.contains(ut) {
+                out.append(ut)
             }
-            let resolved = declared ?? UTType(filenameExtension: ext, conformingTo: .data)
-            if let resolved, !out.contains(resolved) { out.append(resolved) }
-            else if resolved == nil { allowAnyDocument = true }
         }
-        let robloxExtensions: Set<String> = ["rbxl", "rbxlx", "rbxm", "rbxmx"]
-        let isRobloxRequest = !exts.isEmpty && !Set(exts).isDisjoint(with: robloxExtensions)
-        if (isRobloxRequest || allowAnyDocument) && !out.contains(.item) { out.append(.item) }
-        return out.isEmpty ? [.item] : out
+        // Always include generic data/item UTIs: even declared Info.plist extensions
+        // (.rbxl/.rbxlx/.rbxm/.rbxmx/.luau) downloaded via Safari/Discord/iCloud
+        // frequently arrive tagged as public.data and would otherwise be greyed out.
+        if !out.contains(.data) {
+            out.append(.data)
+        }
+        if !out.contains(.item) {
+            out.append(.item)
+        }
+        return out
     }
 }
 
-private final class RustudioLocalFilesViewController: UITableViewController {
-    private let files: [URL]
-    var onPick: ((URL) -> Void)?
-    var onBrowse: (() -> Void)?
-    var onCancel: (() -> Void)?
-
-    init(files: [URL], title: String) {
-        self.files = files
-        super.init(style: .insetGrouped)
-        self.title = title
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        view.backgroundColor = .systemBackground
-        tableView.register(UITableViewCell.self, forCellReuseIdentifier: "RobloxFile")
-        navigationItem.leftBarButtonItem = UIBarButtonItem(barButtonSystemItem: .cancel, target: self, action: #selector(cancelTapped))
-        navigationItem.rightBarButtonItem = UIBarButtonItem(title: "Browse Files…", style: .done, target: self, action: #selector(browseTapped))
-        if files.isEmpty {
-            let message = UILabel()
-            message.text = "No Roblox files are saved in Rustudio yet.\n\nTap Browse Files to open iCloud Drive, Downloads, or On My iPhone."
-            message.textAlignment = .center
-            message.numberOfLines = 0
-            message.textColor = .secondaryLabel
-            message.font = .preferredFont(forTextStyle: .body)
-            message.accessibilityIdentifier = "rustudio.emptyFilesMessage"
-            tableView.backgroundView = message
-        }
-        navigationController?.navigationBar.prefersLargeTitles = false
-    }
-
-    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { files.count }
-
-    override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        let cell = tableView.dequeueReusableCell(withIdentifier: "RobloxFile", for: indexPath)
-        let url = files[indexPath.row]
-        var content = cell.defaultContentConfiguration()
-        content.text = url.lastPathComponent
-        content.secondaryText = url.deletingLastPathComponent().lastPathComponent == "Imported" ? "Imported into Rustudio" : "On My iPhone · Rustudio"
-        content.image = UIImage(systemName: ["rbxm", "rbxmx"].contains(url.pathExtension.lowercased()) ? "shippingbox" : "doc.text")
-        cell.contentConfiguration = content
-        cell.accessoryType = .disclosureIndicator
-        return cell
-    }
-
-    override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
-        tableView.deselectRow(at: indexPath, animated: true)
-        onPick?(files[indexPath.row])
-    }
-
-    func showImportError() {
-        let alert = UIAlertController(title: "Couldn’t Import File", message: "The Files provider did not give Rustudio a readable local copy. Download the file in Files first, then choose it again.", preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "OK", style: .default))
-        present(alert, animated: true)
-    }
-
-    @objc private func browseTapped() { onBrowse?() }
-    @objc private func cancelTapped() { onCancel?() }
-}
-
-private final class DocumentPickerCoordinator: NSObject, UIDocumentPickerDelegate {
+private final class DocumentPickerCoordinator: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
     private let completion: ([URL]) -> Void
     private var completed = false
 
@@ -938,6 +1824,10 @@ private final class DocumentPickerCoordinator: NSObject, UIDocumentPickerDelegat
     }
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        finish([])
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
         finish([])
     }
 }
@@ -1014,9 +1904,7 @@ public func rustudio_ios_clipboard_set(_ text: UnsafePointer<CChar>?) {
 
 @_cdecl("rustudio_ios_clipboard_get")
 public func rustudio_ios_clipboard_get() -> UnsafeMutablePointer<CChar>? {
-    let read: () -> String? = { UIPasteboard.general.string }
-    let s = Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read)
-    return dupCString(s)
+    dupCString(RustudioIosBridge.shared.readPasteboardText())
 }
 
 @_cdecl("rustudio_ios_share_text")
@@ -1158,22 +2046,27 @@ public func rustudio_ios_fallback_fonts() -> UnsafeMutablePointer<CChar>? {
     return found.isEmpty ? nil : dupCString(found.joined(separator: "\n"))
 }
 
-@_cdecl("rustudio_ios_begin_run_session")
-public func rustudio_ios_begin_run_session() {
-    RustudioIosBridge.shared.beginRunSession()
-}
-
-@_cdecl("rustudio_ios_end_run_session")
-public func rustudio_ios_end_run_session() {
-    RustudioIosBridge.shared.endRunSession()
-}
-
-@_cdecl("rustudio_ios_background_run_active")
-public func rustudio_ios_background_run_active() -> Bool {
-    RustudioIosBridge.shared.backgroundRunActive()
-}
-
 @_cdecl("rustudio_ios_is_ipad")
 public func rustudio_ios_is_ipad() -> Bool {
     RustudioIosBridge.shared.isIpad()
+}
+
+@_cdecl("rustudio_ios_has_hardware_keyboard")
+public func rustudio_ios_has_hardware_keyboard() -> Bool {
+    RustudioIosBridge.shared.hasHardwareKeyboard()
+}
+
+@_cdecl("rustudio_ios_modifier_flags")
+public func rustudio_ios_modifier_flags() -> UInt32 {
+    RustudioIosBridge.shared.currentModifierFlags()
+}
+
+@_cdecl("rustudio_ios_pop_input_event")
+public func rustudio_ios_pop_input_event() -> UnsafeMutablePointer<CChar>? {
+    dupCString(RustudioIosBridge.shared.popInputEvent())
+}
+
+@_cdecl("rustudio_ios_set_input_wake_cb")
+public func rustudio_ios_set_input_wake_cb(_ cb: (@convention(c) () -> Void)?) {
+    RustudioIosBridge.shared.setInputWakeCallback(cb)
 }

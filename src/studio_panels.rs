@@ -271,41 +271,104 @@ impl Editor {
         }
     }
 
-    /// The Avatar Settings panel (Studio: File > Avatar Settings).
+    /// The Avatar Settings content (Studio: File > Avatar Settings).
     pub fn avatar_settings_ui(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(6.0);
-        ui.label(RichText::new("Avatar").strong());
+        ui.label(RichText::new("Avatar").size(14.5).strong().color(theme::text()));
         ui.label(
             RichText::new("Saved with the place and synced to Roblox's experience settings on Publish.")
                 .color(theme::text_dim())
                 .small(),
         );
-        ui.add_space(6.0);
+        ui.add_space(10.0);
+
         let cur = self.avatar_type();
         let has_sp = self.starter_player().is_some();
-        ui.add_enabled_ui(has_sp && self.game.play.is_none(), |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Avatar Type");
-                for (label, v, tip) in AVATAR_TYPES {
-                    let r = ui.radio(cur == v, label).on_hover_text(tip);
-                    self.ui_rects.insert(avatar_type_key(v), r.rect);
-                    if r.clicked() && cur != v {
-                        self.set_avatar_type(v);
+        let editable = has_sp && self.game.play.is_none();
+
+        egui::Frame::new()
+            .fill(theme::faint_bg())
+            .stroke(egui::Stroke::new(1.0, theme::divider()))
+            .corner_radius(egui::CornerRadius::same(5))
+            .inner_margin(egui::Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Avatar Type").strong().color(theme::text()));
+                ui.add_space(6.0);
+                ui.add_enabled_ui(editable, |ui| {
+                    for (idx, (label, v, tip)) in AVATAR_TYPES.iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(4.0);
+                        }
+                        let r = ui.radio(cur == *v, RichText::new(*label).strong()).on_hover_text(*tip);
+                        self.ui_rects.insert(avatar_type_key(*v), r.rect);
+                        if r.clicked() && (cur != *v || self.game.doc.explicit_avatar_type() != Some(*v)) {
+                            self.set_avatar_type(*v);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.add_space(22.0);
+                            ui.label(RichText::new(*tip).small().color(theme::text_dim()));
+                        });
                     }
-                }
+                });
             });
-        });
+
         if !has_sp {
-            ui.label(RichText::new("This place has no StarterPlayer.").color(theme::warn()));
+            ui.add_space(6.0);
+            ui.label(RichText::new("This place has no StarterPlayer.").small().color(theme::warn()));
+        } else if self.game.play.is_some() {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Stop Play mode to change Avatar Type.")
+                    .small()
+                    .color(theme::text_dim()),
+            );
         }
-        let (rig, source) = self.game.rig_choice();
-        let name = if rig == rustudio_engine::rig::RigType::R15 { "R15" } else { "R6" };
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(format!("Next Play: {name} (from the {})", source.label()))
-                .color(theme::text_dim())
-                .small(),
+    }
+
+    /// Compact centered floating window for `File > Avatar Settings`.
+    pub fn avatar_settings_window(&mut self, ctx: &egui::Context) {
+        if !self.avatar_settings_open {
+            return;
+        }
+        let screen = ctx.content_rect();
+        let win_w = (screen.width() - 24.0).clamp(280.0, 420.0);
+        let est_h = 280.0_f32.min((screen.height() - 32.0).max(200.0));
+        let def_pos = egui::pos2(
+            (screen.center().x - win_w * 0.5).max(screen.min.x + 8.0),
+            (screen.center().y - est_h * 0.5).max(screen.min.y + 8.0),
         );
+        let mut open = true;
+        let mut close_clicked = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        egui::Window::new("Avatar Settings")
+            .id(egui::Id::new("avatar_settings_window"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_pos(def_pos)
+            .default_width(win_w)
+            .max_width(win_w)
+            .frame(
+                egui::Frame::window(&ctx.global_style())
+                    .fill(theme::panel())
+                    .stroke(egui::Stroke::new(1.0, theme::divider()))
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width((win_w - 28.0).max(220.0));
+                self.avatar_settings_ui(ui);
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new("Close").min_size(Vec2::new(76.0, 26.0)))
+                        .clicked()
+                    {
+                        close_clicked = true;
+                    }
+                });
+            });
+        self.avatar_settings_open = open && !close_clicked;
     }
 
     /// Opens Insert Object for `parent` at `at` (Studio's popup).
@@ -570,5 +633,38 @@ mod tests {
         );
         assert_eq!(app.ed.game.doc.explicit_avatar_type(), Some(0));
         assert_eq!(app.ed.avatar_type(), 0);
+    }
+
+    #[test]
+    fn avatar_settings_action_toggles_floating_window_instead_of_docking() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::test_empty(),
+            false,
+        );
+        assert!(!app.ed.avatar_settings_open);
+        assert_eq!(app.ed.action_state("avatar_settings"), (true, Some(false)));
+
+        app.ed.ui_action(&ctx, "avatar_settings");
+        assert!(app.ed.avatar_settings_open);
+        assert!(app.ed.ui.panel_requests.is_empty());
+        assert_eq!(app.ed.action_state("avatar_settings"), (true, Some(true)));
+
+        // Rendering the floating window succeeds in both dark and light themes and records radio rects.
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.ed.avatar_settings_window(ui.ctx());
+        });
+        out.textures_delta.clear();
+        assert!(app.ed.ui_rects.contains_key("avatar.R15"));
+        assert!(app.ed.ui_rects.contains_key("avatar.R6"));
+        assert!(app.ed.ui_rects.contains_key("avatar.PlayerChoice"));
+
+        app.ed.ui_action(&ctx, "avatar_settings");
+        assert!(!app.ed.avatar_settings_open);
+        assert_eq!(app.ed.action_state("avatar_settings"), (true, Some(false)));
     }
 }

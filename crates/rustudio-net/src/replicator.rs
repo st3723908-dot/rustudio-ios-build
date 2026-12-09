@@ -89,6 +89,18 @@ pub struct TerrainRun {
     pub water: u16,
 }
 
+/// Parsed payload of a replicator `PingItem` (`0x05`) or `PingBackItem` (`0x06`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PingData {
+    pub flags: u8,
+    pub ts: u64,
+    pub t2: u32,
+    pub u1: u32,
+    pub u2: u32,
+    pub mode: u8,
+    pub extra_float: Option<f32>,
+}
+
 /// A decoded replicator op in rustudio's own terms: what to do to the live
 /// DataModel. Instance identity is the server's referent (a wire id); the
 /// model maps it to an rbx-dom [`Ref`].
@@ -127,6 +139,8 @@ pub enum RepOp {
         name: String,
         args: Vec<PropValue>,
     },
+    /// A server `PingItem` (`0x05`) that expects a `PingBackItem` (`0x06`) reply.
+    Ping(PingData),
     /// Anything we recognise the kind of but can't decode the body of yet.
     Unhandled { kind: ItemKind },
     /// `StreamDataInfoItem` (0x14): the 64-stud streaming region the server
@@ -386,7 +400,7 @@ impl Schema {
         c.varint()?;
         for ci in 0..n_classes {
             let name = c.varstr()?;
-            let mut props = Vec::new();
+            let mut props = Vec::with_capacity(8);
             for pi in 0..c.varint()? {
                 let pname = c.varstr()?;
                 let ty = c.u8()?;
@@ -1056,7 +1070,11 @@ const MAX_NET_ASSET_BYTES: usize = 64 * 1024 * 1024;
 
 /// A raw LZ4 block (no frame), decoded until the input ends.
 pub fn lz4_block(src: &[u8]) -> Option<Vec<u8>> {
-    let mut out: Vec<u8> = Vec::with_capacity(src.len().min(4096));
+    lz4_block_with_cap(src, src.len().min(4096))
+}
+
+fn lz4_block_with_cap(src: &[u8], cap: usize) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::with_capacity(cap.min(MAX_NET_ASSET_BYTES));
     let mut i = 0usize;
     let len = |i: &mut usize, mut n: usize| -> Option<usize> {
         if n == 15 {
@@ -1075,7 +1093,9 @@ pub fn lz4_block(src: &[u8]) -> Option<Vec<u8>> {
         let tok = src[i];
         i += 1;
         let ll = len(&mut i, (tok >> 4) as usize)?;
-        if out.len().checked_add(ll)? > MAX_NET_ASSET_BYTES { return None; }
+        if out.len().checked_add(ll)? > MAX_NET_ASSET_BYTES {
+            return None;
+        }
         out.extend_from_slice(src.get(i..i.checked_add(ll)?)?);
         i += ll;
         if i >= src.len() {
@@ -1087,11 +1107,22 @@ pub fn lz4_block(src: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         let ml = len(&mut i, (tok & 15) as usize)? + 4;
-        if out.len().checked_add(ml)? > MAX_NET_ASSET_BYTES { return None; }
+        if out.len().checked_add(ml)? > MAX_NET_ASSET_BYTES {
+            return None;
+        }
         let start = out.len() - off;
-        for k in 0..ml {
-            let b = out[start + k];
-            out.push(b);
+        if off >= ml {
+            out.extend_from_within(start..start + ml);
+        } else if off == 1 {
+            out.resize(out.len() + ml, out[start]);
+        } else {
+            let mut remaining = ml;
+            while remaining > 0 {
+                let avail = out.len() - start;
+                let chunk = remaining.min(avail);
+                out.extend_from_within(start..start + chunk);
+                remaining -= chunk;
+            }
         }
     }
     Some(out)
@@ -1108,7 +1139,7 @@ pub fn decompress_packet(body: &[u8]) -> R<Vec<u8>> {
     if size == 0 || size > MAX_NET_ASSET_BYTES {
         return bad("compressed packet size out of range");
     }
-    let out = lz4_block(&body[c.o..])
+    let out = lz4_block_with_cap(&body[c.o..], size)
         .filter(|o| o.len() == size)
         .ok_or_else(|| DecodeError::Bad("compressed packet LZ4 data didn't decode".into()))?;
     if out[0] == packet_id::COMPRESSED {
@@ -1311,12 +1342,72 @@ pub fn top_services(schema: &Schema, body: &[u8]) -> Result<Vec<(u64, String)>, 
     Ok(out)
 }
 
+fn parse_ping_item(c: &mut Cur, ping_extra_float: bool) -> R<PingData> {
+    let flags = c.u8()?;
+    let ts = c.u64()?;
+    let t2 = c.u32()?;
+    if flags & 0x01 != 0 {
+        c.take(24)?;
+    }
+    let u1 = c.u32()?;
+    let u2 = c.u32()?;
+    let mode = c.u8()?;
+    if mode >= 2 {
+        return Err(DecodeError::Bad(format!("ping mode {mode}")));
+    }
+    if flags & 0x04 != 0 {
+        c.u32()?;
+    }
+    let extra_float = if ping_extra_float && (flags & 0x10 != 0) {
+        Some(c.f32()?)
+    } else {
+        None
+    };
+    if flags & 0x08 != 0 && c.u8()? == 1 {
+        let len = c.u32()? as usize;
+        c.take(len)?;
+    }
+    Ok(PingData {
+        flags,
+        ts,
+        t2,
+        u1,
+        u2,
+        mode,
+        extra_float,
+    })
+}
+
+/// Decode a standalone server `PingItem` packet (`0x83, 0x05`, optionally
+/// `0xa9`-compressed) from a QUIC datagram payload so the client can reply
+/// with a `PingBackItem` (`0x83, 0x06`). Returns `None` for non-ping packets
+/// or `PingBackItem` (`0x06`).
+pub fn decode_ping_packet(frame: &[u8], ping_extra_float: bool) -> Option<PingData> {
+    let owned;
+    let pkt = match *frame.first()? {
+        packet_id::COMPRESSED => {
+            owned = decompress_packet(&frame[1..]).ok()?;
+            owned.as_slice()
+        }
+        packet_id::DATA => frame,
+        _ => return None,
+    };
+    if pkt.first() != Some(&packet_id::DATA) || pkt.get(1) != Some(&0x05) {
+        return None;
+    }
+    let mut c = Cur::new(&pkt[2..]);
+    parse_ping_item(&mut c, ping_extra_float).ok()
+}
+
 /// The stateful decoder for one replication stream (server → client).
 #[derive(Default)]
 pub struct Decoder {
     pub schema: Option<Schema>,
     /// Shared strings by hash (script sources and other blobs).
     pub shared: HashMap<[u8; 16], Vec<u8>>,
+    /// Newly inserted shared-string hashes waiting to be synced incrementally
+    /// into `SharedSent` (keeps large-place joins O(N) instead of O(N^2)).
+    new_shared: Vec<[u8; 16]>,
     /// Undecoded tails of the initial-stream stages (records cross chunks).
     stage_buf: HashMap<u8, Vec<u8>>,
     began: bool,
@@ -1459,7 +1550,7 @@ impl Decoder {
                     if size > MAX_NET_ASSET_BYTES {
                         return bad("net asset decoded size exceeds limit");
                     }
-                    match lz4_block(&data[h.o..]).filter(|o| o.len() == size) {
+                    match lz4_block_with_cap(&data[h.o..], size).filter(|o| o.len() == size) {
                         Some(mut out) => {
                             let mut holder = vec![3u8, 1];
                             holder.append(&mut out);
@@ -1603,31 +1694,14 @@ impl Decoder {
             // [flags&4: u32], [cap51 && flags&0x10: f32],
             // [flags&8: u8 has_trace; if 1: u32 len + len bytes].
             0x05 | 0x06 => {
-                let flags = c.u8()?;
-                c.u64()?;
-                c.u32()?;
-                if flags & 0x01 != 0 {
-                    c.take(24)?;
+                let ping = parse_ping_item(c, self.ping_extra_float)?;
+                if kind == 0x05 {
+                    ops.push(RepOp::Ping(ping));
+                } else {
+                    ops.push(RepOp::Unhandled {
+                        kind: ItemKind::Ping,
+                    });
                 }
-                c.u32()?;
-                c.u32()?;
-                let mode = c.u8()?;
-                if mode >= 2 {
-                    return bad(format!("ping mode {mode}"));
-                }
-                if flags & 0x04 != 0 {
-                    c.u32()?;
-                }
-                if self.ping_extra_float && (flags & 0x10 != 0) {
-                    c.f32()?;
-                }
-                if flags & 0x08 != 0 && c.u8()? == 1 {
-                    let len = c.u32()? as usize;
-                    c.take(len)?;
-                }
-                ops.push(RepOp::Unhandled {
-                    kind: ItemKind::Ping,
-                });
             }
             // EventInvocationItem (Studio 0.748): ref, u16 global
             // event, args typed by schema, optional inline shared strings.
@@ -2036,6 +2110,22 @@ impl Decoder {
         Ok(())
     }
 
+    /// Drains shared-string hashes newly added to `self.shared` since the last
+    /// drain, allowing callers to sync `SharedSent` in O(delta) instead of O(N).
+    pub fn drain_new_shared(&mut self) -> std::vec::Drain<'_, [u8; 16]> {
+        self.new_shared.drain(..)
+    }
+
+    pub fn has_new_shared(&self) -> bool {
+        !self.new_shared.is_empty()
+    }
+
+    fn insert_shared(&mut self, hash: [u8; 16], data: Vec<u8>) {
+        if self.shared.insert(hash, data).is_none() {
+            self.new_shared.push(hash);
+        }
+    }
+
     /// The inline copy of a shared string after its hash: `<hash> 00
     /// <varint len> <bytes>`. The server leaves it out when this peer already
     /// holds the string (a live place, 2026-11-21: a 37-byte frame echoing a Source our
@@ -2050,7 +2140,8 @@ impl Decoder {
             return bad("shared-string encoding");
         }
         let len = c.varint()? as usize;
-        self.shared.insert(*expected, c.take(len)?.to_vec());
+        let data = c.take(len)?.to_vec();
+        self.insert_shared(*expected, data);
         Ok(())
     }
 
@@ -2060,7 +2151,8 @@ impl Decoder {
             let h: [u8; 16] = c.take(16)?.try_into().unwrap();
             c.u8()?;
             let n = c.varint()? as usize;
-            self.shared.insert(h, c.take(n)?.to_vec());
+            let data = c.take(n)?.to_vec();
+            self.insert_shared(h, data);
         }
         Ok(())
     }
@@ -2074,7 +2166,7 @@ impl Decoder {
             .classes
             .get(usize::from(ci))
             .ok_or_else(|| DecodeError::Bad(format!("class {ci}")))?;
-        let mut props = Vec::new();
+        let mut props = Vec::with_capacity(8);
         loop {
             let pi = c.u8()?;
             if pi == 0xff {
@@ -2772,7 +2864,18 @@ mod tests {
         b.extend_from_slice(&5u32.to_le_bytes());
         b.extend_from_slice(&[1, 2, 3, 4, 5]);
         let ops = decode_then_marker(&mut dec, b);
-        assert!(matches!(ops.as_slice(), [RepOp::Unhandled { kind: ItemKind::Ping }]));
+        assert!(matches!(
+            ops.as_slice(),
+            [RepOp::Ping(PingData {
+                flags: 0x0c,
+                ts: 0x1122_3344_5566_7788,
+                t2: 100,
+                u1: 200,
+                u2: 300,
+                mode: 1,
+                extra_float: None,
+            })]
+        ));
     }
 
     #[test]
@@ -3078,7 +3181,48 @@ mod tests {
         assert!(dec.errors.is_empty(), "{:?}", dec.errors);
         assert!(matches!(
             ops.as_slice(),
-            [RepOp::Unhandled { kind: ItemKind::Ping }]
+            [RepOp::Ping(PingData {
+                flags: 0x10,
+                ts: 0x0005_22ee,
+                t2: 0x0005_22ee,
+                u1: 0,
+                u2: 0,
+                mode: 0,
+                extra_float: Some(f),
+            })] if *f == 0.0
         ));
+        let mut ping_a9_frame = vec![packet_id::COMPRESSED];
+        ping_a9_frame.extend_from_slice(&ping_a9);
+        assert_eq!(
+            decode_ping_packet(&ping_a9_frame, true),
+            Some(PingData {
+                flags: 0x10,
+                ts: 0x0005_22ee,
+                t2: 0x0005_22ee,
+                u1: 0,
+                u2: 0,
+                mode: 0,
+                extra_float: Some(0.0),
+            })
+        );
+        assert_eq!(
+            decode_ping_packet(&ping_inner, true),
+            decode_ping_packet(&ping_a9_frame, true)
+        );
+    }
+
+    #[test]
+    fn lz4_block_handles_non_overlapping_rle_and_overlapping_matches() {
+        // Non-overlapping match: "abcd" (lit 4) + match off=4 len=4 -> "abcdabcd"
+        let non_overlap = [0x40, b'a', b'b', b'c', b'd', 4, 0];
+        assert_eq!(lz4_block(&non_overlap).as_deref(), Some(b"abcdabcd".as_slice()));
+
+        // RLE match (off=1): "X" (lit 1) + match off=1 len=7 (3+4) -> "XXXXXXXX"
+        let rle = [0x13, b'X', 1, 0];
+        assert_eq!(lz4_block(&rle).as_deref(), Some(b"XXXXXXXX".as_slice()));
+
+        // Overlapping multi-byte match (off=3, len=8 = 4+4): "abc" + "abcabcab"
+        let overlap = [0x34, b'a', b'b', b'c', 3, 0];
+        assert_eq!(lz4_block(&overlap).as_deref(), Some(b"abcabcabcab".as_slice()));
     }
 }

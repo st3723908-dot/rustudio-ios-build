@@ -19,12 +19,20 @@
 //! the terminal; a normal launch does it in the background the first time
 //! (`RUSTUDIO_NO_STUDIO_FETCH=1` turns that off).
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::{Read, Seek, SeekFrom};
+#[cfg(target_arch = "wasm32")]
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 /// (package, folder it unpacks into, relative to the Studio root).
+/// Play-critical packages (`extracontent-scripts.zip`, `content-avatar.zip`)
+/// come first so interrupted mobile installs finish them earliest.
 const PACKAGES: &[(&str, &str)] = &[
+    ("extracontent-scripts.zip", "ExtraContent/scripts"),
     ("content-avatar.zip", "content/avatar"),
     ("content-configs.zip", "content/configs"),
     ("content-fonts.zip", "content/fonts"),
@@ -35,7 +43,6 @@ const PACKAGES: &[(&str, &str)] = &[
     ("content-textures3.zip", "PlatformContent/pc/textures"),
     ("content-terrain.zip", "PlatformContent/pc/terrain"),
     ("content-platform-fonts.zip", "PlatformContent/pc/fonts"),
-    ("extracontent-scripts.zip", "ExtraContent/scripts"),
     ("extracontent-models.zip", "ExtraContent/models"),
     ("extracontent-textures.zip", "ExtraContent/textures"),
 ];
@@ -82,6 +89,13 @@ fn post(err: bool, t: String) {
 pub fn spawn_background_install_if_missing() {}
 
 #[cfg(not(target_arch = "wasm32"))]
+static BG_INSTALL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+#[cfg(not(target_arch = "wasm32"))]
+static BG_INSTALL_LAST_ATTEMPT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+#[cfg(not(target_arch = "wasm32"))]
+const BG_INSTALL_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(20);
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn spawn_background_install_if_missing() {
     fetch_classic_oof_once();
     if std::env::var_os("RUSTUDIO_NO_STUDIO_FETCH").is_some() {
@@ -93,10 +107,13 @@ pub fn spawn_background_install_if_missing() {
         let need_lp = !has_lua_package_assets(&root);
         let need_ui = !has_studio_ui_textures(&root);
         if root == install_dir() && (need_vs || need_lp || need_ui) {
+            if BG_INSTALL_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+                return;
+            }
             if let Some(marker) = std::fs::read_to_string(root.join(MARKER)).ok() {
                 if let Some(version) = marker.split_whitespace().next().and_then(studio_version) {
                     let version = version.to_owned();
-                    let _ = std::thread::Builder::new().name("studio-content-upgrade".into()).spawn(move || {
+                    let spawned = std::thread::Builder::new().name("studio-content-upgrade".into()).spawn(move || {
                         let a = agent();
                         if need_vs {
                             if let Err(e) = install_view_selector(&a, &version, &root) {
@@ -113,13 +130,33 @@ pub fn spawn_background_install_if_missing() {
                                 post(true, format!("Couldn't download Studio's UI textures: {e}"));
                             }
                         }
+                        BG_INSTALL_IN_FLIGHT.store(false, Ordering::Release);
                     });
+                    if spawned.is_err() {
+                        BG_INSTALL_IN_FLIGHT.store(false, Ordering::Release);
+                    }
+                    return;
                 }
             }
+            BG_INSTALL_IN_FLIGHT.store(false, Ordering::Release);
         }
         return;
     }
-    let _ = std::thread::Builder::new().name("studio-content".into()).spawn(|| {
+    if BG_INSTALL_IN_FLIGHT.load(Ordering::Acquire) {
+        return;
+    }
+    if let Ok(mut last) = BG_INSTALL_LAST_ATTEMPT.lock() {
+        if last.is_some_and(|t| t.elapsed() < BG_INSTALL_RETRY_COOLDOWN) {
+            return;
+        }
+        if BG_INSTALL_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    } else if BG_INSTALL_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("studio-content".into()).spawn(|| {
         post(false, "No Roblox Studio install found: downloading Studio's built-in content (default character, player scripts, fonts, textures, sounds; about 60 MB) from Roblox's CDN…".into());
         match install(&|_| {}) {
             Ok(v) => post(false, format!(
@@ -127,36 +164,159 @@ pub fn spawn_background_install_if_missing() {
                 install_dir().display()
             )),
             Err(e) => post(true, format!(
-                "Couldn't download Studio's built-in content: {e}. Run `rustudio --install-studio-content` to retry, or point RUSTUDIO_STUDIO_DIR at a Studio install."
+                "Couldn't download Studio's built-in content: {e}. Will retry automatically on resume or Play, or run `rustudio --install-studio-content`."
             )),
         }
+        BG_INSTALL_IN_FLIGHT.store(false, Ordering::Release);
     });
+    if spawned.is_err() {
+        BG_INSTALL_IN_FLIGHT.store(false, Ordering::Release);
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(600)))
+    use std::time::Duration;
+    let config = ureq::Agent::config_builder()
+        .timeout_resolve(Some(Duration::from_secs(15)))
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_recv_body(Some(Duration::from_secs(60)))
         .user_agent(concat!("rustudio/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .into()
+        .build();
+    rustudio_account::http::agent_with_config(config)
+}
+
+/// Removes a temporary file when dropped so partial or extracted zips never linger.
+#[cfg(not(target_arch = "wasm32"))]
+struct RemoveOnDrop(PathBuf);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Streams `url` straight to `dest` on disk with bounded retries, avoiding
+/// buffering multi-megabyte deployment zips in RAM (important on iOS Jetsam).
+#[cfg(not(target_arch = "wasm32"))]
+fn download_to_file(agent: &ureq::Agent, url: &str, dest: &Path) -> Result<(), String> {
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let mut last_err = String::new();
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(u64::from(attempt)));
+        }
+        let _ = std::fs::remove_file(dest);
+        match agent.get(url).call() {
+            Ok(mut resp) => {
+                if !resp.status().is_success() {
+                    last_err = format!("{url}: HTTP {}", resp.status());
+                    continue;
+                }
+                let copy_res = (|| -> std::io::Result<()> {
+                    let mut out = std::fs::File::create(dest)?;
+                    let mut reader = resp.body_mut().with_config().limit(1 << 30).reader();
+                    std::io::copy(&mut reader, &mut out)?;
+                    out.sync_data()?;
+                    Ok(())
+                })();
+                match copy_res {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(dest);
+                        last_err = format!("{url}: {e}");
+                    }
+                }
+            }
+            Err(e) => last_err = format!("{url}: {e}"),
+        }
+    }
+    Err(last_err)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn extract_remote_zip<F>(
+    agent: &ureq::Agent,
+    url: &str,
+    tmp_path: PathBuf,
+    label: &str,
+    mut on_entry: F,
+) -> Result<(), String>
+where
+    F: FnMut(&Entry, &mut std::fs::File) -> Result<(), String>,
+{
+    let _guard = RemoveOnDrop(tmp_path.clone());
+    download_to_file(agent, url, &tmp_path)?;
+    let mut file = std::fs::File::open(&tmp_path).map_err(|e| format!("{label}: {e}"))?;
+    let zip = Zip::from_file(&mut file).map_err(|e| format!("{label}: {e}"))?;
+    for entry in &zip.entries {
+        on_entry(entry, &mut file)?;
+    }
+    Ok(())
+}
+
+/// Deterministic version-keyed staging folder name so interrupted mobile
+/// downloads can resume where they left off instead of starting from scratch.
+#[cfg(not(target_arch = "wasm32"))]
+fn stage_dir_name(version: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in version.bytes().chain(b":".iter().copied()).chain(CONTENT_REVISION.bytes()) {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!(".studio-stage-{h:016x}")
+}
+
+/// Removes stale `.studio-stage-*` / legacy `.studio-partial-*` folders in `parent`
+/// other than the active `keep_name`.
+#[cfg(not(target_arch = "wasm32"))]
+fn cleanup_stale_stages(parent: &Path, keep_name: &str) {
+    let Ok(rd) = std::fs::read_dir(parent) else { return };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        if name_str != keep_name
+            && (name_str.starts_with(".studio-stage-") || name_str.starts_with(".studio-partial-"))
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn package_marker_path(stage: &Path, pkg: &str) -> PathBuf {
+    stage.join(".done").join(format!("{pkg}.done"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn get(agent: &ureq::Agent, url: &str, range: Option<(u64, u64)>) -> Result<Vec<u8>, String> {
-    let mut req = agent.get(url);
-    if let Some((a, b)) = range {
-        req = req.header("Range", &format!("bytes={a}-{b}"));
+    let mut last_err = String::new();
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(u64::from(attempt)));
+        }
+        let mut req = agent.get(url);
+        if let Some((a, b)) = range {
+            req = req.header("Range", &format!("bytes={a}-{b}"));
+        }
+        match req.call() {
+            Ok(mut resp) => {
+                if range.is_some() && resp.status().as_u16() != 206 {
+                    return Err(format!("{url}: no range support (HTTP {})", resp.status()));
+                }
+                match resp.body_mut().with_config().limit(1 << 30).read_to_vec() {
+                    Ok(bytes) => return Ok(bytes),
+                    Err(e) => last_err = format!("{url}: {e}"),
+                }
+            }
+            Err(e) => last_err = format!("{url}: {e}"),
+        }
     }
-    let mut resp = req.call().map_err(|e| format!("{url}: {e}"))?;
-    if range.is_some() && resp.status().as_u16() != 206 {
-        return Err(format!("{url}: no range support (HTTP {})", resp.status()));
-    }
-    resp.body_mut()
-        .with_config()
-        .limit(1 << 30)
-        .read_to_vec()
-        .map_err(|e| format!("{url}: {e}"))
+    Err(last_err)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -231,16 +391,16 @@ fn install_view_selector(agent: &ureq::Agent, version: &str, root: &Path) -> Res
     // Publish the body last so the renderer can pick up the complete cube.
     for kind in ["textures", "models"] {
         let url = format!("{CDN}/{version}-studiocontent-{kind}.zip");
-        let bytes = get(agent, &url, None)?;
-        let zip = Zip::parse(&bytes).map_err(|e| format!("{url}: {e}"))?;
-        for entry in &zip.entries {
-            let Some((dir, file)) = entry.name.split_once(['\\', '/']) else { continue };
-            if dir != "ViewSelector" || file.is_empty() || file.contains(['\\', '/']) {
-                continue;
+        let tmp = root.join(format!(".studiocontent-{kind}-{}.zip.part", std::process::id()));
+        extract_remote_zip(agent, &url, tmp, &url, |entry, file| {
+            let Some((dir, fname)) = entry.name.split_once(['\\', '/']) else { return Ok(()) };
+            if dir != "ViewSelector" || fname.is_empty() || fname.contains(['\\', '/']) {
+                return Ok(());
             }
-            let data = zip.read(&bytes, entry).map_err(|e| format!("{url} {}: {e}", entry.name))?;
-            write_file(&root.join("StudioContent").join(kind), &entry.name, &data)?;
-        }
+            let data = Zip::read_entry_from_file(file, entry)
+                .map_err(|e| format!("{url} {}: {e}", entry.name))?;
+            write_file(&root.join("StudioContent").join(kind), &entry.name, &data)
+        })?;
     }
     has_view_selector(root).then_some(()).ok_or_else(|| "Studio packages are missing View Selector files".into())
 }
@@ -271,16 +431,16 @@ fn has_lua_package_assets(root: &Path) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 fn install_lua_package_assets(agent: &ureq::Agent, version: &str, root: &Path) -> Result<(), String> {
     let url = format!("{CDN}/{version}-extracontent-luapackages.zip");
-    let bytes = get(agent, &url, None)?;
-    let zip = Zip::parse(&bytes).map_err(|e| format!("{url}: {e}"))?;
     let base = root.join("ExtraContent/LuaPackages");
-    for e in &zip.entries {
+    let tmp = root.join(format!(".extracontent-luapackages-{}.zip.part", std::process::id()));
+    extract_remote_zip(agent, &url, tmp, &url, |e, file| {
         if e.name.ends_with(['/', '\\']) || !is_lua_package_asset(&e.name) {
-            continue;
+            return Ok(());
         }
-        let data = zip.read(&bytes, e).map_err(|err| format!("{url} {}: {err}", e.name))?;
-        write_file(&base, &e.name, &data)?;
-    }
+        let data = Zip::read_entry_from_file(file, e)
+            .map_err(|err| format!("{url} {}: {err}", e.name))?;
+        write_file(&base, &e.name, &data)
+    })?;
     has_lua_package_assets(root)
         .then_some(())
         .ok_or_else(|| "Studio packages are missing LuaPackages UI assets".into())
@@ -298,16 +458,16 @@ fn install_studio_ui_textures(agent: &ureq::Agent, version: &str, root: &Path) -
         ("studiocontent-textures.zip", "StudioContent/textures"),
     ] {
         let url = format!("{CDN}/{version}-{pkg}");
-        let bytes = get(agent, &url, None)?;
-        let zip = Zip::parse(&bytes).map_err(|e| format!("{url}: {e}"))?;
         let base = root.join(sub);
-        for e in &zip.entries {
+        let tmp = root.join(format!(".{pkg}-{}.part", std::process::id()));
+        extract_remote_zip(agent, &url, tmp, &url, |e, file| {
             if e.name.ends_with(['/', '\\']) {
-                continue;
+                return Ok(());
             }
-            let data = zip.read(&bytes, e).map_err(|err| format!("{url} {}: {err}", e.name))?;
-            write_file(&base, &e.name, &data)?;
-        }
+            let data = Zip::read_entry_from_file(file, e)
+                .map_err(|err| format!("{url} {}: {err}", e.name))?;
+            write_file(&base, &e.name, &data)
+        })?;
     }
     has_studio_ui_textures(root)
         .then_some(())
@@ -350,60 +510,94 @@ pub fn install(progress: &dyn Fn(&str)) -> Result<String, String> {
     }
     let parent = dest.parent().ok_or("bad install dir")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let partial = parent.join(format!(".studio-partial-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&partial);
+    let stage_name = stage_dir_name(&version);
+    cleanup_stale_stages(parent, &stage_name);
+    let stage = parent.join(&stage_name);
+    let markers_dir = stage.join(".done");
+    std::fs::create_dir_all(&markers_dir).map_err(|e| e.to_string())?;
 
-    let result = (|| -> Result<(), String> {
-        for (pkg, sub) in PACKAGES {
-            progress(&format!("downloading {pkg}"));
-            let url = format!("{CDN}/{version}-{pkg}");
-            let bytes = get(&agent, &url, None)?;
-            let zip = Zip::parse(&bytes).map_err(|e| format!("{pkg}: {e}"))?;
-            for e in &zip.entries {
-                if e.name.ends_with(['/', '\\']) {
-                    continue;
-                }
-                let data = zip.read(&bytes, e).map_err(|err| format!("{pkg} {}: {err}", e.name))?;
-                write_file(&partial.join(sub), &e.name, &data)?;
-            }
+    for (pkg, sub) in PACKAGES {
+        let marker = package_marker_path(&stage, pkg);
+        if marker.is_file() {
+            progress(&format!("resuming: {pkg} already extracted"));
+            continue;
         }
-        // Studio resolves retired rbxasset paths through LegacyContentTable,
-        // not another deployment zip. Materialize its missing textures too so
-        // a downloaded content tree is usable by file-based consumers.
+        progress(&format!("downloading {pkg}"));
+        let url = format!("{CDN}/{version}-{pkg}");
+        let tmp_zip = stage.join(format!(".{pkg}.part"));
+        let target_dir = stage.join(sub);
+        extract_remote_zip(&agent, &url, tmp_zip, pkg, |e, file| {
+            if e.name.ends_with(['/', '\\']) {
+                return Ok(());
+            }
+            let data = Zip::read_entry_from_file(file, e)
+                .map_err(|err| format!("{pkg} {}: {err}", e.name))?;
+            write_file(&target_dir, &e.name, &data)
+        })?;
+        std::fs::write(&marker, b"ok").map_err(|e| format!("{}: {e}", marker.display()))?;
+    }
+    // Studio resolves retired rbxasset paths through LegacyContentTable,
+    // not another deployment zip. Materialize its missing textures too so
+    // a downloaded content tree is usable by file-based consumers.
+    let legacy_marker = package_marker_path(&stage, "legacy-content");
+    if !legacy_marker.is_file() {
         for line in include_str!("../../../assets/legacy-content.tsv").lines() {
             let Some((path, id)) = line.split_once('\t') else { continue };
-            if !path.starts_with("textures/") || partial.join("content").join(path).is_file() {
+            if !path.starts_with("textures/") || stage.join("content").join(path).is_file() {
                 continue;
             }
             let id: u64 = id.trim().parse().map_err(|e| format!("legacy texture {path}: {e}"))?;
             progress(&format!("fetching legacy {path}"));
             match crate::assets::remote_cached(id) {
-                Ok(bytes) => write_file(&partial.join("content"), path, &bytes)?,
+                Ok(bytes) => write_file(&stage.join("content"), path, &bytes)?,
                 // Some retired entries have also been removed from asset
                 // delivery. They must not prevent installing current content.
                 Err(e) => progress(&format!("legacy {path} unavailable: {e}")),
             }
         }
-        progress("downloading Studio View Selector");
-        install_view_selector(&agent, &version, &partial)?;
-        progress("downloading Studio LuaPackages UI assets");
-        install_lua_package_assets(&agent, &version, &partial)?;
-        progress("downloading Studio UI textures");
-        install_studio_ui_textures(&agent, &version, &partial)?;
-        for (pkg, file) in SINGLE_FILES {
-            progress(&format!("fetching {file} from {pkg}"));
-            let url = format!("{CDN}/{version}-{pkg}");
-            let data = fetch_one(&agent, &url, file)?;
-            write_file(&partial, file, &data)?;
-        }
-        std::fs::write(partial.join(MARKER), format!("{version} {CONTENT_REVISION}\n")).map_err(|e| e.to_string())
-    })();
-    if let Err(e) = result {
-        let _ = std::fs::remove_dir_all(&partial);
-        return Err(e);
+        let _ = std::fs::write(&legacy_marker, b"ok");
     }
+    // Secondary UI/metadata extras are non-fatal: keep the core default
+    // character, PlayerScripts, textures, and sounds if a range request
+    // fails (they will automatically backfill on the next launch/upgrade).
+    if !has_view_selector(&stage) {
+        progress("downloading Studio View Selector");
+        if let Err(e) = install_view_selector(&agent, &version, &stage) {
+            progress(&format!("Studio View Selector unavailable (will retry): {e}"));
+        }
+    }
+    if !has_lua_package_assets(&stage) {
+        progress("downloading Studio LuaPackages UI assets");
+        if let Err(e) = install_lua_package_assets(&agent, &version, &stage) {
+            progress(&format!("Studio LuaPackages UI assets unavailable (will retry): {e}"));
+        }
+    }
+    if !has_studio_ui_textures(&stage) {
+        progress("downloading Studio UI textures");
+        if let Err(e) = install_studio_ui_textures(&agent, &version, &stage) {
+            progress(&format!("Studio UI textures unavailable (will retry): {e}"));
+        }
+    }
+    for (pkg, file) in SINGLE_FILES {
+        if stage.join(file).is_file() {
+            continue;
+        }
+        progress(&format!("fetching {file} from {pkg}"));
+        let url = format!("{CDN}/{version}-{pkg}");
+        match fetch_one(&agent, &url, file) {
+            Ok(data) => {
+                if let Err(e) = write_file(&stage, file, &data) {
+                    progress(&format!("{file} write skipped: {e}"));
+                }
+            }
+            Err(e) => progress(&format!("{file} unavailable (continuing): {e}")),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&markers_dir);
+    std::fs::write(stage.join(MARKER), format!("{version} {CONTENT_REVISION}\n"))
+        .map_err(|e| e.to_string())?;
     let _ = std::fs::remove_dir_all(&dest);
-    std::fs::rename(&partial, &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    std::fs::rename(&stage, &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
     progress(&format!("installed in {}", dest.display()));
     Ok(version)
 }
@@ -494,12 +688,74 @@ fn u32_at(b: &[u8], i: usize) -> Result<u32, String> {
 }
 
 impl Zip {
-    fn parse(bytes: &[u8]) -> Result<Zip, String> {
-        let (off, len) = Self::end_record(bytes)?;
-        let cd = bytes
-            .get(off as usize..(off + len) as usize)
-            .ok_or("central directory out of range")?;
-        Ok(Zip { entries: Self::central(cd)? })
+    /// Parses a zip's central directory directly from a seekable `File` without
+    /// buffering the entire archive in memory.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn from_file(file: &mut std::fs::File) -> Result<Zip, String> {
+        let file_len = file
+            .seek(SeekFrom::End(0))
+            .map_err(|e| format!("seek zip end: {e}"))?;
+        let tail_len = file_len.min(65_536 + 22);
+        file.seek(SeekFrom::Start(file_len - tail_len))
+            .map_err(|e| format!("seek zip tail: {e}"))?;
+        let mut tail = vec![0u8; tail_len as usize];
+        file.read_exact(&mut tail)
+            .map_err(|e| format!("read zip tail: {e}"))?;
+        let (off, len) = Self::end_record(&tail)?;
+        if off.checked_add(len).is_none_or(|end| end > file_len) || len > (64 << 20) {
+            return Err("central directory out of range".into());
+        }
+        file.seek(SeekFrom::Start(off))
+            .map_err(|e| format!("seek central directory: {e}"))?;
+        let mut cd = vec![0u8; len as usize];
+        file.read_exact(&mut cd)
+            .map_err(|e| format!("read central directory: {e}"))?;
+        Ok(Zip { entries: Self::central(&cd)? })
+    }
+
+    /// Reads and verifies one entry directly from a seekable `File`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_entry_from_file(file: &mut std::fs::File, e: &Entry) -> Result<Vec<u8>, String> {
+        file.seek(SeekFrom::Start(e.offset))
+            .map_err(|err| format!("seek local header: {err}"))?;
+        let mut hdr = [0u8; 30];
+        file.read_exact(&mut hdr).map_err(|_| "truncated zip".to_string())?;
+        if &hdr[0..4] != b"PK\x03\x04" {
+            return Err("bad local header".into());
+        }
+        let nl = u16_at(&hdr, 26)? as u64;
+        let el = u16_at(&hdr, 28)? as u64;
+        let start = e
+            .offset
+            .checked_add(30)
+            .and_then(|v| v.checked_add(nl))
+            .and_then(|v| v.checked_add(el))
+            .ok_or("entry data out of range")?;
+        file.seek(SeekFrom::Start(start))
+            .map_err(|err| format!("seek entry data: {err}"))?;
+        let data = match e.method {
+            0 => {
+                let mut out = vec![0u8; e.comp_size as usize];
+                file.read_exact(&mut out)
+                    .map_err(|_| "entry data out of range".to_string())?;
+                out
+            }
+            8 => {
+                let mut out = Vec::with_capacity(e.size.min(64 << 20) as usize);
+                let limited = file.take(e.comp_size);
+                flate2::read::DeflateDecoder::new(limited)
+                    .read_to_end(&mut out)
+                    .map_err(|err| format!("inflate: {err}"))?;
+                out
+            }
+            m => return Err(format!("compression method {m} not supported")),
+        };
+        let mut crc = flate2::Crc::new();
+        crc.update(&data);
+        if data.len() as u64 != e.size || crc.sum() != e.crc {
+            return Err("checksum mismatch".into());
+        }
+        Ok(data)
     }
 
     /// (central directory offset, length) from the tail of a zip.
@@ -540,10 +796,6 @@ impl Zip {
             p += 46 + nl + el + cl;
         }
         Ok(out)
-    }
-
-    fn read(&self, bytes: &[u8], e: &Entry) -> Result<Vec<u8>, String> {
-        Self::read_entry(bytes, e)
     }
 
     /// The entry's data, given bytes where its local header starts at `e.offset`.
@@ -591,5 +843,110 @@ mod tests {
         assert!(write_file(&d, "\\sub\\ok.txt", b"x").is_ok());
         assert!(d.join("sub/ok.txt").is_file());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn play_critical_packages_are_ordered_first() {
+        assert_eq!(PACKAGES[0].0, "extracontent-scripts.zip");
+        assert_eq!(PACKAGES[1].0, "content-avatar.zip");
+    }
+
+    #[test]
+    fn stage_dir_is_version_keyed_and_cleans_stale_siblings() {
+        let root = std::env::temp_dir().join(format!("rs-sc-stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let keep = stage_dir_name("version-abc123");
+        let other = stage_dir_name("version-old999");
+        assert_ne!(keep, other);
+        assert!(keep.starts_with(".studio-stage-"));
+        std::fs::create_dir_all(root.join(&keep)).unwrap();
+        std::fs::create_dir_all(root.join(&other)).unwrap();
+        std::fs::create_dir_all(root.join(".studio-partial-42")).unwrap();
+        std::fs::create_dir_all(root.join("unrelated")).unwrap();
+        cleanup_stale_stages(&root, &keep);
+        assert!(root.join(&keep).is_dir());
+        assert!(!root.join(&other).exists());
+        assert!(!root.join(".studio-partial-42").exists());
+        assert!(root.join("unrelated").is_dir());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zip_from_file_reads_stored_and_deflated_entries() {
+        use std::io::Write;
+        fn build_zip(items: &[(&str, &[u8], bool)]) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut cd = Vec::new();
+            for &(name, data, deflate) in items {
+                let offset = out.len() as u32;
+                let mut crc = flate2::Crc::new();
+                crc.update(data);
+                let crc_val = crc.sum();
+                let (method, comp): (u16, Vec<u8>) = if deflate {
+                    let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+                    enc.write_all(data).unwrap();
+                    (8, enc.finish().unwrap())
+                } else {
+                    (0, data.to_vec())
+                };
+                out.extend_from_slice(b"PK\x03\x04");
+                out.extend_from_slice(&20u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&method.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&crc_val.to_le_bytes());
+                out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(name.as_bytes());
+                out.extend_from_slice(&comp);
+
+                cd.extend_from_slice(b"PK\x01\x02");
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&method.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&crc_val.to_le_bytes());
+                cd.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+                cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&offset.to_le_bytes());
+                cd.extend_from_slice(name.as_bytes());
+            }
+            let cd_off = out.len() as u32;
+            let cd_len = cd.len() as u32;
+            out.extend_from_slice(&cd);
+            out.extend_from_slice(b"PK\x05\x06");
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(items.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(items.len() as u16).to_le_bytes());
+            out.extend_from_slice(&cd_len.to_le_bytes());
+            out.extend_from_slice(&cd_off.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        }
+        let zip_bytes = build_zip(&[
+            ("a/stored.txt", b"hello stored", false),
+            ("b/deflated.txt", b"hello deflated repeated repeated repeated!", true),
+        ]);
+        let path = std::env::temp_dir().join(format!("rs-sc-zip-{}.zip", std::process::id()));
+        std::fs::write(&path, &zip_bytes).unwrap();
+        let mut f = std::fs::File::open(&path).unwrap();
+        let zip = Zip::from_file(&mut f).unwrap();
+        assert_eq!(zip.entries.len(), 2);
+        assert_eq!(Zip::read_entry_from_file(&mut f, &zip.entries[0]).unwrap(), b"hello stored");
+        assert_eq!(
+            Zip::read_entry_from_file(&mut f, &zip.entries[1]).unwrap(),
+            b"hello deflated repeated repeated repeated!"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }
