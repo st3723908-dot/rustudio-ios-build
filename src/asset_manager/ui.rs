@@ -1725,6 +1725,7 @@ impl AssetManager {
             return;
         }
         let mut open = self.model_creator_open;
+        let mut close = false;
         let mut create = false;
         egui::Window::new("Model Creator")
             .id(egui::Id::new("asset_manager_model_creator"))
@@ -1778,17 +1779,17 @@ impl AssetManager {
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button("Cancel").clicked() {
-                        open = false;
+                        close = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if primary_btn(ui, "Create & Insert into Workspace").clicked() {
                             create = true;
-                            open = false;
+                            close = true;
                         }
                     });
                 });
             });
-        self.model_creator_open = open;
+        self.model_creator_open = open && !close;
         if create {
             let mut draft = self.model_draft.clone();
             draft.name = draft.name.trim().to_string();
