@@ -1,7 +1,7 @@
 //! The editor: state shared by every panel, menus, toolbar, shortcuts and
 //! the docked layout.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use rustudio_core::time::{Duration, Instant};
 
@@ -403,6 +403,8 @@ pub struct Editor {
     pub last_selection: Vec<Ref>,
     /// CPU time of the last frame's update + draw submission (ms).
     pub last_work_ms: f32,
+    /// Rolling frame-time samples for stable FPS and p95 diagnostics (last 120 frames).
+    pub frame_times_ms: VecDeque<f32>,
     /// The open project folder (files are the truth; src/project_sync.rs).
     pub project: Option<crate::project_sync::ProjectState>,
     /// A folder with several project files: (folder, the files) to choose from.
@@ -873,6 +875,7 @@ impl RustudioApp {
             harness,
             last_frame: Instant::now(),
             fps: 0.0,
+            frame_times_ms: VecDeque::with_capacity(120),
             confirm_discard: None,
             confirm_saving: None,
             last_selection: Vec::new(),
@@ -3284,7 +3287,17 @@ impl Editor {
                 "Snap off".into()
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(format!("{:.0} fps", self.fps)).color(theme::text_dim()));
+                let mut samples: Vec<f32> = self.frame_times_ms.iter().copied().collect();
+                samples.sort_by(f32::total_cmp);
+                let p95_ms = if samples.is_empty() { 0.0 } else {
+                    samples[(samples.len() - 1) * 95 / 100]
+                };
+                let metrics = if samples.is_empty() {
+                    format!("{:.0} fps", self.fps)
+                } else {
+                    format!("{:.0} fps · {:.1} ms · p95 {:.1} ms · CPU {:.1} ms", self.fps, 1000.0 / self.fps.max(0.1), p95_ms, self.last_work_ms)
+                };
+                ui.label(RichText::new(metrics).color(theme::text_dim()).small());
             });
         });
     }
@@ -4494,6 +4507,7 @@ impl RustudioApp {
         self.last_hidden_tick = now;
         self.last_plugin_tick = now;
         self.ed.fps = 60.0;
+        self.ed.frame_times_ms.clear();
         self.ed.mcp.on_resumed();
         if let Some(ctx) = &self.egui_ctx {
             ctx.request_repaint();
@@ -4830,6 +4844,13 @@ impl RustudioApp {
         rustudio_core::load_trace::frame(ed.game.frame_no.saturating_sub(1) as u64, dt as f64 * 1000.0);
         if dt > 0.0 {
             ed.fps = ed.fps * 0.9 + (1.0 / dt) * 0.1;
+            let frame_ms = dt * 1000.0;
+            if frame_ms.is_finite() && (0.1..=500.0).contains(&frame_ms) {
+                if ed.frame_times_ms.len() == 120 {
+                    ed.frame_times_ms.pop_front();
+                }
+                ed.frame_times_ms.push_back(frame_ms);
+            }
         }
         ed.hud = HudStats::default();
         ed.game.poll_assets();
