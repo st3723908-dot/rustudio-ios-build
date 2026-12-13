@@ -83,6 +83,93 @@ def patch_text_chat():
 
     write(rel, src)
 
+def patch_game_viewport_gesture_guard():
+    rel = "crates/rustudio-player/src/play_game.rs"
+    src = read(rel)
+
+    original_signature = """    pub fn game_viewport(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        resp: &egui::Response,
+        gui_took: bool,
+    ) -> bool {
+"""
+    guarded_signature = """    pub fn game_viewport(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        resp: &egui::Response,
+        gui_took: bool,
+    ) -> bool {
+        self.game_viewport_with_gesture_guard(ui, rect, resp, gui_took, false, false)
+    }
+
+    /// Keeps gestures that start on an editor panel out of game/player input
+    /// until the pointer or touch is released.
+    pub fn game_viewport_with_gesture_guard(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        resp: &egui::Response,
+        gui_took: bool,
+        ui_pointer_blocked: bool,
+        ui_scroll_blocked: bool,
+    ) -> bool {
+"""
+    if guarded_signature not in src:
+        if original_signature not in src:
+            raise SystemExit("Game viewport signature changed; refusing to patch")
+        src = src.replace(original_signature, guarded_signature, 1)
+
+    original_over_gui = "        let over_gui = gui_took || self.gui.pointer_over_sink() || core_menu || menu;\n"
+    guarded_over_gui = "        let over_gui = gui_took || self.gui.pointer_over_sink() || core_menu || menu || ui_pointer_blocked || ui_scroll_blocked;\n"
+    if guarded_over_gui not in src:
+        if original_over_gui not in src:
+            raise SystemExit("Game viewport GUI hit-test changed; refusing to patch")
+        src = src.replace(original_over_gui, guarded_over_gui, 1)
+
+    original_touch_start = """        let mut touch_events = Vec::new();
+        if self.touch_mode() {
+"""
+    guarded_touch_start = """        let mut touch_events = Vec::new();
+        if ui_pointer_blocked {
+            // A dock/HUD-origin gesture is not a game touch. Reset synthesized
+            // touch state so dropped touch-end events cannot keep the character moving.
+            self.multi_touch_frame_events.clear();
+            self.multi_touch.clear();
+            self.touch = Default::default();
+            self.touch_gpe.clear();
+        }
+        if self.touch_mode() {
+"""
+    if guarded_touch_start not in src:
+        if original_touch_start not in src:
+            raise SystemExit("Game viewport touch-input boundary changed; refusing to patch")
+        src = src.replace(original_touch_start, guarded_touch_start, 1)
+
+    original_native_events = "                touch_events.extend(std::mem::take(&mut self.multi_touch_frame_events));\n"
+    guarded_native_events = """                if !ui_pointer_blocked {
+                    touch_events.extend(std::mem::take(&mut self.multi_touch_frame_events));
+                } else {
+                    self.multi_touch_frame_events.clear();
+                }
+"""
+    if guarded_native_events not in src:
+        if original_native_events not in src:
+            raise SystemExit("Native multi-touch event boundary changed; refusing to patch")
+        src = src.replace(original_native_events, guarded_native_events, 1)
+
+    original_fallback_touch = "} else if let Some((centre, screen)) = self.touch_frame() {"
+    guarded_fallback_touch = "} else if let Some((centre, screen)) = self.touch_frame().filter(|_| !ui_pointer_blocked) {"
+    if guarded_fallback_touch not in src:
+        if original_fallback_touch not in src:
+            raise SystemExit("Touch-emulation fallback changed; refusing to patch")
+        src = src.replace(original_fallback_touch, guarded_fallback_touch, 1)
+
+    write(rel, src)
+
+
 def patch_run_session_rust():
     rel = "crates/rustudio-core/src/ios_ffi.rs"
     src = read(rel)
@@ -360,6 +447,7 @@ fn multi_client_text_chat_broadcasts_to_all_eligible_clients() {
 
 def main():
     patch_text_chat()
+    patch_game_viewport_gesture_guard()
     patch_run_session_rust()
     patch_run_session_swift()
     add_chat_regression_test()
