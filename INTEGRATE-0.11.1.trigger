@@ -1,1 +1,1 @@
-Retry Rustudio 0.11.1 after fixing IPA build invocation: run tools/ios/bundle.sh with sh so it does not depend on executable file permissions. Validate the shell script, repeat the passing Rust multiplayer chat regression and Swift parsing, build and verify iOS IPA build 47.
+Fix malformed preserved Rust test/module boundaries, add GitHub plugin repository/file inspection and preview installation, validate source and Roblox model formats, run chat and GitHub importer regressions, parse Swift, then build and verify Rustudio 0.11.1 iOS IPA build 48.
