@@ -796,22 +796,32 @@ def patch_post_merge_rust_symbols():
 
     # The upstream merge can retain the Run/Play action handlers but lose their
     # local accumulators. Re-create them in render_customizable_hud's scope.
-    if "pending_run_type" in src and "let mut pending_run_type: Option<RunType> = None;" not in src:
-        anchor = "        let mut pending_dropdown: Option<(String, Pos2)> = None;\n"
-        declarations = (
-            "        let mut pending_run_type: Option<RunType> = None;\n"
-            "        let mut pending_start_play = false;\n"
-            "        let mut pending_start_run = false;\n"
-            "        let mut pending_stop_play = false;\n"
-            "        let mut pending_device_simulator = false;\n"
-        )
-        if anchor in src:
-            src = src.replace(anchor, anchor + declarations, 1)
-        else:
-            anchor = "        let mut pending_action: Option<MobileAction> = None;\n"
-            if anchor not in src:
-                raise SystemExit("Mobile HUD pending-action insertion point changed")
-            src = src.replace(anchor, anchor + declarations, 1)
+    if "pending_run_type" in src:
+        widgets_pos = src.find("let widgets = self.mobile_ui.layout.widgets.clone();")
+        if widgets_pos < 0:
+            raise SystemExit("Mobile HUD widget-list insertion point changed")
+        fn_start = src.rfind("\\n    fn ", 0, widgets_pos)
+        fn_end = src.find("\\n    fn ", widgets_pos)
+        fn_end = fn_end if fn_end >= 0 else len(src)
+        hud_body = src[fn_start:fn_end]
+        if "let mut pending_run_type: Option<RunType> = None;" not in hud_body:
+            anchor = "        let mut pending_dropdown: Option<(String, Pos2)> = None;\\n"
+            declarations = (
+                "        let mut pending_run_type: Option<RunType> = None;\\n"
+                "        let mut pending_start_play = false;\\n"
+                "        let mut pending_start_run = false;\\n"
+                "        let mut pending_stop_play = false;\\n"
+                "        let mut pending_device_simulator = false;\\n"
+            )
+            if anchor in hud_body:
+                pos = src.find(anchor, widgets_pos, fn_end)
+                src = src[:pos + len(anchor)] + declarations + src[pos + len(anchor):]
+            else:
+                anchor = "        let mut pending_action: Option<MobileAction> = None;\\n"
+                pos = src.find(anchor, widgets_pos, fn_end)
+                if pos < 0:
+                    raise SystemExit("Mobile HUD pending-action insertion point changed")
+                src = src[:pos + len(anchor)] + declarations + src[pos + len(anchor):]
 
     # Keep the Play button width local to the widget closure even if the merge
     # separates it from its original declaration.
@@ -853,8 +863,13 @@ def patch_post_merge_rust_symbols():
     src = read(rel)
 
     # Restore the per-gesture owner snapshot before pointer classification.
-    if "let gesture_owner = self.mobile_ui.viewport_gesture_guard.process(" not in src:
-        anchor = "        let (ptr_hover, ptr_interact, ptr_press_origin) = ctx.input(|i| {\n"
+    anchor = "        let (ptr_hover, ptr_interact, ptr_press_origin) = ctx.input(|i| {\\n"
+    anchor_pos = src.find(anchor)
+    if anchor_pos < 0:
+        raise SystemExit("Viewport pointer-classification insertion point changed")
+    fn_start = src.rfind("\\n    fn ", 0, anchor_pos)
+    fn_prefix = src[fn_start:anchor_pos]
+    if "let gesture_owner = self.mobile_ui.viewport_gesture_guard.process(" not in fn_prefix:
         block = """        let viewport_gesture_overlay_rects = self.mobile_ui.viewport_input_rects(
             !self.game.is_client_playing() && !immersive,
         );
@@ -879,18 +894,22 @@ def patch_post_merge_rust_symbols():
             viewport_gesture_layer_test,
         );
 """
-        if anchor not in src:
-            raise SystemExit("Viewport pointer-classification insertion point changed")
-        src = src.replace(anchor, block + anchor, 1)
+        src = src[:anchor_pos] + block + src[anchor_pos:]
 
-    if "let ui_scroll_blocked =" not in src:
+    call_pos = src.find("self.game.game_viewport_with_gesture_guard(")
+    if call_pos < 0:
+        raise SystemExit("Guarded viewport call site changed")
+    fn_start = src.rfind("\\n    fn ", 0, call_pos)
+    fn_prefix = src[fn_start:call_pos]
+    if "let ui_scroll_blocked =" not in fn_prefix:
         anchor = "        let over_selector ="
-        if anchor not in src:
+        pos = src.find(anchor, fn_start if fn_start >= 0 else 0, call_pos)
+        if pos < 0:
             raise SystemExit("Viewport scroll-ownership insertion point changed")
         block = """        let ui_scroll_blocked = over_ui_layer
             && ctx.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::MouseWheel { .. })));
 """
-        src = src.replace(anchor, block + anchor, 1)
+        src = src[:pos] + block + src[pos:]
 
     write(rel, src)
 
