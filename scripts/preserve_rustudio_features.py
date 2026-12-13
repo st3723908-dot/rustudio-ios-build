@@ -821,8 +821,11 @@ def patch_post_merge_rust_symbols():
         btn_pos = src.rfind("let play_btn = egui::Button::new(", 0, use_pos)
         if btn_pos < 0:
             raise SystemExit("Mobile Play button insertion point changed")
-        if "let play_w =" not in src[max(0, btn_pos - 180):btn_pos]:
-            src = src[:btn_pos] + "let play_w = (if compact_top { 62.0 } else { 70.0 }) * pl.scale;\n" + src[btn_pos:]
+        line_start = src.rfind("\n", 0, btn_pos) + 1
+        indent = src[line_start:btn_pos]
+        expected_line = indent + "let play_w = (if compact_top { 62.0 } else { 70.0 }) * pl.scale;"
+        if src[max(0, line_start - 220):btn_pos].rstrip().split("\n")[-1:] != [expected_line.strip()]:
+            src = src[:line_start] + expected_line + "\n" + src[line_start:]
 
     # ViewportGestureGuard is referenced by both the mobile state initializer
     # and the viewport input router.
