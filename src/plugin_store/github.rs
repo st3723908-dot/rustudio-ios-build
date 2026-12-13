@@ -117,7 +117,7 @@ fn parse_github_link(input: &str) -> Result<GithubTarget, String> {
     if host.contains('@') || host.contains(':') {
         return Err("GitHub links with credentials or custom ports are not supported.".into());
     }
-    let path = raw_path.split(['?', '#']).next().unwrap_or("").trim_matches('/');
+    let path = raw_path.split(|ch| ch == '?' || ch == '#').next().unwrap_or("").trim_matches('/');
     let pieces: Vec<String> = path
         .split('/')
         .filter(|part| !part.is_empty())
@@ -296,11 +296,20 @@ fn validate_plugin_bytes(path: &str, bytes: &[u8]) -> Result<&'static str, Strin
             }
             Ok("Luau/Lua source")
         }
-        "rbxm" | "rbxmx" => {
-            if !super::bytes_are_roblox_model(bytes) {
-                return Err(format!("{path}: file does not contain a valid Roblox model header"));
+        "rbxm" => {
+            // Binary Roblox models use the 14-byte signature below; XML model
+            // containers are also accepted when a repository labels one .rbxm.
+            const RBXM_MAGIC: &[u8] = b"<roblox!\\x89\\xff\\r\\n\\x1a\\n";
+            if !bytes.starts_with(RBXM_MAGIC) && !super::bytes_are_roblox_model(bytes) {
+                return Err(format!("{path}: file does not contain a valid Roblox binary/XML model header"));
             }
-            Ok("Roblox model plugin")
+            Ok("Roblox binary model plugin")
+        }
+        "rbxmx" => {
+            if !super::bytes_are_roblox_model(bytes) {
+                return Err(format!("{path}: file does not contain a valid Roblox XML model header"));
+            }
+            Ok("Roblox XML model plugin")
         }
         _ => Err(format!("{path}: unsupported plugin type")),
     }
