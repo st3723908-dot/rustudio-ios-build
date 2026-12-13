@@ -151,7 +151,7 @@ def patch_run_session_swift():
         src = src.replace("import AVFoundation\n", "import AVFoundation\nimport CoreFoundation\n", 1)
 
     anchor = "    private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid\n"
-    if "private var runBackgroundTaskId:" not in src:
+    if "private var runSessionActive = false" not in src:
         if anchor not in src:
             raise SystemExit("Swift bridge state insertion point changed")
         src = src.replace(anchor, anchor + """    private var runSessionActive = false
@@ -160,7 +160,7 @@ def patch_run_session_swift():
 """, 1)
 
     method_anchor = "    private func beginBackgroundKeepAliveTask() {"
-    if "private func beginRunBackgroundTaskIfNeeded()" not in src:
+    if "func beginRunSession()" not in src:
         idx = src.find(method_anchor)
         if idx < 0:
             raise SystemExit("Swift background keepalive method missing")
