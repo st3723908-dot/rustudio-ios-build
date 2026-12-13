@@ -297,18 +297,13 @@ fn validate_plugin_bytes(path: &str, bytes: &[u8]) -> Result<&'static str, Strin
             Ok("Luau/Lua source")
         }
         "rbxm" => {
-            // Binary Roblox models use the 14-byte signature below; XML model
-            // containers are also accepted when a repository labels one .rbxm.
-            const RBXM_MAGIC: &[u8] = b"<roblox!\x89\xff\r\n\x1a\n";
-            if !bytes.starts_with(RBXM_MAGIC) && !super::bytes_are_roblox_model(bytes) {
-                return Err(format!("{path}: file does not contain a valid Roblox binary/XML model header"));
-            }
+            rbx_binary::from_reader(&bytes[..])
+                .map_err(|e| format!("{path}: invalid Roblox binary model: {e}"))?;
             Ok("Roblox binary model plugin")
         }
         "rbxmx" => {
-            if !super::bytes_are_roblox_model(bytes) {
-                return Err(format!("{path}: file does not contain a valid Roblox XML model header"));
-            }
+            rbx_xml::from_reader_default(&bytes[..])
+                .map_err(|e| format!("{path}: invalid Roblox XML model: {e}"))?;
             Ok("Roblox XML model plugin")
         }
         _ => Err(format!("{path}: unsupported plugin type")),
@@ -456,8 +451,7 @@ mod tests {
     fn checks_downloaded_content_not_just_the_extension() {
         assert!(validate_plugin_bytes("plugin.lua", b"plugin:CreateToolbar('Tools')").is_ok());
         assert!(validate_plugin_bytes("plugin.lua", b"<html>not a plugin</html>").is_err());
-        assert!(validate_plugin_bytes("plugin.rbxm", b"<roblox!\x89\xff\r\n\x1a\n").is_ok());
-        assert!(validate_plugin_bytes("plugin.rbxmx", b"<roblox version=\"4\"></roblox>").is_ok());
         assert!(validate_plugin_bytes("plugin.rbxm", b"not a Roblox model").is_err());
+        assert!(validate_plugin_bytes("plugin.rbxmx", b"<html>not a Roblox model</html>").is_err());
     }
 }
