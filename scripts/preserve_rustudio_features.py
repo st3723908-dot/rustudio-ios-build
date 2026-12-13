@@ -471,8 +471,252 @@ def patch_legacy_syntax_fixes():
         raise SystemExit("Legacy autocomplete test boundary is not in a known state")
 
 
+def patch_github_plugin_import_ui():
+    rel = "src/plugin_store/mod.rs"
+    src = read(rel)
+    module_anchor = "pub mod import;\n"
+    module_decl = '#[cfg(not(target_arch = "wasm32"))]\npub mod github;\n'
+    if "pub mod github;" not in src:
+        if module_anchor not in src:
+            raise SystemExit("Plugin store module insertion point changed")
+        src = src.replace(module_anchor, module_anchor + module_decl, 1)
+        write(rel, src)
+
+    rel = "src/plugin_store/ui.rs"
+    src = read(rel)
+    fields_anchor = "    pub import_status: Option<(String, bool)>,\n"
+    fields = """    #[cfg(not(target_arch = "wasm32"))]
+    pub github_url: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub github_importing: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub github_status: Option<(String, bool)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub github_receiver: Option<std::sync::mpsc::Receiver<Result<super::github::ImportPreview, String>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub github_preview: Option<super::github::ImportPreview>,
+"""
+    if "pub github_receiver:" not in src:
+        if fields_anchor not in src:
+            raise SystemExit("Manage Plugins state insertion point changed")
+        src = src.replace(fields_anchor, fields_anchor + fields, 1)
+
+    actions_anchor = "    let mut actions = Vec::new();\n    prompts(ctx);\n"
+    actions_update = """    let mut actions = Vec::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    poll_github_import(m);
+    prompts(ctx);
+"""
+    if actions_update not in src:
+        if actions_anchor not in src:
+            raise SystemExit("Manage Plugins frame insertion point changed")
+        src = src.replace(actions_anchor, actions_update, 1)
+
+    section_anchor = """            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+"""
+    section_update = """            #[cfg(not(target_arch = "wasm32"))]
+            if m.ui.tab == ManageTab::Plugins {
+                github_import_section(ui, m);
+            }
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+"""
+    if section_update not in src:
+        if section_anchor not in src:
+            raise SystemExit("Manage Plugins GitHub section insertion point changed")
+        src = src.replace(section_anchor, section_update, 1)
+
+    if "fn github_import_section(" not in src:
+        fn_anchor = "fn plugin_description<'a>"
+        idx = src.find(fn_anchor)
+        if idx < 0:
+            raise SystemExit("Manage Plugins helper insertion point changed")
+        helpers = r'''
+#[cfg(not(target_arch = "wasm32"))]
+fn poll_github_import(m: &mut PluginManager) {
+    use std::sync::mpsc::TryRecvError;
+
+    match m.ui.github_receiver.as_ref().map(|rx| rx.try_recv()) {
+        Some(Ok(Ok(preview))) => {
+            m.ui.github_receiver = None;
+            m.ui.github_importing = false;
+            m.ui.github_status = Some((
+                format!("Inspected {} plugin file(s) from {}/{}.", preview.files.len(), preview.owner, preview.repository),
+                false,
+            ));
+            m.ui.github_preview = Some(preview);
+        }
+        Some(Ok(Err(error))) => {
+            m.ui.github_receiver = None;
+            m.ui.github_importing = false;
+            m.ui.github_preview = None;
+            m.ui.github_status = Some((error, true));
+        }
+        Some(Err(TryRecvError::Disconnected)) => {
+            m.ui.github_receiver = None;
+            m.ui.github_importing = false;
+            m.ui.github_status = Some(("GitHub inspection stopped before returning a result.".into(), true));
+        }
+        Some(Err(TryRecvError::Empty)) | None => {}
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn github_import_section(ui: &mut egui::Ui, m: &mut PluginManager) {
+    let mut inspect = false;
+    let mut cancel = false;
+    let mut install = false;
+
+    egui::CollapsingHeader::new("Install from GitHub")
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new("Paste a GitHub repository, folder, plugin file, or raw-file link.")
+                    .small()
+                    .color(theme::text_dim()),
+            );
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - 76.0).max(100.0);
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut m.ui.github_url)
+                        .hint_text("https://github.com/owner/plugin")
+                        .desired_width(width),
+                );
+                if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    inspect = true;
+                }
+                if ui
+                    .add_enabled(
+                        !m.ui.github_importing && !m.ui.github_url.trim().is_empty(),
+                        egui::Button::new("Inspect"),
+                    )
+                    .clicked()
+                {
+                    inspect = true;
+                }
+            });
+            ui.label(
+                RichText::new("Supported: .lua, .luau, .rbxm, .rbxmx. Files are validated and previewed before installation.")
+                    .small()
+                    .color(theme::text_dim()),
+            );
+            if m.ui.github_importing {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new());
+                    ui.label("Inspecting GitHub repository and downloading plugin files…");
+                });
+            }
+            if let Some((message, is_error)) = m.ui.github_status.as_ref() {
+                let color = if *is_error { theme::error() } else { switch_green() };
+                ui.label(RichText::new(message).small().color(color));
+            }
+            if let Some(preview) = m.ui.github_preview.as_ref() {
+                ui.separator();
+                ui.label(RichText::new(format!("{}/{}", preview.owner, preview.repository)).strong());
+                ui.label(
+                    RichText::new(format!("Branch: {} · {} file(s) · {:.1} KiB", preview.branch, preview.files.len(), preview.total_bytes as f32 / 1024.0))
+                        .small()
+                        .color(theme::text_dim()),
+                );
+                ui.label(RichText::new(&preview.description).small());
+                for file in &preview.files {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("•").color(accent_blue()));
+                        ui.label(&file.path);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(file.kind).small().color(theme::text_dim()));
+                        });
+                    });
+                }
+                ui.label(
+                    RichText::new("Review the repository before installing. Imported plugin scripts run as local plugins.")
+                        .small()
+                        .color(theme::warn()),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Download & Install").clicked() {
+                        install = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            }
+        });
+
+    if inspect {
+        match super::github::inspect(&m.ui.github_url) {
+            Ok(receiver) => {
+                m.ui.github_receiver = Some(receiver);
+                m.ui.github_importing = true;
+                m.ui.github_preview = None;
+                m.ui.github_status = Some(("GitHub link accepted. Inspecting repository contents…".into(), false));
+            }
+            Err(error) => {
+                m.ui.github_receiver = None;
+                m.ui.github_importing = false;
+                m.ui.github_preview = None;
+                m.ui.github_status = Some((error, true));
+            }
+        }
+    }
+
+    if cancel {
+        m.ui.github_preview = None;
+        m.ui.github_status = None;
+    }
+
+    if install {
+        if let Some(preview) = m.ui.github_preview.take() {
+            let owner = preview.owner.clone();
+            let repository = preview.repository.clone();
+            let mut installed = Vec::new();
+            let mut errors = Vec::new();
+
+            for file in preview.files {
+                let file_name = file.path.rsplit('/').next().unwrap_or("Plugin.lua");
+                let extension = file.path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+                let path = if extension == "rbxm" || extension == "rbxmx" {
+                    m.store.plugins_dir.join(format!("GitHub_{owner}_{repository}_{file_name}"))
+                } else {
+                    m.store.plugins_dir.join("GitHub").join(format!("{owner}_{repository}")).join(&file.path)
+                };
+
+                match m.save_local(&path, &file.bytes) {
+                    Ok(plugin) => installed.push(plugin.name),
+                    Err(error) => errors.push(format!("{}: {error}", file.path)),
+                }
+            }
+
+            if errors.is_empty() {
+                m.ui.github_status = Some((
+                    format!("Installed {} plugin file(s) from {owner}/{repository}.", installed.len()),
+                    false,
+                ));
+            } else {
+                m.ui.github_status = Some((
+                    format!("Installed {} file(s); {} failed: {}", installed.len(), errors.len(), errors.join(" · ")),
+                    true,
+                ));
+            }
+        }
+    }
+}
+
+'''
+        src = src[:idx] + helpers + src[idx:]
+
+    write(rel, src)
+
+
 def main():
     patch_legacy_syntax_fixes()
+    patch_github_plugin_import_ui()
     patch_text_chat()
     patch_game_viewport_gesture_guard()
     patch_run_session_rust()
