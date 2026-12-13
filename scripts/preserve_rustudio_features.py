@@ -245,7 +245,7 @@ def patch_run_session_swift():
         src = src[:idx] + methods + src[idx:]
 
     # Keep the existing networking assertion; add the simulation assertion alongside it.
-    if "self?.beginRunBackgroundTaskIfNeeded()\n        }" not in src:
+    if ("self?.beginRunBackgroundTaskIfNeeded()\n        }" not in src and "self?.appDidEnterBackground()\n        }" not in src):
         old = """        nc.addObserver(
             forName: UIApplication.didEnterBackgroundNotification,
             object: nil,
@@ -262,7 +262,7 @@ def patch_run_session_swift():
         if old not in src:
             raise SystemExit("Swift didEnterBackground observer changed")
         src = src.replace(old, new, 1)
-    if "self?.endRunBackgroundTask()\n        }" not in src:
+    if ("self?.endRunBackgroundTask()\n        }" not in src and "self?.appWillEnterForeground()\n        }" not in src):
         old = """        nc.addObserver(
             forName: UIApplication.willEnterForegroundNotification,
             object: nil,
