@@ -679,12 +679,12 @@ fn github_import_section(ui: &mut egui::Ui, m: &mut PluginManager) {
             let mut errors = Vec::new();
 
             for file in preview.files {
-                let file_name = file.path.rsplit('/').next().unwrap_or("Plugin.lua");
-                let extension = file.path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-                let path = if extension == "rbxm" || extension == "rbxmx" {
-                    m.store.plugins_dir.join(format!("GitHub_{owner}_{repository}_{file_name}"))
-                } else {
-                    m.store.plugins_dir.join("GitHub").join(format!("{owner}_{repository}")).join(&file.path)
+                let path = match super::github::local_install_relative_path(&owner, &repository, &file.path) {
+                    Ok(relative) => m.store.plugins_dir.join(relative),
+                    Err(error) => {
+                        errors.push(format!("{}: {error}", file.path));
+                        continue;
+                    }
                 };
 
                 match m.save_local(&path, &file.bytes) {
