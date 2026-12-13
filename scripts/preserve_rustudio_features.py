@@ -727,14 +727,14 @@ def patch_post_merge_rust_symbols():
         lines = src.splitlines(keepends=True)
         for i, line in enumerate(lines):
             if line.startswith("use std::collections::"):
-                lines.insert(i + 1, "use std::collections::VecDeque;\\n")
+                lines.insert(i + 1, "use std::collections::VecDeque;\n")
                 src = "".join(lines)
                 break
         else:
-            anchor = "use rustudio_core::time::{Duration, Instant};\\n"
+            anchor = "use rustudio_core::time::{Duration, Instant};\n"
             if anchor not in src:
                 raise SystemExit("app.rs import boundary changed; cannot restore VecDeque")
-            src = src.replace(anchor, "use std::collections::VecDeque;\\n" + anchor, 1)
+            src = src.replace(anchor, "use std::collections::VecDeque;\n" + anchor, 1)
 
     header_end = src.find("pub struct Editor {")
     header = src if header_end < 0 else src[:header_end]
@@ -744,50 +744,50 @@ def patch_post_merge_rust_symbols():
         for line in header.splitlines()
     )
     if not path_imported:
-        anchor = "use std::path::PathBuf;\\n"
+        anchor = "use std::path::PathBuf;\n"
         if anchor in src:
-            src = src.replace(anchor, "use std::path::{Path, PathBuf};\\n", 1)
+            src = src.replace(anchor, "use std::path::{Path, PathBuf};\n", 1)
         else:
-            anchor = "use rustudio_core::time::{Duration, Instant};\\n"
+            anchor = "use rustudio_core::time::{Duration, Instant};\n"
             if anchor not in src:
                 raise SystemExit("app.rs import boundary changed; cannot restore Path")
-            src = src.replace(anchor, "use std::path::Path;\\n" + anchor, 1)
+            src = src.replace(anchor, "use std::path::Path;\n" + anchor, 1)
 
     # Performance Monitor state was ported from the preserved feature branch.
     struct_start = src.find("pub struct Editor {")
     if struct_start < 0:
         raise SystemExit("Editor struct not found while restoring Performance Monitor")
-    struct_end = src.find("\\n}", struct_start)
+    struct_end = src.find("\n}", struct_start)
     editor_fields = src[struct_start:struct_end if struct_end >= 0 else len(src)]
     if "performance_monitor_open: bool," not in editor_fields:
-        anchor = "    pub fps: f32,\\n"
+        anchor = "    pub fps: f32,\n"
         pos = src.find(anchor, struct_start)
         if pos < 0 or (struct_end >= 0 and pos > struct_end):
             raise SystemExit("Editor FPS field insertion point changed")
-        src = src[:pos + len(anchor)] + "    performance_monitor_open: bool,\\n" + src[pos + len(anchor):]
+        src = src[:pos + len(anchor)] + "    performance_monitor_open: bool,\n" + src[pos + len(anchor):]
 
     if "performance_monitor_open: false," not in src:
-        anchor = "            fps: 0.0,\\n"
+        anchor = "            fps: 0.0,\n"
         if anchor in src:
-            src = src.replace(anchor, anchor + "            performance_monitor_open: false,\\n", 1)
+            src = src.replace(anchor, anchor + "            performance_monitor_open: false,\n", 1)
         else:
-            anchor = "            frame_history: FrameHistory::default(),\\n"
+            anchor = "            frame_history: FrameHistory::default(),\n"
             if anchor not in src:
                 raise SystemExit("Editor initializer insertion point changed")
-            src = src.replace(anchor, anchor + "            performance_monitor_open: false,\\n", 1)
+            src = src.replace(anchor, anchor + "            performance_monitor_open: false,\n", 1)
 
-    status_anchor = "    fn status_bar(&mut self, ui: &mut egui::Ui) {\\n"
+    status_anchor = "    fn status_bar(&mut self, ui: &mut egui::Ui) {\n"
     if status_anchor in src:
         status_start = src.find(status_anchor)
-        next_impl = src.find("\\n    fn ", status_start + len(status_anchor))
+        next_impl = src.find("\n    fn ", status_start + len(status_anchor))
         status_end = next_impl if next_impl >= 0 else len(src)
         status_body = src[status_start:status_end]
         if ".show(&ctx, |ui|" in status_body and "let ctx = ui.ctx().clone();" not in status_body:
-            marker = "        self.hud.status_drawn = true;\\n"
+            marker = "        self.hud.status_drawn = true;\n"
             marker_pos = src.find(marker, status_start, status_end)
             if marker_pos < 0:
                 raise SystemExit("Performance Monitor status-bar context insertion point changed")
-            src = src[:marker_pos + len(marker)] + "        let ctx = ui.ctx().clone();\\n" + src[marker_pos + len(marker):]
+            src = src[:marker_pos + len(marker)] + "        let ctx = ui.ctx().clone();\n" + src[marker_pos + len(marker):]
 
     write(rel, src)
 
@@ -797,18 +797,18 @@ def patch_post_merge_rust_symbols():
     # The upstream merge can retain the Run/Play action handlers but lose their
     # local accumulators. Re-create them in render_customizable_hud's scope.
     if "pending_run_type" in src and "let mut pending_run_type: Option<RunType> = None;" not in src:
-        anchor = "        let mut pending_dropdown: Option<(String, Pos2)> = None;\\n"
+        anchor = "        let mut pending_dropdown: Option<(String, Pos2)> = None;\n"
         declarations = (
-            "        let mut pending_run_type: Option<RunType> = None;\\n"
-            "        let mut pending_start_play = false;\\n"
-            "        let mut pending_start_run = false;\\n"
-            "        let mut pending_stop_play = false;\\n"
-            "        let mut pending_device_simulator = false;\\n"
+            "        let mut pending_run_type: Option<RunType> = None;\n"
+            "        let mut pending_start_play = false;\n"
+            "        let mut pending_start_run = false;\n"
+            "        let mut pending_stop_play = false;\n"
+            "        let mut pending_device_simulator = false;\n"
         )
         if anchor in src:
             src = src.replace(anchor, anchor + declarations, 1)
         else:
-            anchor = "        let mut pending_action: Option<MobileAction> = None;\\n"
+            anchor = "        let mut pending_action: Option<MobileAction> = None;\n"
             if anchor not in src:
                 raise SystemExit("Mobile HUD pending-action insertion point changed")
             src = src.replace(anchor, anchor + declarations, 1)
@@ -822,23 +822,23 @@ def patch_post_merge_rust_symbols():
         if btn_pos < 0:
             raise SystemExit("Mobile Play button insertion point changed")
         if "let play_w =" not in src[max(0, btn_pos - 180):btn_pos]:
-            src = src[:btn_pos] + "let play_w = (if compact_top { 62.0 } else { 70.0 }) * pl.scale;\\n" + src[btn_pos:]
+            src = src[:btn_pos] + "let play_w = (if compact_top { 62.0 } else { 70.0 }) * pl.scale;\n" + src[btn_pos:]
 
     # ViewportGestureGuard is referenced by both the mobile state initializer
     # and the viewport input router.
     struct_start = src.find("pub struct MobileUiState {")
     if struct_start < 0:
         raise SystemExit("MobileUiState struct not found")
-    struct_end = src.find("\\n}", struct_start)
+    struct_end = src.find("\n}", struct_start)
     state_fields = src[struct_start:struct_end if struct_end >= 0 else len(src)]
-    field_decl = "    pub(crate) viewport_gesture_guard: crate::touch_scroll::ViewportGestureGuard,\\n"
+    field_decl = "    pub(crate) viewport_gesture_guard: crate::touch_scroll::ViewportGestureGuard,\n"
     if "viewport_gesture_guard:" not in state_fields:
-        anchor = "    pub(crate) widget_rects: HashMap<String, Rect>,\\n"
+        anchor = "    pub(crate) widget_rects: HashMap<String, Rect>,\n"
         pos = src.find(anchor, struct_start, struct_end if struct_end >= 0 else len(src))
         if pos >= 0:
             src = src[:pos + len(anchor)] + field_decl + src[pos + len(anchor):]
         else:
-            anchor = "    pub viewport_touches: Vec<(egui::TouchId, Pos2)>,\\n"
+            anchor = "    pub viewport_touches: Vec<(egui::TouchId, Pos2)>,\n"
             pos = src.find(anchor, struct_start, struct_end if struct_end >= 0 else len(src))
             if pos < 0:
                 raise SystemExit("MobileUiState field insertion point changed")
@@ -851,7 +851,7 @@ def patch_post_merge_rust_symbols():
 
     # Restore the per-gesture owner snapshot before pointer classification.
     if "let gesture_owner = self.mobile_ui.viewport_gesture_guard.process(" not in src:
-        anchor = "        let (ptr_hover, ptr_interact, ptr_press_origin) = ctx.input(|i| {\\n"
+        anchor = "        let (ptr_hover, ptr_interact, ptr_press_origin) = ctx.input(|i| {\n"
         block = """        let viewport_gesture_overlay_rects = self.mobile_ui.viewport_input_rects(
             !self.game.is_client_playing() && !immersive,
         );
@@ -893,11 +893,11 @@ def patch_post_merge_rust_symbols():
 
     rel = "src/script_editor/autocomplete.rs"
     src = read(rel)
-    if "CompletionCtx::RequireString" in src and "    RequireString,\\n" not in src:
-        anchor = "    ClassString,\\n"
+    if "CompletionCtx::RequireString" in src and "    RequireString,\n" not in src:
+        anchor = "    ClassString,\n"
         if anchor not in src:
             raise SystemExit("Autocomplete context enum insertion point changed")
-        src = src.replace(anchor, anchor + "    RequireString,\\n", 1)
+        src = src.replace(anchor, anchor + "    RequireString,\n", 1)
     write(rel, src)
 
 def main():
