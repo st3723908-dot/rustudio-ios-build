@@ -151,7 +151,7 @@ def patch_run_session_swift():
         src = src.replace("import AVFoundation\n", "import AVFoundation\nimport CoreFoundation\n", 1)
 
     anchor = "    private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid\n"
-    if "private var runSessionActive = false" not in src:
+    if "private var runBackgroundTaskId:" not in src:
         if anchor not in src:
             raise SystemExit("Swift bridge state insertion point changed")
         src = src.replace(anchor, anchor + """    private var runSessionActive = false
