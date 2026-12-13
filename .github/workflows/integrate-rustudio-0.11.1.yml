@@ -54,7 +54,13 @@ jobs:
             exit 1
           fi
 
-      - name: Reapply project-specific chat and iOS Run fixes
+      - name: Restore divergent player viewport file from upstream before porting iOS guards
+        shell: bash
+        run: |
+          set -euo pipefail
+          git show origin/upstream/rustudio-0.11.1:crates/rustudio-player/src/play_game.rs > crates/rustudio-player/src/play_game.rs
+
+      - name: Reapply project-specific chat, viewport, and iOS Run fixes
         run: python3 scripts/preserve_rustudio_features.py
 
       - name: Verify focused multiplayer chat regression
@@ -70,7 +76,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          IOS_BUILD_NUMBER=45 IOS_BUNDLE_ID=io.github.rippelz.rustudio tools/ios/bundle.sh
+          IOS_BUILD_NUMBER=46 IOS_BUNDLE_ID=io.github.rippelz.rustudio tools/ios/bundle.sh
 
       - name: Verify IPA package metadata and integrity
         shell: bash
@@ -86,14 +92,14 @@ jobs:
           BUNDLE="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$TMP_PLIST")"
           rm -f "$TMP_PLIST"
           test "$VERSION" = "0.11.1"
-          test "$BUILD" = "45"
+          test "$BUILD" = "46"
           test "$BUNDLE" = "io.github.rippelz.rustudio"
           echo "Verified Rustudio $VERSION build $BUILD ($BUNDLE): $IPA"
 
       - name: Upload verified iOS IPA
         uses: actions/upload-artifact@v4
         with:
-          name: rustudio-0.11.1-ios-build45
+          name: rustudio-0.11.1-ios-build46
           path: target/ios/rustudio-0.11.1-ios.ipa
           if-no-files-found: error
           retention-days: 14
