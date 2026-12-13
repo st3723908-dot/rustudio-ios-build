@@ -794,15 +794,23 @@ def patch_post_merge_rust_symbols():
     rel = "src/mobile_ui.rs"
     src = read(rel)
 
+    import re
+    def function_bounds(source, position):
+        pattern = re.compile(r"(?m)^    (?:pub(?:\([^)]*\))? )?fn [A-Za-z_]")
+        before = list(pattern.finditer(source, 0, position))
+        after = pattern.search(source, position)
+        return (
+            before[-1].start() if before else 0,
+            after.start() if after else len(source),
+        )
+
     # The upstream merge can retain the Run/Play action handlers but lose their
     # local accumulators. Re-create them in render_customizable_hud's scope.
     if "pending_run_type" in src:
         widgets_pos = src.find("let widgets = self.mobile_ui.layout.widgets.clone();")
         if widgets_pos < 0:
             raise SystemExit("Mobile HUD widget-list insertion point changed")
-        fn_start = src.rfind("\n    fn ", 0, widgets_pos)
-        fn_end = src.find("\n    fn ", widgets_pos)
-        fn_end = fn_end if fn_end >= 0 else len(src)
+        fn_start, fn_end = function_bounds(src, widgets_pos)
         hud_body = src[fn_start:fn_end]
         if "let mut pending_run_type: Option<RunType> = None;" not in hud_body:
             anchor = "        let mut pending_dropdown: Option<(String, Pos2)> = None;\n"
@@ -862,7 +870,7 @@ def patch_post_merge_rust_symbols():
     # Expose the interactive HUD rectangles to the viewport gesture router.
     # Upstream 0.11.1 has the backing state but not this accessor.
     if "pub(crate) fn viewport_input_rects(&self" not in src:
-        impl_anchor = "impl MobileUiState {\\n"
+        impl_anchor = "impl MobileUiState {\n"
         if impl_anchor not in src:
             raise SystemExit("MobileUiState impl insertion point changed")
         method = """    /// Returns screen areas occupied by interactive mobile HUD controls.
@@ -895,20 +903,16 @@ def patch_post_merge_rust_symbols():
     call_pos = src.find("self.game.game_viewport_with_gesture_guard(")
     if call_pos < 0:
         raise SystemExit("Guarded viewport call site changed")
-    fn_start = src.rfind("\\n    fn ", 0, call_pos)
-    fn_end = src.find("\\n    fn ", call_pos)
-    fn_end = fn_end if fn_end >= 0 else len(src)
+    fn_start, fn_end = function_bounds(src, call_pos)
     viewport_body = src[fn_start:fn_end]
 
-    # The upstream viewport has evolved, so locate the first actual use of the
-    # ownership snapshot rather than relying on a single historical tuple line.
+    # Upstream 0.11.1 moved the viewport input code. Insert the gesture owner
+    # immediately before its first use in the containing viewport method.
     if "let gesture_owner = self.mobile_ui.viewport_gesture_guard.process(" not in viewport_body:
-        use_pos = src.find("gesture_owner.", fn_start if fn_start >= 0 else 0, call_pos)
-        if use_pos < 0:
-            use_pos = src.find("gesture_owner.", fn_start if fn_start >= 0 else 0, fn_end)
+        use_pos = src.find("gesture_owner.", fn_start, fn_end)
         if use_pos < 0:
             raise SystemExit("Viewport gesture-owner use site changed")
-        line_start = src.rfind("\\n", 0, use_pos) + 1
+        line_start = src.rfind("\n", 0, use_pos) + 1
         block = """        let viewport_gesture_overlay_rects = self.mobile_ui.viewport_input_rects(
             !self.game.is_client_playing() && !immersive,
         );
@@ -935,23 +939,23 @@ def patch_post_merge_rust_symbols():
 """
         src = src[:line_start] + block + src[line_start:]
 
-    # The scroll guard is declared immediately before the guarded viewport
-    # call, after over_ui_layer has been computed.
-    call_pos = src.find("self.game.game_viewport_with_gesture_guard(", fn_start if fn_start >= 0 else 0)
+    # The scroll flag is used by the guarded viewport call. Declare it in the
+    # same function, immediately before the call, and only once.
+    call_pos = src.find("self.game.game_viewport_with_gesture_guard(")
     if call_pos < 0:
         raise SystemExit("Guarded viewport call site changed after gesture repair")
-    fn_start = src.rfind("\\n    fn ", 0, call_pos)
-    fn_end = src.find("\\n    fn ", call_pos)
-    fn_end = fn_end if fn_end >= 0 else len(src)
+    fn_start, fn_end = function_bounds(src, call_pos)
     viewport_body = src[fn_start:fn_end]
     if "ui_scroll_blocked" not in viewport_body:
         raise SystemExit("Viewport scroll ownership use site changed")
     if "let ui_scroll_blocked =" not in viewport_body:
-        scroll_line_start = src.rfind("\\n", 0, call_pos) + 1
+        scroll_line_start = src.rfind("\n", 0, call_pos) + 1
         scroll_block = """        let ui_scroll_blocked = over_ui_layer
             && ctx.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::MouseWheel { .. })));
 """
         src = src[:scroll_line_start] + scroll_block + src[scroll_line_start:]
+
+    write(rel, src)
 
     write(rel, src)
 
