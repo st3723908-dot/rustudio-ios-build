@@ -1,1 +1,1 @@
-Second verification pass: use the current idempotent preservation patcher and reconciled workflow. Verify workspace tests and create the Rustudio 0.11.1 iOS build.
+Focused integration pass: apply Rustudio 0.11.1 source, reapply preservation patches, run targeted multiplayer chat regression and native iOS syntax check, then build and verify IPA build 44.
