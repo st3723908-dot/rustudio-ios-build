@@ -449,7 +449,30 @@ fn multi_client_text_chat_broadcasts_to_all_eligible_clients() {
 '''
     write(rel, src.rstrip() + test + "\n")
 
+def patch_legacy_syntax_fixes():
+    # The preserved pre-0.11.1 branch accidentally concatenated adjacent
+    # attributes/declarations in two files. Repair only the exact corrupt lines.
+    rel = "src/app.rs"
+    src = read(rel)
+    bad = "mod patched_model_import_tests#[cfg(test)]\n"
+    if bad in src:
+        src = src.replace(bad, "", 1)
+        write(rel, src)
+    elif src.count("mod patched_model_import_tests {") != 1:
+        raise SystemExit("Legacy app.rs model-import test boundary is not in a known state")
+
+    rel = "src/script_editor/autocomplete.rs"
+    src = read(rel)
+    bad = "    fn stdlib_datatypes_and_enums() {    #[test]\n"
+    if bad in src:
+        src = src.replace(bad, "", 1)
+        write(rel, src)
+    elif src.count("fn stdlib_datatypes_and_enums() {") != 1:
+        raise SystemExit("Legacy autocomplete test boundary is not in a known state")
+
+
 def main():
+    patch_legacy_syntax_fixes()
     patch_text_chat()
     patch_game_viewport_gesture_guard()
     patch_run_session_rust()
