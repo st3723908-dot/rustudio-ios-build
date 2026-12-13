@@ -6,7 +6,6 @@
 
 use std::sync::mpsc::{channel, Receiver};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 const MAX_PLUGIN_FILES: usize = 12;
 const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
