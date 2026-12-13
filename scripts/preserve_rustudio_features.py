@@ -864,14 +864,23 @@ def patch_post_merge_rust_symbols():
     rel = "src/viewport.rs"
     src = read(rel)
 
-    # Restore the per-gesture owner snapshot before pointer classification.
-    anchor = "        let (ptr_hover, ptr_interact, ptr_press_origin) = ctx.input(|i| {\n"
-    anchor_pos = src.find(anchor)
-    if anchor_pos < 0:
-        raise SystemExit("Viewport pointer-classification insertion point changed")
-    fn_start = src.rfind("\n    fn ", 0, anchor_pos)
-    fn_prefix = src[fn_start:anchor_pos]
-    if "let gesture_owner = self.mobile_ui.viewport_gesture_guard.process(" not in fn_prefix:
+    call_pos = src.find("self.game.game_viewport_with_gesture_guard(")
+    if call_pos < 0:
+        raise SystemExit("Guarded viewport call site changed")
+    fn_start = src.rfind("\\n    fn ", 0, call_pos)
+    fn_end = src.find("\\n    fn ", call_pos)
+    fn_end = fn_end if fn_end >= 0 else len(src)
+    viewport_body = src[fn_start:fn_end]
+
+    # The upstream viewport has evolved, so locate the first actual use of the
+    # ownership snapshot rather than relying on a single historical tuple line.
+    if "let gesture_owner = self.mobile_ui.viewport_gesture_guard.process(" not in viewport_body:
+        use_pos = src.find("gesture_owner.", fn_start if fn_start >= 0 else 0, call_pos)
+        if use_pos < 0:
+            use_pos = src.find("gesture_owner.", fn_start if fn_start >= 0 else 0, fn_end)
+        if use_pos < 0:
+            raise SystemExit("Viewport gesture-owner use site changed")
+        line_start = src.rfind("\\n", 0, use_pos) + 1
         block = """        let viewport_gesture_overlay_rects = self.mobile_ui.viewport_input_rects(
             !self.game.is_client_playing() && !immersive,
         );
@@ -896,22 +905,25 @@ def patch_post_merge_rust_symbols():
             viewport_gesture_layer_test,
         );
 """
-        src = src[:anchor_pos] + block + src[anchor_pos:]
+        src = src[:line_start] + block + src[line_start:]
 
-    call_pos = src.find("self.game.game_viewport_with_gesture_guard(")
+    # The scroll guard is inserted immediately before its first use, after the
+    # viewport's existing over_ui_layer calculation is available.
+    call_pos = src.find("self.game.game_viewport_with_gesture_guard(", fn_start if fn_start >= 0 else 0)
     if call_pos < 0:
-        raise SystemExit("Guarded viewport call site changed")
-    fn_start = src.rfind("\n    fn ", 0, call_pos)
-    fn_prefix = src[fn_start:call_pos]
-    if "let ui_scroll_blocked =" not in fn_prefix:
-        anchor = "        let over_selector ="
-        pos = src.find(anchor, fn_start if fn_start >= 0 else 0, call_pos)
-        if pos < 0:
-            raise SystemExit("Viewport scroll-ownership insertion point changed")
-        block = """        let ui_scroll_blocked = over_ui_layer
+        raise SystemExit("Guarded viewport call site changed after gesture repair")
+    scroll_use = src.find("ui_scroll_blocked", fn_start if fn_start >= 0 else 0, call_pos + 256)
+    if scroll_use < 0:
+        scroll_use = src.find("ui_scroll_blocked", fn_start if fn_start >= 0 else 0, fn_end)
+    if scroll_use < 0:
+        raise SystemExit("Viewport scroll ownership use site changed")
+    scroll_line_start = src.rfind("\\n", 0, scroll_use) + 1
+    preceding = src[max(0, scroll_line_start - 220):scroll_line_start]
+    if "let ui_scroll_blocked =" not in preceding:
+        scroll_block = """        let ui_scroll_blocked = over_ui_layer
             && ctx.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::MouseWheel { .. })));
 """
-        src = src[:pos] + block + src[pos:]
+        src = src[:scroll_line_start] + scroll_block + src[scroll_line_start:]
 
     write(rel, src)
 
