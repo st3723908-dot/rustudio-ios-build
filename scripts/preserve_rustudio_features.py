@@ -834,7 +834,9 @@ def patch_post_merge_rust_symbols():
         line_start = src.rfind("\n", 0, btn_pos) + 1
         indent = src[line_start:btn_pos]
         expected_line = indent + "let play_w = (if compact_top { 62.0 } else { 70.0 }) * pl.scale;"
-        if src[max(0, line_start - 220):btn_pos].rstrip().split("\n")[-1:] != [expected_line.strip()]:
+        previous_line_start = src.rfind("\n", 0, max(0, line_start - 1)) + 1
+        previous_line = src[previous_line_start:line_start].strip()
+        if previous_line != expected_line.strip():
             src = src[:line_start] + expected_line + "\n" + src[line_start:]
 
     # ViewportGestureGuard is referenced by both the mobile state initializer
