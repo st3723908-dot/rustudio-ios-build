@@ -84,6 +84,14 @@ jobs:
           test "$BUNDLE" = "io.github.rippelz.rustudio"
           echo "Verified Rustudio $VERSION build $BUILD ($BUNDLE): $IPA"
 
+      - name: Upload verified iOS IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-0.11.1-ios-build43
+          path: target/ios/rustudio-0.11.1-ios.ipa
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Reconcile latest integration helper update
         shell: bash
         run: |
@@ -100,10 +108,3 @@ jobs:
           git commit -m "Integrate Rustudio 0.11.1 and preserve iOS fixes"
           git push origin HEAD:refs/heads/integration/rustudio-0.11.1-ios-preserved
 
-      - name: Upload verified iOS IPA
-        uses: actions/upload-artifact@v4
-        with:
-          name: rustudio-0.11.1-ios-build43
-          path: target/ios/rustudio-0.11.1-ios.ipa
-          if-no-files-found: error
-          retention-days: 14
