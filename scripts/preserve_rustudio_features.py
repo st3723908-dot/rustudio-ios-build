@@ -907,19 +907,19 @@ def patch_post_merge_rust_symbols():
 """
         src = src[:line_start] + block + src[line_start:]
 
-    # The scroll guard is inserted immediately before its first use, after the
-    # viewport's existing over_ui_layer calculation is available.
+    # The scroll guard is declared immediately before the guarded viewport
+    # call, after over_ui_layer has been computed.
     call_pos = src.find("self.game.game_viewport_with_gesture_guard(", fn_start if fn_start >= 0 else 0)
     if call_pos < 0:
         raise SystemExit("Guarded viewport call site changed after gesture repair")
-    scroll_use = src.find("ui_scroll_blocked", fn_start if fn_start >= 0 else 0, call_pos + 256)
-    if scroll_use < 0:
-        scroll_use = src.find("ui_scroll_blocked", fn_start if fn_start >= 0 else 0, fn_end)
-    if scroll_use < 0:
+    fn_start = src.rfind("\\n    fn ", 0, call_pos)
+    fn_end = src.find("\\n    fn ", call_pos)
+    fn_end = fn_end if fn_end >= 0 else len(src)
+    viewport_body = src[fn_start:fn_end]
+    if "ui_scroll_blocked" not in viewport_body:
         raise SystemExit("Viewport scroll ownership use site changed")
-    scroll_line_start = src.rfind("\\n", 0, scroll_use) + 1
-    preceding = src[max(0, scroll_line_start - 220):scroll_line_start]
-    if "let ui_scroll_blocked =" not in preceding:
+    if "let ui_scroll_blocked =" not in viewport_body:
+        scroll_line_start = src.rfind("\\n", 0, call_pos) + 1
         scroll_block = """        let ui_scroll_blocked = over_ui_layer
             && ctx.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::MouseWheel { .. })));
 """
