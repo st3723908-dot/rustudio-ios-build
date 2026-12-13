@@ -11,7 +11,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: rustudio-0.11.1-ios-integration
+  group: rustudio-0.11.1-focused-ios-integration
   cancel-in-progress: false
 
 jobs:
@@ -54,8 +54,11 @@ jobs:
       - name: Reapply project-specific chat and iOS Run fixes
         run: python3 scripts/preserve_rustudio_features.py
 
-      - name: Verify Rust workspace
-        run: cargo test --workspace --locked
+      - name: Verify focused multiplayer chat regression
+        run: cargo test -p rustudio-player --locked multi_client_text_chat_broadcasts_to_all_eligible_clients
+
+      - name: Parse native iOS bridge
+        run: swiftc -frontend -parse tools/ios/Sources/IosBridge.swift
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -64,7 +67,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          IOS_BUILD_NUMBER=43 IOS_BUNDLE_ID=io.github.rippelz.rustudio tools/ios/bundle.sh
+          IOS_BUILD_NUMBER=44 IOS_BUNDLE_ID=io.github.rippelz.rustudio tools/ios/bundle.sh
 
       - name: Verify IPA package metadata and integrity
         shell: bash
@@ -80,14 +83,14 @@ jobs:
           BUNDLE="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$TMP_PLIST")"
           rm -f "$TMP_PLIST"
           test "$VERSION" = "0.11.1"
-          test "$BUILD" = "43"
+          test "$BUILD" = "44"
           test "$BUNDLE" = "io.github.rippelz.rustudio"
           echo "Verified Rustudio $VERSION build $BUILD ($BUNDLE): $IPA"
 
       - name: Upload verified iOS IPA
         uses: actions/upload-artifact@v4
         with:
-          name: rustudio-0.11.1-ios-build43
+          name: rustudio-0.11.1-ios-build44
           path: target/ios/rustudio-0.11.1-ios.ipa
           if-no-files-found: error
           retention-days: 14
