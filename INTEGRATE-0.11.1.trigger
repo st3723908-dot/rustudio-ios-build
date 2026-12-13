@@ -1,1 +1,1 @@
-Retry after resetting the merged player viewport source to the exact Rustudio 0.11.1 upstream file and porting chat, mobile gesture, and iOS Run safeguards as narrow patches. Validate patcher syntax, run multiplayer chat regression, parse Swift bridge, build and verify Rustudio 0.11.1 iOS build 46.
+Retry Rustudio 0.11.1 after fixing IPA build invocation: run tools/ios/bundle.sh with sh so it does not depend on executable file permissions. Validate the shell script, repeat the passing Rust multiplayer chat regression and Swift parsing, build and verify iOS IPA build 47.
