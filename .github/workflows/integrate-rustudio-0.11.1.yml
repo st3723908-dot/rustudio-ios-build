@@ -61,7 +61,12 @@ jobs:
           git show origin/upstream/rustudio-0.11.1:crates/rustudio-player/src/play_game.rs > crates/rustudio-player/src/play_game.rs
 
       - name: Reapply project-specific chat, viewport, and iOS Run fixes
-        run: python3 scripts/preserve_rustudio_features.py
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile scripts/preserve_rustudio_features.py
+          python3 scripts/preserve_rustudio_features.py
+          git diff --check
 
       - name: Verify focused multiplayer chat regression
         run: cargo test -p rustudio-player --locked multi_client_text_chat_broadcasts_to_all_eligible_clients
