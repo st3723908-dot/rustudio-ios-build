@@ -84,6 +84,14 @@ jobs:
           test "$BUNDLE" = "io.github.rippelz.rustudio"
           echo "Verified Rustudio $VERSION build $BUILD ($BUNDLE): $IPA"
 
+      - name: Reconcile latest integration helper update
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin integration/rustudio-0.11.1-ios-preserved
+          git merge --no-edit -X theirs origin/integration/rustudio-0.11.1-ios-preserved
+          python3 scripts/preserve_rustudio_features.py
+
       - name: Commit tested integration onto preserved branch
         shell: bash
         run: |
