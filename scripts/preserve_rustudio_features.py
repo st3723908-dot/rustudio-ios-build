@@ -19,17 +19,12 @@ def write(rel, content):
 def patch_text_chat():
     rel = "crates/rustudio-player/src/play_game.rs"
     src = read(rel)
-    start = src.find("    fn pump_text_chat(&mut self) {")
-    if start < 0:
-        raise SystemExit("could not find Game::pump_text_chat")
-    kick = src.find("        let kick = self", start)
-    if kick < 0:
-        raise SystemExit("could not find end of text-chat pump prefix")
-    if "for recipient_index in 0..client_count" in src[start:kick]:
-        return
-    prefix = """    fn pump_text_chat(&mut self) {
-        use rustudio_engine::runtime::domains::players_chat as pc;
-        let Some((player, sender_index, client_count)) = self
+
+    original_player = """        let Some(player) = self.play.as_ref().map(|p| p.player) else {
+            return;
+        };
+"""
+    updated_player = """        let Some((player, sender_index, client_count)) = self
             .play
             .as_ref()
             .map(|p| (p.player, p.active_client, p.client_count))
@@ -39,31 +34,25 @@ def patch_text_chat():
         if client_count == 0 || sender_index >= client_count {
             return;
         }
-        let out = self
-            .with_side(Side::Client, |rt, _, _| pc::take_outgoing(&rt.lua))
-            .unwrap_or_default();
-        let uid = match self.doc.prop(player, "UserId") {
-            Some(Variant::Int64(u)) => u,
-            _ => 0,
-        };
-        for m in out {
-            let server_ch = match m.channel {
-                Some(c) => match self.server_of(c) {
-                    Some(sc) => Some(sc),
-                    None => continue,
-                },
-                None => None,
-            };
-            let to = self
-                .with_side(Side::Server, |rt, _, _| {
-                    let ids = pc::server_receive(&rt.lua, player, server_ch, &m);
-                    rt.dispatch();
-                    ids
-                })
-                .unwrap_or_default();
-            // Route an accepted message to every client named by the server's
-            // ShouldDeliverCallback result, not only to the sending client.
-            for recipient_index in 0..client_count {
+"""
+    if updated_player not in src:
+        if original_player not in src:
+            if "for recipient_index in 0..client_count" in src:
+                return
+            raise SystemExit("Text-chat player selection block changed; refusing a broad replacement")
+        src = src.replace(original_player, updated_player, 1)
+
+    original_delivery = """            if to.contains(&uid) {
+                let client_ch = server_ch.and_then(|sc| self.client_of(sc));
+                if m.kind == "legacy" || client_ch.is_some() {
+                    self.with_side(Side::Client, |rt, _, _| {
+                        pc::client_receive(&rt.lua, client_ch, uid, &m);
+                        rt.dispatch();
+                    });
+                }
+            }
+"""
+    updated_delivery = """            for recipient_index in 0..client_count {
                 self.swap_client(recipient_index);
                 let recipient_uid = self
                     .play
@@ -84,9 +73,15 @@ def patch_text_chat():
                 }
             }
             self.swap_client(sender_index);
-        }
 """
-    write(rel, src[:start] + prefix + src[kick:])
+    if updated_delivery not in src:
+        if original_delivery not in src:
+            if "for recipient_index in 0..client_count" in src:
+                return
+            raise SystemExit("Text-chat delivery block changed; refusing a broad replacement")
+        src = src.replace(original_delivery, updated_delivery, 1)
+
+    write(rel, src)
 
 def patch_run_session_rust():
     rel = "crates/rustudio-core/src/ios_ffi.rs"
