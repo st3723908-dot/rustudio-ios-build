@@ -859,6 +859,34 @@ def patch_post_merge_rust_symbols():
                 raise SystemExit("MobileUiState field insertion point changed")
             src = src[:pos + len(anchor)] + field_decl + src[pos + len(anchor):]
 
+    # Expose the interactive HUD rectangles to the viewport gesture router.
+    # Upstream 0.11.1 has the backing state but not this accessor.
+    if "pub(crate) fn viewport_input_rects(&self" not in src:
+        impl_anchor = "impl MobileUiState {\\n"
+        if impl_anchor not in src:
+            raise SystemExit("MobileUiState impl insertion point changed")
+        method = """    /// Returns screen areas occupied by interactive mobile HUD controls.
+    pub(crate) fn viewport_input_rects(&self, include_editor_controls: bool) -> Vec<Rect> {
+        if !include_editor_controls {
+            return Vec::new();
+        }
+        let mut rects: Vec<Rect> = self
+            .widget_rects
+            .values()
+            .copied()
+            .filter(|r| r.is_positive())
+            .collect();
+        rects.extend(
+            [self.joystick_zone_rect, self.altitude_zone_rect]
+                .into_iter()
+                .filter(|r| r.is_positive()),
+        );
+        rects
+    }
+
+"""
+        src = src.replace(impl_anchor, impl_anchor + method, 1)
+
     write(rel, src)
 
     rel = "src/viewport.rs"
