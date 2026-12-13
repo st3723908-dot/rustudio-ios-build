@@ -1,1 +1,1 @@
-Trigger the isolated Rustudio 0.11.1 integration, regression tests, and iOS IPA build. This marker can remain in the branch.
+Second verification pass: use the current idempotent preservation patcher and reconciled workflow. Verify workspace tests and create the Rustudio 0.11.1 iOS build.
