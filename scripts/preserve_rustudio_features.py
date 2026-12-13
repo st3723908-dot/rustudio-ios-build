@@ -160,8 +160,12 @@ def patch_game_viewport_gesture_guard():
             raise SystemExit("Native multi-touch event boundary changed; refusing to patch")
         src = src.replace(original_native_events, guarded_native_events, 1)
 
-    original_fallback_touch = "} else if let Some((centre, screen)) = self.touch_frame() {"
-    guarded_fallback_touch = "} else if let Some((centre, screen)) = self.touch_frame().filter(|_| !ui_pointer_blocked) {"
+    original_fallback_touch = """            } else if let Some((centre, screen)) = self.touch_frame() {
+                let (alt, shift, down, t) = ctx.input(|i| (i.modifiers.alt, i.modifiers.shift, i.pointer.primary_down(), i.time));
+"""
+    guarded_fallback_touch = """            } else if let Some((centre, screen)) = self.touch_frame().filter(|_| !ui_pointer_blocked) {
+                let (alt, shift, down, t) = ctx.input(|i| (i.modifiers.alt, i.modifiers.shift, i.pointer.primary_down(), i.time));
+"""
     if guarded_fallback_touch not in src:
         if original_fallback_touch not in src:
             raise SystemExit("Touch-emulation fallback changed; refusing to patch")
