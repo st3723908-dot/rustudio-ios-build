@@ -957,8 +957,6 @@ def patch_post_merge_rust_symbols():
 
     write(rel, src)
 
-    write(rel, src)
-
     rel = "src/script_editor/autocomplete.rs"
     src = read(rel)
     if "CompletionCtx::RequireString" in src and "    RequireString,\n" not in src:
