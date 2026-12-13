@@ -1,1 +1,1 @@
-Retry after narrowing the TextChat patch to exact player-selection and delivery blocks. Run the multiplayer chat regression, parse Swift bridge, build Rustudio 0.11.1 iOS build 45, and verify the IPA.
+Retry after resetting the merged player viewport source to the exact Rustudio 0.11.1 upstream file and porting chat, mobile gesture, and iOS Run safeguards as narrow patches. Validate patcher syntax, run multiplayer chat regression, parse Swift bridge, build and verify Rustudio 0.11.1 iOS build 46.
