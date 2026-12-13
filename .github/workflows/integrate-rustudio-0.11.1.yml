@@ -87,7 +87,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          IOS_BUILD_NUMBER=50 IOS_BUNDLE_ID=io.github.rippelz.rustudio sh tools/ios/bundle.sh
+          IOS_BUILD_NUMBER=51 IOS_BUNDLE_ID=io.github.rippelz.rustudio sh tools/ios/bundle.sh
 
       - name: Verify IPA package metadata and integrity
         shell: bash
@@ -103,14 +103,14 @@ jobs:
           BUNDLE="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$TMP_PLIST")"
           rm -f "$TMP_PLIST"
           test "$VERSION" = "0.11.1"
-          test "$BUILD" = "50"
+          test "$BUILD" = "51"
           test "$BUNDLE" = "io.github.rippelz.rustudio"
           echo "Verified Rustudio $VERSION build $BUILD ($BUNDLE): $IPA"
 
       - name: Upload verified iOS IPA
         uses: actions/upload-artifact@v4
         with:
-          name: rustudio-0.11.1-ios-build50
+          name: rustudio-0.11.1-ios-build51
           path: target/ios/rustudio-0.11.1-ios.ipa
           if-no-files-found: error
           retention-days: 14
