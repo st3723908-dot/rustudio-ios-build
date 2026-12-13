@@ -576,7 +576,7 @@ fn github_import_section(ui: &mut egui::Ui, m: &mut PluginManager) {
         .default_open(false)
         .show(ui, |ui| {
             ui.label(
-                RichText::new("Paste a GitHub repository, folder, plugin file, or raw-file link.")
+                RichText::new("Paste a public GitHub repository, folder, plugin file, or raw-file link.")
                     .small()
                     .color(theme::text_dim()),
             );
