@@ -5,6 +5,7 @@
 //! validates their content, and returns a preview for the user to approve.
 
 use std::sync::mpsc::{channel, Receiver};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const MAX_PLUGIN_FILES: usize = 12;
@@ -106,6 +107,34 @@ fn is_plugin_path(path: &str) -> bool {
         path.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str(),
         "lua" | "luau" | "rbxm" | "rbxmx"
     )
+}
+
+pub fn local_install_relative_path(
+    owner: &str,
+    repository: &str,
+    file_path: &str,
+) -> Result<PathBuf, String> {
+    if !safe_repo_name(owner) || !safe_repo_name(repository) || !is_plugin_path(file_path) {
+        return Err("The GitHub plugin path is not safe to install.".into());
+    }
+
+    let extension = file_path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    if extension == "rbxm" || extension == "rbxmx" {
+        let file_name = Path::new(file_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("The plugin model filename is invalid.")?;
+        return Ok(PathBuf::from(format!("GitHub_{owner}_{repository}_{file_name}")));
+    }
+
+    let relative_source = if extension == "luau" {
+        Path::new(file_path).with_extension("lua")
+    } else {
+        PathBuf::from(file_path)
+    };
+    Ok(PathBuf::from("GitHub")
+        .join(format!("{owner}_{repository}"))
+        .join(relative_source))
 }
 
 fn parse_github_link(input: &str) -> Result<GithubTarget, String> {
@@ -445,6 +474,19 @@ mod tests {
         assert!(!is_plugin_path("tests/plugin.spec.lua"));
         assert!(is_plugin_path("src/init.luau"));
         assert!(is_plugin_path("Plugin.rbxm"));
+    }
+
+    #[test]
+    fn local_paths_are_loadable_by_the_plugin_store() {
+        assert_eq!(
+            local_install_relative_path("example", "repo", "src/init.luau").unwrap(),
+            PathBuf::from("GitHub/example_repo/src/init.lua")
+        );
+        assert_eq!(
+            local_install_relative_path("example", "repo", "Plugin.rbxm").unwrap(),
+            PathBuf::from("GitHub_example_repo_Plugin.rbxm")
+        );
+        assert!(local_install_relative_path("example", "repo", "../escape.lua").is_err());
     }
 
     #[test]
