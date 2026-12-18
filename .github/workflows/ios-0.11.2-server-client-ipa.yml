@@ -1,0 +1,85 @@
+name: Rustudio 0.11.2 Server & Client Play IPA
+
+on:
+  push:
+    branches:
+      - build/rustudio-0.11.2-server-client-ipa
+    paths:
+      - src/mobile_ui.rs
+      - .github/workflows/ios-0.11.2-server-client-ipa.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rustudio-0.11.2-server-client-ipa
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  ios-ipa:
+    name: Build Rustudio 0.11.2 iPhone/iPad IPA
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    steps:
+      - name: Check out Rustudio 0.11.2 source
+        uses: actions/checkout@v5
+
+      - name: Set up Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '26.2'
+
+      - name: Set up Rust for ARM64 iOS
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Validate iOS build inputs
+        run: |
+          sh -n tools/ios/bundle.sh
+          swiftc -frontend -parse tools/ios/Sources/IosBridge.swift
+
+      - name: Build unsigned, re-signable iOS IPA
+        env:
+          IOS_BUILD_NUMBER: ${{ github.run_number }}
+          IOS_BUNDLE_ID: io.github.rippelz.rustudio
+        run: |
+          chmod +x tools/ios/bundle.sh
+          sh tools/ios/bundle.sh
+
+      - name: Verify IPA contents and metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          IPA="target/ios/rustudio-0.11.2-ios.ipa"
+          test -f "$IPA"
+          unzip -t "$IPA"
+          unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/Rustudio'
+          unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/api-dump.json'
+          TMP_PLIST="$(mktemp)"
+          unzip -p "$IPA" Payload/Rustudio.app/Info.plist > "$TMP_PLIST"
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$TMP_PLIST")"
+          BUILD="$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$TMP_PLIST")"
+          BUNDLE="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$TMP_PLIST")"
+          rm -f "$TMP_PLIST"
+          test "$VERSION" = "0.11.2"
+          test "$BUILD" = "${{ github.run_number }}"
+          test "$BUNDLE" = "io.github.rippelz.rustudio"
+          echo "Verified Rustudio $VERSION build $BUILD ($BUNDLE): $IPA"
+
+      - name: Upload installable IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-0.11.2-server-client-play-ipa-build${{ github.run_number }}
+          path: target/ios/rustudio-0.11.2-ios.ipa
+          if-no-files-found: error
+          retention-days: 14
