@@ -13,7 +13,7 @@ permissions:
 
 concurrency:
   group: rustudio-0.11.2-server-client-ipa
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 env:
   CARGO_INCREMENTAL: 0
@@ -40,8 +40,22 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - name: Install XcodeGen from official prebuilt release
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="2.49.1"
+          ZIP="$RUNNER_TEMP/xcodegen.zip"
+          DIR="$RUNNER_TEMP/xcodegen"
+          curl --fail --location --retry 3 --retry-delay 2 \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/${VERSION}/xcodegen.zip" \
+            --output "$ZIP"
+          mkdir -p "$DIR"
+          unzip -q "$ZIP" -d "$DIR"
+          XCODEGEN="$(find "$DIR" -type f -name xcodegen -perm -111 -print -quit)"
+          test -n "$XCODEGEN"
+          echo "$(dirname "$XCODEGEN")" >> "$GITHUB_PATH"
+          "$XCODEGEN" --version
 
       - name: Validate iOS build inputs
         run: |
