@@ -79,6 +79,8 @@ pub struct Persist {
     /// recent list is account-side and merged in front of these).
     pub recent_local: Vec<(u64, u32)>,
     pub recent_searches: Vec<String>,
+    /// Remove executable scripts and suspicious Toolbox payloads before insertion.
+    pub safe_import: bool,
 }
 
 impl Default for Persist {
@@ -97,6 +99,7 @@ impl Default for Persist {
             banner_closed: false,
             recent_local: Vec::new(),
             recent_searches: Vec::new(),
+            safe_import: true,
         }
     }
 }
