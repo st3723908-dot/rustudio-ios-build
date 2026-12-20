@@ -4,8 +4,10 @@ on:
   push:
     branches:
       - build/rustudio-0.11.2-server-client-ipa
+      - feature/toolbox-safe-import
     paths:
       - src/mobile_ui.rs
+      - src/toolbox/**
       - .github/workflows/ios-0.11.2-server-client-ipa.yml
 
 permissions:
