@@ -1,1 +1,164 @@
-PLACEHOLDER
+diff --git a/src/toolbox/glue.rs b/src/toolbox/glue.rs
+index a2b2891..3fee0b6 100644
+--- a/src/toolbox/glue.rs
++++ b/src/toolbox/glue.rs
+@@ -113,41 +113,100 @@ impl Editor {
+ 
+     fn toolbox_ready(&mut self, ready: Ready) {
+         // Download & decode are complete: clear the progress row immediately so
+-        // waiting on (or replacing) a confirmation dialog never leaks a stuck row.
++        // waiting on a confirmation dialog never leaks a stuck row.
+         self.toolbox.inserts.retain(|j| j.job != ready.job);
+-        // Questions first (Studio's dialogs), then the insert.
++
++        // Let the user inspect every instance in a multi-item model/package and
++        // exclude unwanted branches before any of them reach the place.
++        if let Prepared::Model { dom, .. } = &ready.prepared {
++            let refs = insert::content_refs(dom);
++            if refs.len() > 1 && std::env::var_os("RUSTUDIO_TOOLBOX_NO_CONTENT_PROMPT").is_none() {
++                let selected = refs.iter().copied().collect();
++                // Expand the tree for ordinary-sized assets. Large maps stay
++                // compact initially; every branch remains available to expand.
++                let expanded = if refs.len() <= 600 {
++                    refs.iter().copied().filter(|r| dom.get_by_ref(*r).is_some_and(|i| !i.children().is_empty())).collect()
++                } else {
++                    dom.root().children().iter().copied().collect()
++                };
++                if let Some(previous) = self.toolbox.ask.replace(Ask::Contents { ready, selected, expanded, total: refs.len() }) {
++                    match previous {
++                        Ask::Contents { ready, .. } | Ask::Scripts { ready, .. } | Ask::ToolHome { ready } => {
++                            self.toolbox.inserts.retain(|j| j.job != ready.job);
++                            self.toolbox.pending_drop_targets.remove(&ready.job);
++                        }
++                        _ => {}
++                    }
++                }
++                return;
++            }
++        }
++        self.toolbox_confirm_ready(ready);
++    }
++
++    /// Run safety confirmations after the user has selected the actual
++    /// contents. The script count therefore only includes scripts retained.
++    fn toolbox_confirm_ready(&mut self, ready: Ready) {
+         if let Prepared::Model { scripts, .. } = &ready.prepared {
+             let mine = ready.asset.creator.id != 0 && ready.asset.creator.id == self.toolbox.user_id && ready.asset.creator.kind != 2;
+             if *scripts > 0 && !mine && std::env::var_os("RUSTUDIO_TOOLBOX_NO_SCRIPT_PROMPT").is_none() {
+                 let count = *scripts;
+-                if let Some(Ask::Scripts { ready: prev, .. } | Ask::ToolHome { ready: prev }) =
+-                    self.toolbox.ask.replace(Ask::Scripts { ready, count })
+-                {
+-                    self.toolbox.inserts.retain(|j| j.job != prev.job);
+-                    self.toolbox.pending_drop_targets.remove(&prev.job);
+-                }
++                self.toolbox.ask = Some(Ask::Scripts { ready, count });
+                 return;
+             }
+-            if let Prepared::Model { dom, .. } = &ready.prepared {
+-                let tool = dom.root().children().iter().any(|r| dom.get_by_ref(*r).is_some_and(|i| insert::home_of(i.class.as_str(), &ready.asset.sub_types) == Home::AskToolHome));
+-                if tool && !matches!(ready.target, Target::Parent(_)) {
+-                    if let Some(Ask::Scripts { ready: prev, .. } | Ask::ToolHome { ready: prev }) =
+-                        self.toolbox.ask.replace(Ask::ToolHome { ready })
+-                    {
+-                        self.toolbox.inserts.retain(|j| j.job != prev.job);
+-                        self.toolbox.pending_drop_targets.remove(&prev.job);
+-                    }
+-                    return;
+-                }
++        }
++        self.toolbox_confirm_tool_home(ready);
++    }
++
++    fn toolbox_confirm_tool_home(&mut self, ready: Ready) {
++        if let Prepared::Model { dom, .. } = &ready.prepared {
++            let tool = dom.root().children().iter().any(|r| dom.get_by_ref(*r).is_some_and(|i| insert::home_of(i.class.as_str(), &ready.asset.sub_types) == Home::AskToolHome));
++            if tool && !matches!(ready.target, Target::Parent(_)) {
++                self.toolbox.ask = Some(Ask::ToolHome { ready });
++                return;
+             }
+         }
+         self.toolbox_apply(ready, None);
+     }
+ 
++    pub(super) fn toolbox_contents_finish(&mut self, import_all: bool) {
++        let Some(Ask::Contents { mut ready, selected, .. }) = self.toolbox.ask.take() else { return };
++        let Prepared::Model { mut dom, .. } = ready.prepared else { return };
++        let selected = if import_all {
++            insert::content_refs(&dom).into_iter().collect()
++        } else {
++            selected
++        };
++        let roots = insert::apply_content_selection(&mut dom, &selected);
++        if roots.is_empty() {
++            self.toolbox.inserts.retain(|j| j.job != ready.job);
++            self.toolbox.pending_drop_targets.remove(&ready.job);
++            self.toolbox.harness.insert(format!("insert_{}", ready.asset.id), serde_json::json!({"ok": false, "error": "no contents selected"}));
++            self.warn("Nothing was selected. Choose at least one item to import.");
++            return;
++        }
++        let scripts = insert::content_refs(&dom).into_iter().filter(|r| {
++            dom.get_by_ref(*r).is_some_and(|i| matches!(i.class.as_str(), "Script" | "LocalScript" | "ModuleScript"))
++        }).count();
++        ready.prepared = Prepared::Model { dom, scripts };
++        self.toolbox_confirm_ready(ready);
++    }
++
++    pub(super) fn toolbox_contents_cancel(&mut self) {
++        let Some(Ask::Contents { ready, .. }) = self.toolbox.ask.take() else { return };
++        self.toolbox.inserts.retain(|j| j.job != ready.job);
++        self.toolbox.pending_drop_targets.remove(&ready.job);
++        self.toolbox.harness.insert(format!("insert_{}", ready.asset.id), serde_json::json!({"ok": false, "error": "cancelled"}));
++    }
++
+     /// Answers to the dialogs.
+     pub fn toolbox_answer(&mut self, insert_it: bool, starter_pack: bool) {
+         let Some(ask) = self.toolbox.ask.take() else { return };
+         match ask {
++            Ask::Contents { ready, selected, expanded, total } => {
++                self.toolbox.ask = Some(Ask::Contents { ready, selected, expanded, total });
++                self.toolbox_contents_finish(false);
++            }
+             Ask::Scripts { ready, .. } => {
+                 if !insert_it {
+                     self.toolbox.inserts.retain(|j| j.job != ready.job);
+@@ -155,12 +214,7 @@ impl Editor {
+                     self.toolbox.harness.insert(format!("insert_{}", ready.asset.id), serde_json::json!({"ok": false, "error": "cancelled"}));
+                     return;
+                 }
+-                let tool = matches!(&ready.prepared, Prepared::Model { dom, .. } if dom.root().children().iter().any(|r| dom.get_by_ref(*r).is_some_and(|i| matches!(i.class.as_str(), "Tool" | "HopperBin"))));
+-                if tool && !matches!(ready.target, Target::Parent(_)) {
+-                    self.toolbox.ask = Some(Ask::ToolHome { ready });
+-                } else {
+-                    self.toolbox_apply(ready, None);
+-                }
++                self.toolbox_confirm_tool_home(ready);
+             }
+             Ask::ToolHome { ready } => {
+                 if !insert_it {
+@@ -671,6 +725,7 @@ impl Editor {
+     /// "get-plugin", "paid", "" for none).
+     fn toolbox_asking(&self) -> String {
+         match &self.toolbox.ask {
++            Some(Ask::Contents { selected, .. }) => format!("contents:{}", selected.len()),
+             Some(Ask::Scripts { count, .. }) => format!("scripts:{count}"),
+             Some(Ask::ToolHome { .. }) => "tool".into(),
+             Some(Ask::GetPlugin { .. }) => "get-plugin".into(),
+@@ -947,7 +1002,7 @@ impl Editor {
+         if let Some(job) = d.job {
+             let asked = matches!(
+                 &self.toolbox.ask,
+-                Some(Ask::Scripts { ready, .. } | Ask::ToolHome { ready }) if ready.job == job
++                Some(Ask::Contents { ready, .. } | Ask::Scripts { ready, .. } | Ask::ToolHome { ready }) if ready.job == job
+             );
+             if asked {
+                 if let Some(target) = pointer
+@@ -1162,7 +1217,7 @@ impl Editor {
+             self.toolbox.inserts.retain(|j| j.job != job);
+             self.toolbox.pending_drop_targets.remove(&job);
+             // (its scripts warning or Tool dialog goes too)
+-            if matches!(&self.toolbox.ask, Some(Ask::Scripts { ready, .. } | Ask::ToolHome { ready }) if ready.job == job) {
++            if matches!(&self.toolbox.ask, Some(Ask::Contents { ready, .. } | Ask::Scripts { ready, .. } | Ask::ToolHome { ready }) if ready.job == job) {
+                 self.toolbox.ask = None;
+             }
+             self.toolbox.harness.insert(format!("drag_cancel_{}", d.id), serde_json::json!(job));
