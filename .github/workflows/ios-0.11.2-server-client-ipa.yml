@@ -6,6 +6,11 @@ on:
       - build/rustudio-0.11.2-server-client-ipa
     paths:
       - src/mobile_ui.rs
+      - src/toolbox/**
+      - patches/toolbox-content-picker.patch
+      - patches/toolbox-content-picker-insert.patch
+      - patches/toolbox-content-picker-mod.patch
+      - patches/toolbox-content-picker-ui.patch
       - .github/workflows/ios-0.11.2-server-client-ipa.yml
 
 permissions:
@@ -26,6 +31,15 @@ jobs:
     steps:
       - name: Check out Rustudio 0.11.2 source
         uses: actions/checkout@v5
+
+      - name: Apply Toolbox content-picker changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          git apply patches/toolbox-content-picker.patch
+          git apply patches/toolbox-content-picker-insert.patch
+          git apply patches/toolbox-content-picker-mod.patch
+          git apply patches/toolbox-content-picker-ui.patch
 
       - name: Set up Xcode
         uses: maxim-lobanov/setup-xcode@v1
