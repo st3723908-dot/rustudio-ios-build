@@ -1,0 +1,128 @@
+diff --git a/src/toolbox/insert.rs b/src/toolbox/insert.rs
+index 05363ad..1a6255b 100644
+--- a/src/toolbox/insert.rs
++++ b/src/toolbox/insert.rs
+@@ -22,6 +22,8 @@
+ //!   scripts asks first (`promptScriptWarningAndWait`) unless the account
+ //!   made it.
+ 
++use std::collections::HashSet;
++
+ use glam::Vec3;
+ use rbx_dom_weak::types::{Ref, Variant, Vector3};
+ use rbx_dom_weak::WeakDom;
+@@ -545,6 +547,81 @@ pub fn route_roots(dom: &WeakDom, roots: &[Ref], sub_types: &[String]) -> Routed
+     out
+ }
+ 
++/// Every selectable instance in an imported Toolbox asset, in tree order.
++pub fn content_refs(dom: &WeakDom) -> Vec<Ref> {
++    fn visit(dom: &WeakDom, parent: Ref, out: &mut Vec<Ref>) {
++        let children = dom.get_by_ref(parent).map(|i| i.children().to_vec()).unwrap_or_default();
++        for child in children {
++            out.push(child);
++            visit(dom, child, out);
++        }
++    }
++    let mut out = Vec::new();
++    visit(dom, dom.root_ref(), &mut out);
++    out
++}
++
++/// Apply a tree checkbox change. Turning an item off excludes its whole
++/// subtree. Turning one back on also restores its ancestor path and subtree,
++/// so a child can never be selected under a discarded parent.
++pub fn set_subtree_selected(dom: &WeakDom, selected: &mut HashSet<Ref>, item: Ref, include: bool) {
++    let mut stack = vec![item];
++    while let Some(r) = stack.pop() {
++        if include {
++            selected.insert(r);
++        } else {
++            selected.remove(&r);
++        }
++        if let Some(inst) = dom.get_by_ref(r) {
++            stack.extend(inst.children().iter().copied());
++        }
++    }
++    if include {
++        let mut parent = dom.get_by_ref(item).map(|i| i.parent());
++        while let Some(r) = parent.filter(|r| *r != dom.root_ref() && r.is_some()) {
++            selected.insert(r);
++            parent = dom.get_by_ref(r).map(|i| i.parent());
++        }
++    }
++}
++
++/// Remove unchecked branches from the decoded asset before it is pasted.
++/// Existing Roblox Ref properties that pointed into a removed branch are
++/// nulled so joints, PrimaryPart and similar links cannot become dangling.
++pub fn apply_content_selection(dom: &mut WeakDom, selected: &HashSet<Ref>) -> Vec<Ref> {
++    fn prune(dom: &mut WeakDom, parent: Ref, selected: &HashSet<Ref>) {
++        let children = dom.get_by_ref(parent).map(|i| i.children().to_vec()).unwrap_or_default();
++        for child in children {
++            if selected.contains(&child) {
++                prune(dom, child, selected);
++            } else if dom.get_by_ref(child).is_some() {
++                dom.destroy(child);
++            }
++        }
++    }
++
++    let root = dom.root_ref();
++    prune(dom, root, selected);
++    let live = content_refs(dom);
++    let live_set: HashSet<Ref> = live.iter().copied().collect();
++    for r in live {
++        if let Some(inst) = dom.get_by_ref_mut(r) {
++            let stale: Vec<_> = inst
++                .properties
++                .iter()
++                .filter_map(|(name, value)| match value {
++                    Variant::Ref(target) if target.is_some() && !live_set.contains(target) => Some(*name),
++                    _ => None,
++                })
++                .collect();
++            for name in stale {
++                inst.properties.insert(name, Variant::Ref(Ref::none()));
++            }
++        }
++    }
++    dom.root().children().to_vec()
++}
++
+ /// Encodes `refs` of `dom` as binary model bytes (for Document::paste_groups).
+ pub fn encode(dom: &WeakDom, refs: &[Ref]) -> Vec<u8> {
+     let mut out = Vec::new();
+@@ -654,6 +731,32 @@ mod tests {
+         assert!(routed3.terrain.is_empty());
+     }
+ 
++    #[test]
++    fn content_selection_keeps_chosen_models_and_removes_other_subtrees() {
++        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
++        let root = dom.root_ref();
++        let pack = dom.insert(root, InstanceBuilder::new("Model").with_name("Pack"));
++        let first = dom.insert(pack, InstanceBuilder::new("Model").with_name("Keep"));
++        dom.insert(first, InstanceBuilder::new("Part").with_name("KeepPart"));
++        let second = dom.insert(pack, InstanceBuilder::new("Model").with_name("RemoveA"));
++        dom.insert(second, InstanceBuilder::new("Part").with_name("RemovePartA"));
++        let third = dom.insert(pack, InstanceBuilder::new("Model").with_name("RemoveB"));
++        dom.insert(third, InstanceBuilder::new("Part").with_name("RemovePartB"));
++
++        let mut selected: HashSet<Ref> = content_refs(&dom).into_iter().collect();
++        set_subtree_selected(&dom, &mut selected, second, false);
++        set_subtree_selected(&dom, &mut selected, third, false);
++        let roots = apply_content_selection(&mut dom, &selected);
++
++        assert_eq!(roots, vec![pack]);
++        let model_names: Vec<String> = dom.descendants_of(pack)
++            .filter(|i| i.class.as_str() == "Model")
++            .map(|i| i.name.clone())
++            .collect();
++        assert_eq!(model_names, vec!["Pack", "Keep"]);
++        assert_eq!(dom.descendants_of(pack).filter(|i| i.class.as_str() == "Part").count(), 1);
++    }
++
+     #[test]
+     fn pose_rigs_snaps_stale_r15_limbs_and_accessory_weld() {
+         use rbx_dom_weak::InstanceBuilder;
