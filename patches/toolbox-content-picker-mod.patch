@@ -1,0 +1,32 @@
+diff --git a/src/toolbox/mod.rs b/src/toolbox/mod.rs
+index 3c40bc0..4ea1166 100644
+--- a/src/toolbox/mod.rs
++++ b/src/toolbox/mod.rs
+@@ -25,7 +25,8 @@ pub mod preview;
+ pub mod thumbs;
+ pub mod ui;
+ 
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
++use rbx_dom_weak::types::Ref;
+ #[cfg(not(target_arch = "wasm32"))]
+ use std::collections::VecDeque;
+ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+@@ -316,6 +317,8 @@ pub struct InsertJob {
+ 
+ /// A question the insert asks before it goes on (Studio's dialogs).
+ pub enum Ask {
++    /// Review the decoded asset tree and choose which instances to import.
++    Contents { ready: insert::Ready, selected: HashSet<Ref>, expanded: HashSet<Ref>, total: usize },
+     /// "This asset contains N scripts": Insert / Cancel.
+     Scripts { ready: insert::Ready, count: usize },
+     /// A Tool: Workspace / StarterPack / Cancel.
+@@ -817,7 +820,7 @@ impl Toolbox {
+         self.pending_drop_targets.remove(&job);
+         if matches!(
+             &self.ask,
+-            Some(Ask::Scripts { ready, .. } | Ask::ToolHome { ready }) if ready.job == job
++            Some(Ask::Contents { ready, .. } | Ask::Scripts { ready, .. } | Ask::ToolHome { ready }) if ready.job == job
+         ) {
+             self.ask = None;
+         }
