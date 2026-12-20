@@ -97,6 +97,48 @@ pub enum Prepared {
     Plugin,
 }
 
+/// Result of the pre-insert Toolbox safety pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FilterReport {
+    pub scripts_removed: usize,
+    pub suspicious_removed: usize,
+    pub instance_count: usize,
+    pub part_count: usize,
+    pub over_budget: bool,
+}
+
+/// Remove executable payloads and known non-essential package/link metadata
+/// from an untrusted Toolbox model before it can enter the DataModel.
+/// The filter intentionally leaves legitimate gameplay objects intact.
+pub fn sanitize_model(dom: &mut WeakDom) -> FilterReport {
+    const MAX_INSTANCES: usize = 20_000;
+    const MAX_PARTS: usize = 8_000;
+    let refs: Vec<Ref> = dom.descendants().map(|i| i.referent()).collect();
+    let mut report = FilterReport { instance_count: refs.len(), ..FilterReport::default() };
+    for r in &refs {
+        if let Some(i) = dom.get_by_ref(*r) {
+            if rustudio_core::doc::is_a(i.class.as_str(), "BasePart") {
+                report.part_count += 1;
+            }
+        }
+    }
+    report.over_budget = report.instance_count > MAX_INSTANCES || report.part_count > MAX_PARTS;
+    if report.over_budget {
+        return report;
+    }
+    for r in refs.into_iter().rev() {
+        let Some(i) = dom.get_by_ref(r) else { continue };
+        let class = i.class.as_str();
+        let executable = matches!(class, "Script" | "LocalScript" | "ModuleScript" | "CoreScript");
+        let suspicious = matches!(class, "PackageLink" | "PackageMetadata");
+        if executable || suspicious {
+            if executable { report.scripts_removed += 1; } else { report.suspicious_removed += 1; }
+            dom.destroy(r);
+        }
+    }
+    report
+}
+
 pub struct Ready {
     pub job: u64,
     pub asset: Asset,
@@ -555,6 +597,27 @@ pub fn encode(dom: &WeakDom, refs: &[Ref]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn safe_import_removes_executable_and_package_payloads_only() {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let model = dom.insert(root, InstanceBuilder::new("Model").with_name("ToolboxAsset"));
+        let part = dom.insert(model, InstanceBuilder::new("Part").with_name("KeepPart"));
+        let module = dom.insert(model, InstanceBuilder::new("ModuleScript").with_name("MainModule"));
+        dom.insert(module, InstanceBuilder::new("Folder").with_name("ObfuscatedChild"));
+        dom.insert(model, InstanceBuilder::new("PackageLink").with_name("PackageLink"));
+        dom.insert(model, InstanceBuilder::new("RemoteEvent").with_name("KeepRemote"));
+
+        let report = sanitize_model(&mut dom);
+        assert_eq!(report.scripts_removed, 1);
+        assert_eq!(report.suspicious_removed, 1);
+        assert!(!report.over_budget);
+        assert!(dom.get_by_ref(part).is_some());
+        assert!(dom.descendants().any(|i| i.name == "KeepRemote"));
+        assert!(!dom.descendants().any(|i| i.name == "MainModule" || i.name == "ObfuscatedChild" || i.class.as_str() == "PackageLink"));
+    }
     use rbx_dom_weak::types::CFrame;
     use rbx_dom_weak::InstanceBuilder;
 
