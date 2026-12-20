@@ -1,0 +1,168 @@
+diff --git a/src/toolbox/ui.rs b/src/toolbox/ui.rs
+index 5b7ea41..068be9e 100644
+--- a/src/toolbox/ui.rs
++++ b/src/toolbox/ui.rs
+@@ -4,6 +4,7 @@
+ use std::collections::{HashMap, HashSet};
+ 
+ use egui::{Align2, Color32, FontFamily, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
++use rbx_dom_weak::types::Ref;
+ 
+ use super::api::{CreatorFilter, ListReq, Sort, Source};
+ use super::categories::{self, Kind, Tab};
+@@ -223,6 +224,11 @@ enum Cmd {
+     Url(String),
+     Answer(bool, bool),
+     CancelInsert(u64),
++    ContentsToggle(Ref, bool),
++    ContentsExpand(Ref),
++    ContentsSelectAll(bool),
++    ContentsFinish(bool),
++    ContentsCancel,
+ }
+ 
+ impl Editor {
+@@ -299,6 +305,27 @@ impl Editor {
+             }
+             Cmd::Answer(a, b) => self.toolbox_answer(a, b),
+             Cmd::CancelInsert(j) => tb.cancel_insert(j),
++            Cmd::ContentsToggle(r, include) => {
++                if let Some(Ask::Contents { ready, selected, .. }) = self.toolbox.ask.as_mut() {
++                    if let super::insert::Prepared::Model { dom, .. } = &ready.prepared {
++                        super::insert::set_subtree_selected(dom, selected, r, include);
++                    }
++                }
++            }
++            Cmd::ContentsExpand(r) => {
++                if let Some(Ask::Contents { expanded, .. }) = self.toolbox.ask.as_mut() {
++                    if !expanded.remove(&r) { expanded.insert(r); }
++                }
++            }
++            Cmd::ContentsSelectAll(all) => {
++                if let Some(Ask::Contents { ready, selected, .. }) = self.toolbox.ask.as_mut() {
++                    if let super::insert::Prepared::Model { dom, .. } = &ready.prepared {
++                        if all { selected.extend(super::insert::content_refs(dom)); } else { selected.clear(); }
++                    }
++                }
++            }
++            Cmd::ContentsFinish(all) => self.toolbox_contents_finish(all),
++            Cmd::ContentsCancel => self.toolbox_contents_cancel(),
+         }
+     }
+ 
+@@ -1929,8 +1956,72 @@ impl Editor {
+     }
+ 
+     fn toolbox_dialogs(&mut self, ctx: &egui::Context, cmds: &mut Vec<Cmd>) {
++        if let Some(Ask::Contents { ready, selected, expanded, total }) = &self.toolbox.ask {
++            let dom = match &ready.prepared {
++                super::insert::Prepared::Model { dom, .. } => dom,
++                _ => return,
++            };
++            let rows = contents_tree_rows(dom, selected, expanded);
++            let selected_count = selected.len();
++            let total_count = *total;
++            let selected_roots = dom.root().children().iter().filter(|r| selected.contains(r)).count();
++            let mobile = rustudio_core::rustudio_settings::mobile_ui();
++            let order = if mobile { egui::Order::Tooltip } else { egui::Order::Foreground };
++            egui::Window::new("Choose model contents")
++                .order(order)
++                .collapsible(false)
++                .resizable(true)
++                .default_size(if mobile { Vec2::new(360.0, 460.0) } else { Vec2::new(460.0, 520.0) })
++                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
++                .show(ctx, |ui| {
++                    ui.set_min_width(280.0);
++                    ui.label(egui::RichText::new(format!("{}", ready.asset.name)).font(bold(14.0)).color(theme::text()));
++                    ui.label(egui::RichText::new("Choose what to bring into your place. Uncheck any model, folder, part, or other item you do not want. Unchecked items and their contents will be left out.").size(12.0).color(theme::text_dim()));
++                    ui.add_space(6.0);
++                    ui.horizontal(|ui| {
++                        if ui.small_button("Select all").clicked() { cmds.push(Cmd::ContentsSelectAll(true)); }
++                        if ui.small_button("Clear selection").clicked() { cmds.push(Cmd::ContentsSelectAll(false)); }
++                        ui.label(egui::RichText::new(format!("{selected_count} / {total_count} selected")).size(11.5).color(theme::text_dim()));
++                    });
++                    ui.separator();
++                    egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(340.0).show_rows(ui, 25.0, rows.len(), |ui, range| {
++                        for index in range {
++                            let row = &rows[index];
++                            ui.horizontal(|ui| {
++                                ui.add_space(row.depth as f32 * 14.0);
++                                if row.has_children {
++                                    let glyph = if row.expanded { "▾" } else { "▸" };
++                                    if ui.add_sized(Vec2::new(22.0, 22.0), egui::Button::new(glyph)).clicked() {
++                                        cmds.push(Cmd::ContentsExpand(row.referent));
++                                    }
++                                } else {
++                                    ui.add_space(22.0);
++                                }
++                                let mut checked = row.selected;
++                                if ui.checkbox(&mut checked, &row.label).changed() {
++                                    cmds.push(Cmd::ContentsToggle(row.referent, checked));
++                                }
++                            });
++                        }
++                    });
++                    ui.separator();
++                    ui.horizontal(|ui| {
++                        let selected_button = ui.add_enabled(selected_roots > 0, egui::Button::new(egui::RichText::new(format!("Import selected ({selected_count} items)")).color(theme::text_on(theme::accent()))).fill(theme::accent()));
++                        self.toolbox.ui.ask_buttons.push(("Import selected".into(), selected_button.rect));
++                        if selected_button.clicked() { cmds.push(Cmd::ContentsFinish(false)); }
++                        let all_button = ui.button("Import all");
++                        self.toolbox.ui.ask_buttons.push(("Import all".into(), all_button.rect));
++                        if all_button.clicked() { cmds.push(Cmd::ContentsFinish(true)); }
++                        let cancel_button = ui.button("Cancel");
++                        self.toolbox.ui.ask_buttons.push(("Cancel".into(), cancel_button.rect));
++                        if cancel_button.clicked() { cmds.push(Cmd::ContentsCancel); }
++                    });
++                });
++            return;
++        }
+         let Some(ask) = &self.toolbox.ask else { return };
+         let (title, text, buttons): (&str, String, Vec<(&str, bool, bool)>) = match ask {
++            Ask::Contents { .. } => return,
+             Ask::Scripts { ready, count } => (
+                 "Warning",
+                 format!(
+@@ -2004,6 +2095,42 @@ impl Asset {
+     }
+ }
+ 
++#[derive(Clone)]
++struct ContentTreeRow {
++    referent: Ref,
++    depth: usize,
++    label: String,
++    has_children: bool,
++    expanded: bool,
++    selected: bool,
++}
++
++fn contents_tree_rows(dom: &rbx_dom_weak::WeakDom, selected: &HashSet<Ref>, expanded: &HashSet<Ref>) -> Vec<ContentTreeRow> {
++    fn walk(dom: &rbx_dom_weak::WeakDom, parent: Ref, depth: usize, selected: &HashSet<Ref>, expanded: &HashSet<Ref>, out: &mut Vec<ContentTreeRow>) {
++        let children = dom.get_by_ref(parent).map(|i| i.children().to_vec()).unwrap_or_default();
++        for referent in children {
++            let Some(inst) = dom.get_by_ref(referent) else { continue };
++            let has_children = !inst.children().is_empty();
++            let is_expanded = expanded.contains(&referent);
++            let name = if inst.name.trim().is_empty() { inst.class.to_string() } else { inst.name.clone() };
++            out.push(ContentTreeRow {
++                referent,
++                depth,
++                label: format!("{name}  ·  {}", inst.class),
++                has_children,
++                expanded: is_expanded,
++                selected: selected.contains(&referent),
++            });
++            if has_children && is_expanded {
++                walk(dom, referent, depth + 1, selected, expanded, out);
++            }
++        }
++    }
++    let mut rows = Vec::new();
++    walk(dom, dom.root_ref(), 0, selected, expanded, &mut rows);
++    rows
++}
++
+ fn n_or_loading(l: &super::List) -> bool {
+     !l.ids.is_empty() || l.loading
+ }
