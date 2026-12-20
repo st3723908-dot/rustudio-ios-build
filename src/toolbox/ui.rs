@@ -1818,6 +1818,10 @@ impl Editor {
                     ui.add_space(6.0);
                     ui.label(egui::RichText::new("Creators").font(bold(13.0)).color(theme::text()));
                     ui.checkbox(&mut f.include_unverified, "Include unverified creators");
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("Toolbox Security").font(bold(13.0)).color(theme::text()));
+                    ui.checkbox(&mut self.toolbox.st.safe_import, "Safe Import: block scripts and suspicious content");
+                    ui.label(egui::RichText::new("Removes Script, LocalScript, ModuleScript and package-link payloads before insertion. Oversized models are blocked to protect performance.").size(11.5).color(theme::text_dim()));
                     ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new("⚠").color(theme::warn()));
                         ui.label(egui::RichText::new("Assets from unverified sources add more risk of violative behavior").size(11.5).color(theme::text_dim()));
