@@ -111,10 +111,34 @@ impl Editor {
         insert_boxes(&self.game.doc, ws)
     }
 
-    fn toolbox_ready(&mut self, ready: Ready) {
+    fn toolbox_ready(&mut self, mut ready: Ready) {
         // Download & decode are complete: clear the progress row immediately so
         // waiting on (or replacing) a confirmation dialog never leaks a stuck row.
         self.toolbox.inserts.retain(|j| j.job != ready.job);
+        // Safe Import is on by default. Scan the decoded model before any
+        // script warning or insertion so hidden ModuleScripts never reach the
+        // live DataModel when protection is enabled.
+        if self.toolbox.st.safe_import {
+            if let Prepared::Model { dom, scripts } = &mut ready.prepared {
+                let report = insert::sanitize_model(dom);
+                if report.over_budget {
+                    let msg = format!(
+                        "Blocked Toolbox asset \"{}\": it is too large ({} instances, {} parts).",
+                        ready.asset.name, report.instance_count, report.part_count
+                    );
+                    self.toolbox.harness.insert(format!("insert_{}", ready.asset.id), serde_json::json!({"ok": false, "error": "safe-import-size-limit"}));
+                    self.error(msg);
+                    return;
+                }
+                *scripts = 0;
+                if report.scripts_removed > 0 || report.suspicious_removed > 0 {
+                    self.info(format!(
+                        "Safe Import cleaned \"{}\": blocked {} script(s) and {} suspicious item(s).",
+                        ready.asset.name, report.scripts_removed, report.suspicious_removed
+                    ));
+                }
+            }
+        }
         // Questions first (Studio's dialogs), then the insert.
         if let Prepared::Model { scripts, .. } = &ready.prepared {
             let mine = ready.asset.creator.id != 0 && ready.asset.creator.id == self.toolbox.user_id && ready.asset.creator.kind != 2;
