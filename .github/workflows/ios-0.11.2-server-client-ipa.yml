@@ -13,6 +13,7 @@ on:
       - patches/toolbox-content-picker-mod.patch
       - patches/toolbox-content-picker-ui.patch
       - patches/mcp-studio-tools.patch.gz.b64
+      - patches/mcp-publishing-tools.patch.gz.b64
       - .github/workflows/ios-0.11.2-server-client-ipa.yml
 
 permissions:
@@ -58,6 +59,23 @@ jobs:
           subprocess.run(["git", "apply", "--check", "-"], input=patch, check=True)
           subprocess.run(["git", "apply", "-"], input=patch, check=True)
           print("Applied expanded MCP Studio tools.")
+          PY
+
+      - name: Apply MCP animation and publishing tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64
+          import gzip
+          from pathlib import Path
+          import subprocess
+
+          encoded = Path("patches/mcp-publishing-tools.patch.gz.b64").read_text().strip()
+          patch = gzip.decompress(base64.b64decode(encoded))
+          subprocess.run(["git", "apply", "--check", "-"], input=patch, check=True)
+          subprocess.run(["git", "apply", "-"], input=patch, check=True)
+          print("Applied MCP animation and publishing tools.")
           PY
 
       - name: Set up Xcode
