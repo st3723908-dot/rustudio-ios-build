@@ -78,6 +78,60 @@ jobs:
           print("Applied MCP animation and publishing tools.")
           PY
 
+      - name: Fix MCP place-publish conflict error and capture patched MCP sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import shutil
+
+          path = Path("src/mcp/exec.rs")
+          source = path.read_text()
+          pattern = re.compile(
+              r'(rustudio_account::SaveOutcome::Conflict\s*\{\s*opened,\s*server\s*\}\s*=>\s*)'
+              r'Err\(format!\((.*?)\n(\s*)\)\),'
+              re.S,
+          )
+          source, count = pattern.subn(
+              lambda m: m.group(1) + "Err(rustudio_account::Error::new(format!(" + m.group(2) + "\n" + m.group(3) + "))),",
+              source,
+          )
+          if count != 1:
+              raise SystemExit(f"Expected one place-publish conflict arm, patched {count}")
+          path.write_text(source)
+          print("Fixed conflict-arm error conversion.")
+
+          out = Path("/tmp/mcp-patched-source")
+          out.mkdir(parents=True, exist_ok=True)
+          for rel in [
+              "src/mcp/exec.rs",
+              "src/mcp/tools.rs",
+              "src/mcp/settings.rs",
+              "src/mcp/mod.rs",
+              "src/save_to_roblox.rs",
+              "crates/rustudio-account/src/cloud.rs",
+              "crates/rustudio-account/src/api.rs",
+              "crates/rustudio-account/src/lib.rs",
+              "src/asset_manager/api.rs",
+          ]:
+              src = Path(rel)
+              if src.is_file():
+                  dst = out / rel
+                  dst.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copy2(src, dst)
+          PY
+          tar -czf /tmp/mcp-patched-source.tar.gz -C /tmp mcp-patched-source
+
+      - name: Upload patched MCP source snapshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: mcp-patched-source-run${{ github.run_number }}
+          path: /tmp/mcp-patched-source.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
       - name: Set up Xcode
         uses: maxim-lobanov/setup-xcode@v1
         with:
