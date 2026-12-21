@@ -645,6 +645,13 @@ private final class RustudioIosBridge: NSObject {
         lock.unlock()
         configureAudioSession()
         installObservers()
+        // Keep the display awake while Rustudio is the active foreground app.
+        // Restore the system idle timer as soon as iOS interrupts or backgrounds the app.
+        if Thread.isMainThread {
+            updateIdleTimerPolicy()
+        } else {
+            DispatchQueue.main.async { self.updateIdleTimerPolicy() }
+        }
         ensureDocumentsDir()
         scanInbox()
     }
@@ -781,6 +788,14 @@ private final class RustudioIosBridge: NSObject {
         try? session.setActive(true)
     }
 
+    private func updateIdleTimerPolicy() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.updateIdleTimerPolicy() }
+            return
+        }
+        UIApplication.shared.isIdleTimerDisabled = (UIApplication.shared.applicationState == .active)
+    }
+
     private func installObservers() {
         let nc = NotificationCenter.default
 
@@ -853,6 +868,7 @@ private final class RustudioIosBridge: NSObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            self?.updateIdleTimerPolicy()
             self?.configureTextInputTraitsIfNeeded()
             self?.installInputHooksIfNeeded()
             self?.flushPendingLaunchURLIfNeeded()
@@ -892,6 +908,7 @@ private final class RustudioIosBridge: NSObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            self?.updateIdleTimerPolicy()
             self?.releaseAllHardwareKeys()
         }
 
@@ -903,6 +920,7 @@ private final class RustudioIosBridge: NSObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            self?.updateIdleTimerPolicy()
             self?.beginBackgroundKeepAliveTask()
         }
 
