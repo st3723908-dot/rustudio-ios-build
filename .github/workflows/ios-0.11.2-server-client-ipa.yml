@@ -14,6 +14,7 @@ on:
       - patches/toolbox-content-picker-ui.patch
       - patches/mcp-studio-tools.patch.gz.b64
       - patches/mcp-publishing-tools.patch.gz.b64
+      - patches/mcp-next-wave.patch.gz.b64
       - .github/workflows/ios-0.11.2-server-client-ipa.yml
 
 permissions:
@@ -78,62 +79,22 @@ jobs:
           print("Applied MCP animation and publishing tools.")
           PY
 
-      - name: Fix MCP place-publish conflict error and capture patched MCP sources
+      - name: Apply MCP model publishing and QA tools
         shell: bash
         run: |
           set -euo pipefail
           python3 - <<'PY'
+          import base64
+          import gzip
           from pathlib import Path
-          import re
-          import shutil
+          import subprocess
 
-          path = Path("src/mcp/exec.rs")
-          source = path.read_text()
-          marker = "SaveOutcome::Conflict"
-          i = source.find(marker)
-          if i < 0:
-              raise SystemExit("Could not find SaveOutcome conflict arm")
-          j = source.find("Err(format!(", i)
-          if j < 0:
-              raise SystemExit("Could not find conflict Err(format!) expression")
-          source = source[:j] + "Err(rustudio_account::Error::new(format!(" + source[j + len("Err(format!("):]
-          k = source.find(")),", j)
-          if k < 0:
-              raise SystemExit("Could not find conflict arm closing delimiters")
-          source = source[:k] + ")))," + source[k + 3:]
-
-          path.write_text(source)
-          print("Fixed conflict-arm error conversion.")
-
-          out = Path("/tmp/mcp-patched-source")
-          out.mkdir(parents=True, exist_ok=True)
-          for rel in [
-              "src/mcp/exec.rs",
-              "src/mcp/tools.rs",
-              "src/mcp/settings.rs",
-              "src/mcp/mod.rs",
-              "src/save_to_roblox.rs",
-              "crates/rustudio-account/src/cloud.rs",
-              "crates/rustudio-account/src/api.rs",
-              "crates/rustudio-account/src/lib.rs",
-              "src/asset_manager/api.rs",
-          ]:
-              src = Path(rel)
-              if src.is_file():
-                  dst = out / rel
-                  dst.parent.mkdir(parents=True, exist_ok=True)
-                  shutil.copy2(src, dst)
+          encoded = Path("patches/mcp-next-wave.patch.gz.b64").read_text().strip()
+          patch = gzip.decompress(base64.b64decode(encoded))
+          subprocess.run(["git", "apply", "--check", "-"], input=patch, check=True)
+          subprocess.run(["git", "apply", "-"], input=patch, check=True)
+          print("Applied MCP model publishing, plugin asset type, avatar preflight and QA audit tools.")
           PY
-          tar -czf /tmp/mcp-patched-source.tar.gz -C /tmp mcp-patched-source
-
-      - name: Upload patched MCP source snapshot
-        uses: actions/upload-artifact@v4
-        with:
-          name: mcp-patched-source-run${{ github.run_number }}
-          path: /tmp/mcp-patched-source.tar.gz
-          if-no-files-found: error
-          retention-days: 3
-
       - name: Set up Xcode
         uses: maxim-lobanov/setup-xcode@v1
         with:
