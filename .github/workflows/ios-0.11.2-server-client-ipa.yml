@@ -95,6 +95,23 @@ jobs:
           subprocess.run(["git", "apply", "-"], input=patch, check=True)
           print("Applied MCP model publishing, plugin asset type, avatar preflight and QA audit tools.")
           PY
+
+      - name: Normalize accessory mesh counter for stable Rust integer conversion
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("src/mcp/exec.rs")
+          source = path.read_text()
+          old = "+ usize::from(handle.and_then(|hr| doc.dom.get_by_ref(hr)).is_some_and(|h| h.class == \"MeshPart\"));"
+          new = "+ if handle.and_then(|hr| doc.dom.get_by_ref(hr)).is_some_and(|h| h.class == \"MeshPart\") { 1 } else { 0 };"
+          if source.count(old) != 1:
+              raise SystemExit("Expected one accessory MeshPart counter to normalize")
+          path.write_text(source.replace(old, new))
+          print("Normalized the accessory mesh counter.")
+          PY
       - name: Set up Xcode
         uses: maxim-lobanov/setup-xcode@v1
         with:
