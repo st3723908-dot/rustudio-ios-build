@@ -134,17 +134,19 @@ jobs:
 
           tools_path = Path("src/mcp/tools.rs")
           tools = tools_path.read_text()
-          old_tool = '''    tool!("session_info", Read, false, false,
-        "This rustudio window: pid, title, the open place (file, Roblox place, live Team Create session), mode (edit / play / run and the side shown), whether it has unsaved changes, instance count, which MCP tool groups are on, and the other rustudio windows with MCP on (their URLs).",
-        "{}", []),
-'''
-          new_tool = '''    tool!("get_device_status", Read, false, false,
-        "Read-only device and runtime health snapshot. On iOS includes process memory footprint, available memory, heap use/allocation, Metal allocation, and the latest low-memory warning state; also reports the current editor mode, DataModel side, loading state, and instance count. Use before expensive imports or after profiling to diagnose mobile memory pressure.",
-        "{}", []),
-    tool!("session_info", Read, false, false,
-        "This rustudio window: pid, title, the open place (file, Roblox place, live Team Create session), mode (edit / play / run and the side shown), whether it has unsaved changes, instance count, which MCP tool groups are on, and the other rustudio windows with MCP on (their URLs).",
-        "{}", []),
-'''
+          old_tool = "\n".join([
+              '    tool!("session_info", Read, false, false,',
+              '        "This rustudio window: pid, title, the open place (file, Roblox place, live Team Create session), mode (edit / play / run and the side shown), whether it has unsaved changes, instance count, which MCP tool groups are on, and the other rustudio windows with MCP on (their URLs).",',
+              '        "{}", []),',
+          ]) + "\n"
+          new_tool = "\n".join([
+              '    tool!("get_device_status", Read, false, false,',
+              '        "Read-only device and runtime health snapshot. On iOS includes process memory footprint, available memory, heap use/allocation, Metal allocation, and the latest low-memory warning state; also reports the current editor mode, DataModel side, loading state, and instance count. Use before expensive imports or after profiling to diagnose mobile memory pressure.",',
+              '        "{}", []),',
+              '    tool!("session_info", Read, false, false,',
+              '        "This rustudio window: pid, title, the open place (file, Roblox place, live Team Create session), mode (edit / play / run and the side shown), whether it has unsaved changes, instance count, which MCP tool groups are on, and the other rustudio windows with MCP on (their URLs).",',
+              '        "{}", []),',
+          ]) + "\n"
           if tools.count(old_tool) != 1:
               raise SystemExit("Expected one MCP session_info tool definition")
           tools = tools.replace(old_tool, new_tool)
@@ -163,37 +165,37 @@ jobs:
           method_anchor = '    fn mcp_get_tree(&self, a: &J) -> R<ToolResult> {\n'
           if source.count(method_anchor) != 1:
               raise SystemExit("Could not find MCP read methods insertion point")
-          method = '''    fn mcp_device_status(&self) -> ToolResult {
-        let mut status = json!({
-            "platform": if cfg!(target_os = "ios") { "ios" } else if cfg!(target_os = "android") { "android" } else { "desktop" },
-            "mode": self.mcp_mode(),
-            "datamodel": self.mcp_datamodel(),
-            "loading": self.place_loading(),
-            "instances": self.game.doc.dom.descendants().count(),
-            "resource_metrics_supported": cfg!(target_os = "ios"),
-        });
-        #[cfg(target_os = "ios")]
-        {
-            let (footprint_mb, available_mb) = rustudio_core::ios_ffi::memory_stats_mb();
-            let (heap_used_mb, heap_allocated_mb, metal_allocated_mb) = rustudio_core::ios_ffi::memory_breakdown_mb();
-            status["low_memory_warning"] = json!(rustudio_core::ios_ffi::low_memory());
-            status["memory"] = json!({
-                "process_footprint_mb": footprint_mb,
-                "available_mb": available_mb,
-                "heap_used_mb": heap_used_mb,
-                "heap_allocated_mb": heap_allocated_mb,
-                "metal_allocated_mb": metal_allocated_mb,
-            });
-        }
-        ToolResult::json(&status)
-    }
-
-'''
+          method = "\n".join([
+              '    fn mcp_device_status(&self) -> ToolResult {',
+              '        let mut status = json!({',
+              '            "platform": if cfg!(target_os = "ios") { "ios" } else if cfg!(target_os = "android") { "android" } else { "desktop" },',
+              '            "mode": self.mcp_mode(),',
+              '            "datamodel": self.mcp_datamodel(),',
+              '            "loading": self.place_loading(),',
+              '            "instances": self.game.doc.dom.descendants().count(),',
+              '            "resource_metrics_supported": cfg!(target_os = "ios"),',
+              '        });',
+              '        #[cfg(target_os = "ios")]',
+              '        {',
+              '            let (footprint_mb, available_mb) = rustudio_core::ios_ffi::memory_stats_mb();',
+              '            let (heap_used_mb, heap_allocated_mb, metal_allocated_mb) = rustudio_core::ios_ffi::memory_breakdown_mb();',
+              '            status["low_memory_warning"] = json!(rustudio_core::ios_ffi::low_memory());',
+              '            status["memory"] = json!({',
+              '                "process_footprint_mb": footprint_mb,',
+              '                "available_mb": available_mb,',
+              '                "heap_used_mb": heap_used_mb,',
+              '                "heap_allocated_mb": heap_allocated_mb,',
+              '                "metal_allocated_mb": metal_allocated_mb,',
+              '            });',
+              '        }',
+              '        ToolResult::json(&status)',
+              '    }',
+              '',
+          ]) + "\n"
           source = source.replace(method_anchor, method + method_anchor)
           exec_path.write_text(source)
           print("Added read-only iOS device health MCP tool.")
           PY
-
       - name: Set up Xcode
         uses: maxim-lobanov/setup-xcode@v1
         with:
