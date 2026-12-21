@@ -111,6 +111,17 @@ jobs:
               raise SystemExit("Expected one accessory MeshPart counter to normalize")
           path.write_text(source.replace(old, new))
           print("Normalized the accessory mesh counter.")
+
+          tools_path = Path("src/mcp/tools.rs")
+          tools_source = tools_path.read_text()
+          native_only_anchor = '                | "upload_assets"\n'
+          if tools_source.count(native_only_anchor) != 1:
+              raise SystemExit("Could not locate native-only MCP tool filter")
+          tools_path.write_text(tools_source.replace(
+              native_only_anchor,
+              native_only_anchor + '                | "publish_selection"\n',
+          ))
+          print("Marked publish_selection as native-only.")
           PY
       - name: Set up Xcode
         uses: maxim-lobanov/setup-xcode@v1
