@@ -7,10 +7,12 @@ on:
     paths:
       - src/mobile_ui.rs
       - src/toolbox/**
+      - src/mcp/**
       - patches/toolbox-content-picker.patch
       - patches/toolbox-content-picker-insert.patch
       - patches/toolbox-content-picker-mod.patch
       - patches/toolbox-content-picker-ui.patch
+      - patches/mcp-studio-tools.patch.gz.b64
       - .github/workflows/ios-0.11.2-server-client-ipa.yml
 
 permissions:
@@ -40,6 +42,23 @@ jobs:
           git apply patches/toolbox-content-picker-insert.patch
           git apply patches/toolbox-content-picker-mod.patch
           git apply patches/toolbox-content-picker-ui.patch
+
+      - name: Apply expanded MCP Studio tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64
+          import gzip
+          from pathlib import Path
+          import subprocess
+
+          encoded = Path("patches/mcp-studio-tools.patch.gz.b64").read_text().strip()
+          patch = gzip.decompress(base64.b64decode(encoded))
+          subprocess.run(["git", "apply", "--check", "-"], input=patch, check=True)
+          subprocess.run(["git", "apply", "-"], input=patch, check=True)
+          print("Applied expanded MCP Studio tools.")
+          PY
 
       - name: Set up Xcode
         uses: maxim-lobanov/setup-xcode@v1
