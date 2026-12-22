@@ -1,0 +1,214 @@
+name: Rustudio 0.11.4 Server & Clients + Keep Awake IPA
+
+on:
+  push:
+    branches:
+      - build/rustudio-0.11.4-server-client-keepawake
+    paths:
+      - .github/workflows/ios-0.11.4-server-client-keepawake.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rustudio-0.11.4-server-client-keepawake
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  ios-ipa:
+    name: Build Rustudio 0.11.4 iPhone/iPad IPA
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Check out exact Rustudio 0.11.4 source
+        uses: actions/checkout@v5
+        with:
+          repository: rustudio-org/rustudio
+          ref: db1f50fe04122b291e009fc3f898bcf535b52cac
+          path: source
+
+      - name: Verify Server & Clients support and patch iOS keep-awake lifecycle
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd source
+          python3 - <<'PY'
+          from pathlib import Path
+
+          # Confirm the uploaded 0.11.4 source revision and built-in multi-client UI.
+          cargo = Path("Cargo.toml").read_text()
+          if 'version = "0.11.4"' not in cargo:
+              raise SystemExit("Expected Rustudio version 0.11.4")
+          ui = Path("src/studio_ui.rs").read_text()
+          ribbon = Path("src/studio_ribbon.rs").read_text()
+          hooks = Path("src/studio_hooks.rs").read_text()
+          if "RunType::ServerClients" not in ribbon or "Server & Clients" not in ribbon:
+              raise SystemExit("Server & Clients run-mode UI is missing")
+          if "0..=8" not in ui or "PlayClientOpenMode::os_window_supported" not in ui:
+              raise SystemExit("Server & Clients player-count or platform mode support is missing")
+          if "start_play_multi_threaded_async" not in hooks:
+              raise SystemExit("Server & Clients play startup path is missing")
+          print("Verified Server & Clients mode (0-8 clients) and iOS docked-client fallback.")
+
+          path = Path("tools/ios/Sources/IosBridge.swift")
+          source = path.read_text()
+          if "UIApplication.shared.isIdleTimerDisabled" in source or "updateIdleTimerPolicy" in source:
+              raise SystemExit("Keep-awake policy already exists; refusing to patch twice")
+
+          # Keep UIKit access on the main thread and only disable auto-lock while active.
+          helper_anchor = "    private func installObservers() {\n"
+          helper = "\n".join([
+              "    private func updateIdleTimerPolicy() {",
+              "        guard Thread.isMainThread else {",
+              "            DispatchQueue.main.async { [weak self] in",
+              "                self?.updateIdleTimerPolicy()",
+              "            }",
+              "            return",
+              "        }",
+              "        UIApplication.shared.isIdleTimerDisabled =",
+              "            UIApplication.shared.applicationState == .active",
+              "    }",
+              "",
+          ]) + "\n"
+          if source.count(helper_anchor) != 1:
+              raise SystemExit("Could not locate iOS observer insertion point")
+          source = source.replace(helper_anchor, helper + helper_anchor)
+
+          # Initial UIKit policy refresh is deferred until UIApplicationMain has started.
+          launch_anchor = "            self.installAppDelegateOpenURLHookIfNeeded()\n"
+          if source.count(launch_anchor) != 1:
+              raise SystemExit("Could not locate deferred iOS startup block")
+          source = source.replace(
+              launch_anchor,
+              launch_anchor + "            self.updateIdleTimerPolicy()\n",
+          )
+
+          resign_old = "\n".join([
+              "        ) { [weak self] _ in",
+              "            self?.setPointerCapture(false)",
+              "            self?.releaseAllHardwareKeys()",
+              "        }",
+          ])
+          resign_new = "\n".join([
+              "        ) { [weak self] _ in",
+              "            self?.updateIdleTimerPolicy()",
+              "            self?.setPointerCapture(false)",
+              "            self?.releaseAllHardwareKeys()",
+              "        }",
+          ])
+          if source.count(resign_old) != 1:
+              raise SystemExit("Could not locate willResignActive observer")
+          source = source.replace(resign_old, resign_new)
+
+          background_old = "\n".join([
+              "        ) { [weak self] _ in",
+              "            self?.beginBackgroundKeepAliveTask()",
+              "        }",
+          ])
+          background_new = "\n".join([
+              "        ) { [weak self] _ in",
+              "            self?.updateIdleTimerPolicy()",
+              "            self?.beginBackgroundKeepAliveTask()",
+              "        }",
+          ])
+          if source.count(background_old) != 1:
+              raise SystemExit("Could not locate didEnterBackground observer")
+          source = source.replace(background_old, background_new)
+
+          active_anchor = "    func onSceneDidBecomeActive() {\n"
+          if source.count(active_anchor) != 1:
+              raise SystemExit("Could not locate scene-active callback")
+          source = source.replace(
+              active_anchor,
+              active_anchor + "        updateIdleTimerPolicy()\n",
+          )
+
+          if source.count("UIApplication.shared.isIdleTimerDisabled") != 1:
+              raise SystemExit("Keep-awake policy insertion was incomplete")
+          path.write_text(source)
+          print("Added foreground-only iOS keep-awake policy.")
+          PY
+
+      - name: Set up Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '26.2'
+
+      - name: Set up Rust for ARM64 iOS
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: source -> target
+
+      - name: Install XcodeGen
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="2.49.1"
+          ZIP="$RUNNER_TEMP/xcodegen.zip"
+          DIR="$RUNNER_TEMP/xcodegen"
+          curl --fail --location --retry 3 --retry-delay 2 \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/${VERSION}/xcodegen.zip" \
+            --output "$ZIP"
+          mkdir -p "$DIR"
+          unzip -q "$ZIP" -d "$DIR"
+          XCODEGEN="$(find "$DIR" -type f -name xcodegen -perm -111 -print -quit)"
+          test -n "$XCODEGEN"
+          echo "$(dirname "$XCODEGEN")" >> "$GITHUB_PATH"
+          "$XCODEGEN" --version
+
+      - name: Validate source and Swift bridge
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd source
+          sh -n tools/ios/bundle.sh
+          swiftc -frontend -parse tools/ios/Sources/IosBridge.swift
+          grep -q 'UIApplication.shared.isIdleTimerDisabled' tools/ios/Sources/IosBridge.swift
+          grep -q 'RunType::ServerClients' src/studio_ribbon.rs
+          echo "Swift parsing and Server & Clients checks passed."
+
+      - name: Build unsigned, re-signable iOS IPA
+        working-directory: source
+        env:
+          IOS_BUILD_NUMBER: ${{ github.run_number }}
+          IOS_BUNDLE_ID: io.github.rippelz.rustudio
+        run: |
+          chmod +x tools/ios/bundle.sh
+          sh tools/ios/bundle.sh
+
+      - name: Verify IPA contents and metadata
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          IPA="target/ios/rustudio-0.11.4-ios.ipa"
+          test -f "$IPA"
+          unzip -t "$IPA"
+          unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/Rustudio'
+          unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/api-dump.json'
+          TMP_PLIST="$(mktemp)"
+          unzip -p "$IPA" Payload/Rustudio.app/Info.plist > "$TMP_PLIST"
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$TMP_PLIST")"
+          BUILD="$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$TMP_PLIST")"
+          BUNDLE="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$TMP_PLIST")"
+          rm -f "$TMP_PLIST"
+          test "$VERSION" = "0.11.4"
+          test "$BUILD" = "${{ github.run_number }}"
+          test "$BUNDLE" = "io.github.rippelz.rustudio"
+          echo "Verified Rustudio $VERSION build $BUILD ($BUNDLE): $IPA"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-0.11.4-server-client-keep-awake-ipa-build${{ github.run_number }}
+          path: source/target/ios/rustudio-0.11.4-ios.ipa
+          if-no-files-found: error
+          retention-days: 14
