@@ -47,7 +47,7 @@ jobs:
           hooks = Path("src/studio_hooks.rs").read_text()
           if "RunType::ServerClients" not in ribbon or "Server & Clients" not in ribbon:
               raise SystemExit("Server & Clients run-mode UI is missing")
-          if "0..=8" not in ui or "PlayClientOpenMode::os_window_supported" not in ui:
+          if "0..=8" not in ui or 'target_os = "ios"' not in ui or "PlayClientOpenMode::Docked" not in ui:
               raise SystemExit("Server & Clients player-count or platform mode support is missing")
           if "start_play_multi_threaded_async" not in hooks:
               raise SystemExit("Server & Clients play startup path is missing")
