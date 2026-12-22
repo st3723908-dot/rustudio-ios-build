@@ -20,7 +20,7 @@ env:
 jobs:
   ios-ipa:
     name: Build Rustudio 0.11.4 iPhone/iPad IPA
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 90
     steps:
       - name: Check out exact Rustudio 0.11.4 source
