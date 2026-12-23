@@ -346,7 +346,7 @@ jobs:
           browser_method = textwrap.dedent("""\
               fn mobile_browser_body(&mut self, ui: &mut egui::Ui) {
                   let canvas_rect = ui.ctx().screen_rect();
-                  ui.horizontal(|ui| 
+                  ui.horizontal(|ui| {
                       ui.spacing_mut().item_spacing.x = 4.0;
                       if ui.add_sized([26.0, 27.0], egui::Button::new("‹")).clicked() {
                           #[cfg(target_os = "ios")]
