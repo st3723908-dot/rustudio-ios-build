@@ -361,38 +361,26 @@ jobs:
               "        let wide_expanded = wide_bottom && self.mobile_ui.wide_drawer_fullscreen;",
               "        let wide_expanded = wide_bottom && self.mobile_ui.wide_drawer_fullscreen;\n        let browser_expanded = drawer == MobileDrawer::Browser && self.mobile_ui.wide_drawer_fullscreen;",
               "browser expanded layout state")
-          mobile = replace_once(mobile, """            } else if scripts_expanded || wide_expanded {
-                safe_top
-            } else {
-                let frac = if wide_bottom { 0.48 } else { 0.44 };
-                let h = (screen.height() * frac).clamp(160.0, 440.0);
-                (bottom - h).max(safe_top)
-            };""", """            } else if scripts_expanded || wide_expanded || browser_expanded {
-                safe_top
-            } else {
-                let frac = if drawer == MobileDrawer::Browser { 0.72 } else if wide_bottom { 0.48 } else { 0.44 };
-                let h = if drawer == MobileDrawer::Browser {
-                    (screen.height() * frac).clamp(300.0, 720.0)
-                } else {
-                    (screen.height() * frac).clamp(160.0, 440.0)
-                };
-                (bottom - h).max(safe_top)
-            };""", "larger browser portrait height")
-          mobile = replace_once(mobile, """            let w = if scripts_expanded {
-                avail_w
-            } else {
-                self.mobile_ui.landscape_drawer_width(screen.width()).min(avail_w)
-            };""", """            let browser_dock_clear_width = self.mobile_ui.widget_rects
-                .get("drawers")
-                .map(|r| (screen.max.x - insets[2].max(4.0) - r.max.x - 10.0).max(260.0))
-                .unwrap_or((screen.width() * 0.52).clamp(340.0, 620.0));
-            let w = if scripts_expanded || browser_expanded {
-                avail_w
-            } else if drawer == MobileDrawer::Browser {
-                browser_dock_clear_width.min(avail_w)
-            } else {
-                self.mobile_ui.landscape_drawer_width(screen.width()).min(avail_w)
-            };""", "larger browser landscape width")
+          mobile = replace_once(mobile,
+              "            } else if scripts_expanded || wide_expanded {",
+              "            } else if scripts_expanded || wide_expanded || browser_expanded {",
+              "larger browser portrait height")
+          mobile = replace_once(mobile,
+              "                let frac = if wide_bottom { 0.48 } else { 0.44 };",
+              "                let frac = if drawer == MobileDrawer::Browser { 0.72 } else if wide_bottom { 0.48 } else { 0.44 };",
+              "browser portrait height ratio")
+          mobile = replace_once(mobile,
+              "                let h = (screen.height() * frac).clamp(160.0, 440.0);",
+              "                let h = if drawer == MobileDrawer::Browser { (screen.height() * frac).clamp(300.0, 720.0) } else { (screen.height() * frac).clamp(160.0, 440.0) };",
+              "browser portrait height limits")
+          mobile = replace_once(mobile,
+              "            let w = if scripts_expanded {",
+              "            let w = if scripts_expanded || browser_expanded {",
+              "larger browser landscape width")
+          mobile = replace_once(mobile,
+              "        let is_fullscreen_sheet = scripts_expanded || wide_expanded;",
+              "        let is_fullscreen_sheet = scripts_expanded || wide_expanded || browser_expanded;",
+              "browser expanded surface")
           mobile = replace_once(mobile,
               "        let is_fullscreen_sheet = scripts_expanded || wide_expanded;",
               "        let is_fullscreen_sheet = scripts_expanded || wide_expanded || browser_expanded;",
