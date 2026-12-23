@@ -370,7 +370,11 @@ jobs:
                           #[cfg(target_os = "ios")]
                           rustudio_core::ios_ffi::browser_go_forward();
                       }
-                      let address_width = (ui.available_width() - 136.0).max(76.0);
+                      if ui.add_sized([28.0, 27.0], egui::Button::new("⌂")).clicked() {
+                          #[cfg(target_os = "ios")]
+                          rustudio_core::ios_ffi::browser_home();
+                      }
+                      let address_width = (ui.available_width() - 210.0).max(64.0);
                       let address = ui.add_sized(
                           [address_width, 27.0],
                           egui::TextEdit::singleline(&mut self.mobile_ui.browser_address)
@@ -385,6 +389,10 @@ jobs:
                               #[cfg(target_os = "ios")]
                               rustudio_core::ios_ffi::browser_load_url(&target);
                           }
+                      }
+                      if ui.add_sized([26.0, 27.0], egui::Button::new("■")).clicked() {
+                          #[cfg(target_os = "ios")]
+                          rustudio_core::ios_ffi::browser_stop();
                       }
                       if ui.add_sized([28.0, 27.0], egui::Button::new("↻")).clicked() {
                           #[cfg(target_os = "ios")]
@@ -431,6 +439,8 @@ jobs:
               "    fn rustudio_ios_browser_go_back();",
               "    fn rustudio_ios_browser_go_forward();",
               "    fn rustudio_ios_browser_reload();",
+              "    fn rustudio_ios_browser_home();",
+              "    fn rustudio_ios_browser_stop();",
           ), "browser FFI declarations")
           wrappers = textwrap.dedent("""\
               pub fn browser_set_frame(
@@ -465,6 +475,14 @@ jobs:
                   unsafe { rustudio_ios_browser_reload() };
               }
 
+              pub fn browser_home() {
+                  unsafe { rustudio_ios_browser_home() };
+              }
+
+              pub fn browser_stop() {
+                  unsafe { rustudio_ios_browser_stop() };
+              }
+
           """).rstrip()
           ffi = replace_once(ffi, "pub fn low_memory() -> bool {", wrappers + "\n\npub fn low_memory() -> bool {", "browser FFI wrappers")
           ffi_path.write_text(ffi)
@@ -479,6 +497,8 @@ jobs:
           browser_class = textwrap.dedent("""\
               private final class RustudioIosBrowserOverlay: UIView {
                   let webView: WKWebView
+                  private let progressView = UIProgressView(progressViewStyle: .bar)
+                  private var progressObservation: NSKeyValueObservation?
                   private var didLoadInitialPage = false
 
                   func loadInitialPageIfNeeded() {
@@ -498,7 +518,8 @@ jobs:
                       layer.borderColor = UIColor(white: 0.42, alpha: 0.7).cgColor
                       webView.translatesAutoresizingMaskIntoConstraints = false
                       webView.backgroundColor = backgroundColor
-                      webView.isOpaque = false
+                      webView.scrollView.backgroundColor = backgroundColor
+                      webView.isOpaque = true
                       webView.scrollView.contentInsetAdjustmentBehavior = .never
                       webView.allowsBackForwardNavigationGestures = true
                       addSubview(webView)
@@ -508,6 +529,25 @@ jobs:
                           webView.topAnchor.constraint(equalTo: topAnchor),
                           webView.bottomAnchor.constraint(equalTo: bottomAnchor),
                       ])
+                      progressView.translatesAutoresizingMaskIntoConstraints = false
+                      progressView.progressTintColor = UIColor(red: 0.0, green: 0.85, blue: 0.95, alpha: 1)
+                      progressView.trackTintColor = .clear
+                      progressView.isHidden = true
+                      addSubview(progressView)
+                      NSLayoutConstraint.activate([
+                          progressView.leadingAnchor.constraint(equalTo: leadingAnchor),
+                          progressView.trailingAnchor.constraint(equalTo: trailingAnchor),
+                          progressView.topAnchor.constraint(equalTo: topAnchor),
+                          progressView.heightAnchor.constraint(equalToConstant: 2),
+                      ])
+                      progressObservation = webView.observe(\.estimatedProgress, options: [.initial, .new]) { [weak self] webView, _ in
+                          DispatchQueue.main.async {
+                              guard let self else { return }
+                              let progress = Float(webView.estimatedProgress)
+                              self.progressView.setProgress(progress, animated: true)
+                              self.progressView.isHidden = progress <= 0 || progress >= 1
+                          }
+                      }
                   }
 
                   required init?(coder: NSCoder) {
@@ -526,6 +566,10 @@ jobs:
               swift,
               "    private var textInputView: RustudioIosTextInputView?",
               "    private var browserOverlay: RustudioIosBrowserOverlay?",
+              "    private let browserFrameLock = NSLock()",
+              "    private var browserFrameUpdatePending = false",
+              "    private var browserFrameGeneration: UInt64 = 0",
+              "    private var pendingBrowserFrame: (x: Float, y: Float, width: Float, height: Float, canvasX: Float, canvasY: Float, canvasWidth: Float, canvasHeight: Float, generation: UInt64)?",
               "browser overlay retention",
           )
           native_methods = textwrap.dedent("""\
@@ -540,38 +584,21 @@ jobs:
                   x: Float, y: Float, width: Float, height: Float,
                   canvasX: Float, canvasY: Float, canvasWidth: Float, canvasHeight: Float
               ) {
-                  let apply: () -> Void = { [weak self] in
-                      guard let self,
-                            let window = self.activeWindow(),
-                            let root = window.rootViewController?.view
-                      else { return }
-                      // Map the egui canvas rectangle into the Winit content view.
-                      // This handles UIKit window/root-view size and origin changes
-                      // (iPad, split view and orientation transitions).
-                      guard canvasWidth > 0.5, canvasHeight > 0.5 else { return }
-                      let scaleX = root.bounds.width / CGFloat(canvasWidth)
-                      let scaleY = root.bounds.height / CGFloat(canvasHeight)
-                      let requestedFrame = CGRect(
-                          x: CGFloat(x - canvasX) * scaleX,
-                          y: CGFloat(y - canvasY) * scaleY,
-                          width: CGFloat(width) * scaleX,
-                          height: CGFloat(height) * scaleY
-                      ).integral
-                      let browser = self.ensureBrowserOverlay()
-                      if browser.superview !== root {
-                          browser.removeFromSuperview()
-                          root.addSubview(browser)
-                          root.bringSubviewToFront(browser)
-                      }
-                      let clippedFrame = requestedFrame.intersection(root.bounds)
-                      if browser.frame != clippedFrame {
-                          browser.frame = clippedFrame
-                      }
-                      browser.isHidden = clippedFrame.width < 48 || clippedFrame.height < 48
-                      if !browser.isHidden {
-                          browser.loadInitialPageIfNeeded()
-                      }
+                  browserFrameLock.lock()
+                  pendingBrowserFrame = (
+                      x: x, y: y, width: width, height: height,
+                      canvasX: canvasX, canvasY: canvasY,
+                      canvasWidth: canvasWidth, canvasHeight: canvasHeight,
+                      generation: browserFrameGeneration
+                  )
+                  let shouldSchedule = !browserFrameUpdatePending
+                  if shouldSchedule {
+                      browserFrameUpdatePending = true
                   }
+                  browserFrameLock.unlock()
+
+                  guard shouldSchedule else { return }
+                  let apply: () -> Void = { [weak self] in self?.applyPendingBrowserFrame() }
                   if Thread.isMainThread {
                       apply()
                   } else {
@@ -579,7 +606,49 @@ jobs:
                   }
               }
 
+              private func applyPendingBrowserFrame() {
+                  browserFrameLock.lock()
+                  let pending = pendingBrowserFrame
+                  pendingBrowserFrame = nil
+                  browserFrameUpdatePending = false
+                  let currentGeneration = browserFrameGeneration
+                  browserFrameLock.unlock()
+
+                  guard let frame = pending, frame.generation == currentGeneration,
+                        let window = activeWindow(),
+                        let root = window.rootViewController?.view
+                  else { return }
+                  guard frame.canvasWidth > 0.5, frame.canvasHeight > 0.5 else { return }
+                  let scaleX = root.bounds.width / CGFloat(frame.canvasWidth)
+                  let scaleY = root.bounds.height / CGFloat(frame.canvasHeight)
+                  let requestedFrame = CGRect(
+                      x: CGFloat(frame.x - frame.canvasX) * scaleX,
+                      y: CGFloat(frame.y - frame.canvasY) * scaleY,
+                      width: CGFloat(frame.width) * scaleX,
+                      height: CGFloat(frame.height) * scaleY
+                  ).integral
+                  let browser = ensureBrowserOverlay()
+                  if browser.superview !== root {
+                      browser.removeFromSuperview()
+                      root.addSubview(browser)
+                      root.bringSubviewToFront(browser)
+                  }
+                  let clippedFrame = requestedFrame.intersection(root.bounds)
+                  if browser.frame != clippedFrame {
+                      browser.frame = clippedFrame
+                  }
+                  browser.isHidden = clippedFrame.width < 48 || clippedFrame.height < 48
+                  if !browser.isHidden {
+                      browser.loadInitialPageIfNeeded()
+                  }
+              }
+
               func hideBrowser() {
+                  browserFrameLock.lock()
+                  browserFrameGeneration &+= 1
+                  pendingBrowserFrame = nil
+                  browserFrameLock.unlock()
+
                   let apply: () -> Void = { [weak self] in
                       guard let self, let browser = self.browserOverlay else { return }
                       browser.isHidden = true
@@ -592,6 +661,17 @@ jobs:
                   } else {
                       DispatchQueue.main.async(execute: apply)
                   }
+              }
+
+              func browserHome() {
+                  browserLoadURL("https://www.google.com")
+              }
+
+              func browserStop() {
+                  let apply: () -> Void = { [weak self] in
+                      self?.browserOverlay?.webView.stopLoading()
+                  }
+                  if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
               }
 
               func browserLoadURL(_ rawValue: String) {
@@ -727,6 +807,16 @@ jobs:
                   RustudioIosBridge.shared.browserReload()
               }
 
+              @_cdecl("rustudio_ios_browser_home")
+              public func rustudio_ios_browser_home() {
+                  RustudioIosBridge.shared.browserHome()
+              }
+
+              @_cdecl("rustudio_ios_browser_stop")
+              public func rustudio_ios_browser_stop() {
+                  RustudioIosBridge.shared.browserStop()
+              }
+
           """).rstrip()
           swift = replace_once(
               swift,
@@ -751,6 +841,11 @@ jobs:
           grep -q 'root.addSubview(browser)' tools/ios/Sources/IosBridge.swift
           grep -q 'browser.removeFromSuperview()' tools/ios/Sources/IosBridge.swift
           grep -q 'browser.webView.stopLoading()' tools/ios/Sources/IosBridge.swift
+          grep -q 'browserFrameUpdatePending' tools/ios/Sources/IosBridge.swift
+          grep -q 'applyPendingBrowserFrame' tools/ios/Sources/IosBridge.swift
+          grep -q 'progressObservation' tools/ios/Sources/IosBridge.swift
+          grep -q 'browser_home();' src/mobile_ui.rs
+          grep -q 'browser_stop();' src/mobile_ui.rs
           ! grep -q 'browser.webView.layoutIfNeeded()' tools/ios/Sources/IosBridge.swift
           grep -q 'browser_hide();' src/mobile_ui.rs
           grep -q 'canvasWidth > 0.5' tools/ios/Sources/IosBridge.swift
