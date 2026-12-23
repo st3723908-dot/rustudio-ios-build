@@ -643,8 +643,8 @@ jobs:
           set -euo pipefail
           cd source
           grep -q 'MobileDrawer::Browser' src/mobile_ui.rs
-          grep -q 'MobileDrawer::Browser => "Tab"' src/mobile_ui.rs
-          grep -q 'MobileDrawer::Browser => "Google"' src/mobile_ui.rs
+          grep -q 'Self::Browser => "Tab"' src/mobile_ui.rs
+          grep -q 'Self::Browser => "Google"' src/mobile_ui.rs
           grep -q '| MobileAction::DrawerBrowser' src/mobile_ui.rs
           grep -q 'WKWebView' tools/ios/Sources/IosBridge.swift
           grep -q 'UIApplication.shared.isIdleTimerDisabled' tools/ios/Sources/IosBridge.swift
