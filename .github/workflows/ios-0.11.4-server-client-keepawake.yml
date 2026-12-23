@@ -355,7 +355,7 @@ jobs:
                           #[cfg(target_os = "ios")]
                           rustudio_core::ios_ffi::browser_go_forward();
                       }
-                      let address_width = (ui.available_width() - 46.0).max(76.0);
+                      let address_width = (ui.available_width() - 136.0).max(76.0);
                       let address = ui.add_sized(
                           [address_width, 27.0],
                           egui::TextEdit::singleline(&mut self.mobile_ui.browser_address)
@@ -453,6 +453,14 @@ jobs:
           browser_class = textwrap.dedent("""\
               private final class RustudioIosBrowserOverlay: UIView {
                   let webView: WKWebView
+                  private var didLoadInitialPage = false
+
+                  func loadInitialPageIfNeeded() {
+                      guard !didLoadInitialPage else { return }
+                      didLoadInitialPage = true
+                      guard let url = URL(string: "https://www.google.com") else { return }
+                      webView.load(URLRequest(url: url))
+                  }
 
                   override init(frame: CGRect) {
                       webView = WKWebView(frame: .zero)
@@ -474,9 +482,6 @@ jobs:
                           webView.topAnchor.constraint(equalTo: topAnchor),
                           webView.bottomAnchor.constraint(equalTo: bottomAnchor),
                       ])
-                      if let url = URL(string: "https://www.google.com") {
-                          webView.load(URLRequest(url: url))
-                      }
                   }
 
                   required init?(coder: NSCoder) {
@@ -507,19 +512,31 @@ jobs:
 
               func setBrowserFrame(x: Float, y: Float, width: Float, height: Float) {
                   let apply: () -> Void = { [weak self] in
-                      guard let self, let root = self.activeWindow()?.rootViewController?.view else { return }
+                      // egui mobile drawer coordinates are in the Winit UIWindow
+                      // coordinate space. Attach the WebKit surface to that same
+                      // window instead of the root controller view, which can be
+                      // inset or transformed on iPad and creates a visible offset.
+                      guard let self, let window = self.activeWindow() else { return }
                       let browser = self.ensureBrowserOverlay()
-                      if browser.superview !== root {
+                      if browser.superview !== window {
                           browser.removeFromSuperview()
-                          root.addSubview(browser)
+                          window.addSubview(browser)
                       }
-                      browser.frame = CGRect(
+                      let requestedFrame = CGRect(
                           x: CGFloat(x),
                           y: CGFloat(y),
                           width: CGFloat(width),
                           height: CGFloat(height)
-                      ).intersection(root.bounds)
+                      ).integral
+                      browser.frame = requestedFrame.intersection(window.bounds)
                       browser.isHidden = browser.frame.width < 48 || browser.frame.height < 48
+                      if !browser.isHidden {
+                          browser.loadInitialPageIfNeeded()
+                          browser.setNeedsLayout()
+                          browser.layoutIfNeeded()
+                          browser.webView.setNeedsLayout()
+                          browser.webView.layoutIfNeeded()
+                      }
                   }
                   if Thread.isMainThread {
                       apply()
@@ -647,6 +664,8 @@ jobs:
           grep -q 'Self::Browser => "Google"' src/mobile_ui.rs
           grep -q '| MobileAction::DrawerBrowser' src/mobile_ui.rs
           grep -q 'WKWebView' tools/ios/Sources/IosBridge.swift
+          grep -q 'window.addSubview(browser)' tools/ios/Sources/IosBridge.swift
+          grep -q 'loadInitialPageIfNeeded' tools/ios/Sources/IosBridge.swift
           grep -q 'UIApplication.shared.isIdleTimerDisabled' tools/ios/Sources/IosBridge.swift
           grep -q 'RunType::ServerClients' src/studio_ribbon.rs
           swiftc -frontend -parse tools/ios/Sources/IosBridge.swift
