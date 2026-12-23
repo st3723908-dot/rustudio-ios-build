@@ -345,7 +345,8 @@ jobs:
 
           browser_method = textwrap.dedent("""\
               fn mobile_browser_body(&mut self, ui: &mut egui::Ui) {
-                  ui.horizontal(|ui| {
+                  let canvas_rect = ui.ctx().screen_rect();
+                  ui.horizontal(|ui| 
                       ui.spacing_mut().item_spacing.x = 4.0;
                       if ui.add_sized([26.0, 27.0], egui::Button::new("‹")).clicked() {
                           #[cfg(target_os = "ios")]
@@ -384,6 +385,10 @@ jobs:
                       browser_rect.min.y,
                       browser_rect.width(),
                       browser_rect.height(),
+                      canvas_rect.min.x,
+                      canvas_rect.min.y,
+                      canvas_rect.width(),
+                      canvas_rect.height(),
                   );
                   #[cfg(not(target_os = "ios"))]
                   ui.centered_and_justified(|ui| {
@@ -406,7 +411,7 @@ jobs:
           ffi_path = Path("crates/rustudio-core/src/ios_ffi.rs")
           ffi = ffi_path.read_text()
           ffi = insert_after_line(ffi, "    fn rustudio_ios_open_url(url: *const c_char);", lines(
-              "    fn rustudio_ios_browser_set_frame(x: f32, y: f32, width: f32, height: f32);",
+              "    fn rustudio_ios_browser_set_frame(x: f32, y: f32, width: f32, height: f32, canvas_x: f32, canvas_y: f32, canvas_width: f32, canvas_height: f32);",
               "    fn rustudio_ios_browser_hide();",
               "    fn rustudio_ios_browser_load_url(url: *const c_char);",
               "    fn rustudio_ios_browser_go_back();",
@@ -414,8 +419,15 @@ jobs:
               "    fn rustudio_ios_browser_reload();",
           ), "browser FFI declarations")
           wrappers = textwrap.dedent("""\
-              pub fn browser_set_frame(x: f32, y: f32, width: f32, height: f32) {
-                  unsafe { rustudio_ios_browser_set_frame(x, y, width, height) };
+              pub fn browser_set_frame(
+                  x: f32, y: f32, width: f32, height: f32,
+                  canvas_x: f32, canvas_y: f32, canvas_width: f32, canvas_height: f32,
+              ) {
+                  unsafe {
+                      rustudio_ios_browser_set_frame(
+                          x, y, width, height, canvas_x, canvas_y, canvas_width, canvas_height,
+                      )
+                  };
               }
 
               pub fn browser_hide() {
@@ -510,27 +522,36 @@ jobs:
                   return browser
               }
 
-              func setBrowserFrame(x: Float, y: Float, width: Float, height: Float) {
+              func setBrowserFrame(
+                  x: Float, y: Float, width: Float, height: Float,
+                  canvasX: Float, canvasY: Float, canvasWidth: Float, canvasHeight: Float
+              ) {
                   let apply: () -> Void = { [weak self] in
-                      // egui mobile drawer coordinates are in the Winit UIWindow
-                      // coordinate space. Attach the WebKit surface to that same
-                      // window instead of the root controller view, which can be
-                      // inset or transformed on iPad and creates a visible offset.
-                      guard let self, let window = self.activeWindow() else { return }
-                      let browser = self.ensureBrowserOverlay()
-                      if browser.superview !== window {
-                          browser.removeFromSuperview()
-                          window.addSubview(browser)
-                      }
+                      guard let self,
+                            let window = self.activeWindow(),
+                            let root = window.rootViewController?.view
+                      else { return }
+                      // Map the egui canvas rectangle into the Winit content view.
+                      // This handles UIKit window/root-view size and origin changes
+                      // (iPad, split view and orientation transitions).
+                      guard canvasWidth > 0.5, canvasHeight > 0.5 else { return }
+                      let scaleX = root.bounds.width / CGFloat(canvasWidth)
+                      let scaleY = root.bounds.height / CGFloat(canvasHeight)
                       let requestedFrame = CGRect(
-                          x: CGFloat(x),
-                          y: CGFloat(y),
-                          width: CGFloat(width),
-                          height: CGFloat(height)
+                          x: CGFloat(x - canvasX) * scaleX,
+                          y: CGFloat(y - canvasY) * scaleY,
+                          width: CGFloat(width) * scaleX,
+                          height: CGFloat(height) * scaleY
                       ).integral
-                      browser.frame = requestedFrame.intersection(window.bounds)
+                      let browser = self.ensureBrowserOverlay()
+                      if browser.superview !== root {
+                          browser.removeFromSuperview()
+                          root.addSubview(browser)
+                      }
+                      browser.frame = requestedFrame.intersection(root.bounds)
                       browser.isHidden = browser.frame.width < 48 || browser.frame.height < 48
                       if !browser.isHidden {
+                          root.bringSubviewToFront(browser)
                           browser.loadInitialPageIfNeeded()
                           browser.setNeedsLayout()
                           browser.layoutIfNeeded()
@@ -611,10 +632,56 @@ jobs:
               native_methods + "\n\n    func presentAlert(title: String, body: String) {",
               "browser native methods",
           )
+          active_window_old = textwrap.dedent("""\
+          func activeWindow() -> UIWindow? {
+              for scene in UIApplication.shared.connectedScenes {
+                  guard let windowScene = scene as? UIWindowScene else { continue }
+                  if let key = windowScene.windows.first(where: { $0.isKeyWindow }) {
+                      return key
+                  }
+                  if let first = windowScene.windows.first {
+                      return first
+                  }
+              }
+              return nil
+          }
+          """).rstrip()
+          active_window_new = textwrap.dedent("""\
+          func activeWindow() -> UIWindow? {
+              for scene in UIApplication.shared.connectedScenes {
+                  guard let windowScene = scene as? UIWindowScene else { continue }
+                  if let winit = windowScene.windows.first(where: {
+                      NSStringFromClass(type(of: $0)) == "WinitUIWindow"
+                  }) {
+                      return winit
+                  }
+                  if let key = windowScene.windows.first(where: { $0.isKeyWindow }) {
+                      return key
+                  }
+                  if let first = windowScene.windows.first {
+                      return first
+                  }
+              }
+              return nil
+          }
+          """).rstrip()
+          swift = replace_once(
+              swift,
+              textwrap.indent(active_window_old, "    "),
+              textwrap.indent(active_window_new, "    "),
+              "prefer Winit window for egui overlays",
+          )
           c_exports = textwrap.dedent("""\
               @_cdecl("rustudio_ios_browser_set_frame")
-              public func rustudio_ios_browser_set_frame(_ x: Float, _ y: Float, _ width: Float, _ height: Float) {
-                  RustudioIosBridge.shared.setBrowserFrame(x: x, y: y, width: width, height: height)
+              public func rustudio_ios_browser_set_frame(
+                  _ x: Float, _ y: Float, _ width: Float, _ height: Float,
+                  _ canvasX: Float, _ canvasY: Float, _ canvasWidth: Float, _ canvasHeight: Float
+              ) {
+                  RustudioIosBridge.shared.setBrowserFrame(
+                      x: x, y: y, width: width, height: height,
+                      canvasX: canvasX, canvasY: canvasY,
+                      canvasWidth: canvasWidth, canvasHeight: canvasHeight
+                  )
               }
 
               @_cdecl("rustudio_ios_browser_hide")
@@ -664,7 +731,9 @@ jobs:
           grep -q 'Self::Browser => "Google"' src/mobile_ui.rs
           grep -q '| MobileAction::DrawerBrowser' src/mobile_ui.rs
           grep -q 'WKWebView' tools/ios/Sources/IosBridge.swift
-          grep -q 'window.addSubview(browser)' tools/ios/Sources/IosBridge.swift
+          grep -q 'root.addSubview(browser)' tools/ios/Sources/IosBridge.swift
+          grep -q 'canvasWidth > 0.5' tools/ios/Sources/IosBridge.swift
+          grep -q 'canvas_rect = ui.ctx().screen_rect()' src/mobile_ui.rs
           grep -q 'loadInitialPageIfNeeded' tools/ios/Sources/IosBridge.swift
           grep -q 'UIApplication.shared.isIdleTimerDisabled' tools/ios/Sources/IosBridge.swift
           grep -q 'RunType::ServerClients' src/studio_ribbon.rs
