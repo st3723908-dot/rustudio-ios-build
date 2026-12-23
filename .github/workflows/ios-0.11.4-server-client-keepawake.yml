@@ -139,6 +139,10 @@ jobs:
           cd source
           python3 - <<'PY'
           from pathlib import Path
+          import textwrap
+
+          def lines(*items):
+              return "\n".join(items)
 
           def replace_once(source, old, new, description):
               count = source.count(old)
@@ -146,127 +150,170 @@ jobs:
                   raise SystemExit(f"{description}: expected one anchor, found {count}")
               return source.replace(old, new, 1)
 
-          # Mobile action: add Tab to the native panels dock, customizer, and saved-layout migration.
+          def insert_after_line(source, anchor, addition, description):
+              return replace_once(source, anchor, anchor + "\n" + addition, description)
+
+          # Add a real action to the mobile Panels Dock, its Panels menu, and customizer.
           layout_path = Path("crates/rustudio-core/src/mobile_layout.rs")
           layout = layout_path.read_text()
-          layout = replace_once(layout, "pub const SCHEMA_VERSION: u32 = 10;", "pub const SCHEMA_VERSION: u32 = 11;", "schema version")
-          layout = replace_once(layout, """    DrawerExplorer,
-              DrawerProps,""", """    DrawerExplorer,
-              DrawerBrowser,
-              DrawerProps,""", "MobileAction enum")
-          layout = replace_once(layout, """        Self::DrawerExplorer,
-                      Self::DrawerProps,""", """        Self::DrawerExplorer,
-                      Self::DrawerBrowser,
-                      Self::DrawerProps,""", "MobileAction list")
-          label_anchor = """            Self::DrawerExplorer => "Explorer","""
-          if layout.count(label_anchor) != 2:
-              raise SystemExit("Expected label and short-label mappings for DrawerExplorer")
-          layout = layout.replace(label_anchor, label_anchor + """
-                      Self::DrawerBrowser => "Tab",""")
-          layout = replace_once(layout, """            Self::DrawerExplorer => "list-tree",""", """            Self::DrawerExplorer => "list-tree",
-                      Self::DrawerBrowser => "world",""", "MobileAction icon")
-          layout = replace_once(layout, """            Self::DrawerExplorer
-                      | Self::DrawerProps""", """            Self::DrawerExplorer
-                      | Self::DrawerBrowser
-                      | Self::DrawerProps""", "MobileAction Panels category")
-          layout = replace_once(layout, """                            MenuItem::Action { action: MobileAction::DrawerExplorer },
-          """, """                            MenuItem::Action { action: MobileAction::DrawerExplorer },
-                                      MenuItem::Action { action: MobileAction::DrawerBrowser },
-          """, "default Panels Dock")
-          layout = replace_once(layout, """                            MobileAction::DrawerExplorer,
-                                      MobileAction::DrawerProps,""", """                            MobileAction::DrawerExplorer,
-                                      MobileAction::DrawerBrowser,
-                                      MobileAction::DrawerProps,""", "Panels dropdown")
-          migration_anchor = """        changed
-              }
-
-              pub fn load_or_default() -> Self {"""
-          migration = """        // v10 -> v11: add the in-app Google browser to existing Panels docks and menus.
-                  if saved_version < 11 {
-                      if let Some(drawers) = self.widget_mut("drawers") {
-                          if let WidgetKind::Bar { items, .. } = &mut drawers.kind {
-                              if !items.iter().any(|it| matches!(it, MenuItem::Action { action: MobileAction::DrawerBrowser }))
-                                  && items.len() < MAX_ITEMS_PER_BAR
-                              {
-                                  let pos = items.iter()
-                                      .position(|it| matches!(it, MenuItem::Action { action: MobileAction::DrawerExplorer }))
-                                      .map(|i| i + 1)
-                                      .unwrap_or(0);
-                                  items.insert(pos, MenuItem::Action { action: MobileAction::DrawerBrowser });
-                                  changed = true;
-                              }
-                          }
-                      }
-                      for widget in &mut self.widgets {
-                          if let WidgetKind::Bar { items, .. } = &mut widget.kind {
-                              for item in items.iter_mut() {
-                                  if let MenuItem::Dropdown { label, items: dropdown_items, .. } = item {
-                                      if label == "Panels"
-                                          && !dropdown_items.contains(&MobileAction::DrawerBrowser)
-                                          && dropdown_items.len() < MAX_ITEMS_PER_DROPDOWN
-                                      {
-                                          let pos = dropdown_items.iter()
-                                              .position(|action| *action == MobileAction::DrawerExplorer)
-                                              .map(|i| i + 1)
-                                              .unwrap_or(0);
-                                          dropdown_items.insert(pos, MobileAction::DrawerBrowser);
-                                          changed = true;
-                                      }
-                                  }
-                              }
-                          }
-                      }
-                  }
-                  changed
-              }
-
-              pub fn load_or_default() -> Self {"""
-          layout = replace_once(layout, migration_anchor, migration, "v11 saved-layout migration")
+          layout = replace_once(layout, "pub const SCHEMA_VERSION: u32 = 10;", "pub const SCHEMA_VERSION: u32 = 11;", "mobile layout schema")
+          layout = replace_once(layout, lines(
+              "    DrawerExplorer,",
+              "    DrawerProps,",
+          ), lines(
+              "    DrawerExplorer,",
+              "    DrawerBrowser,",
+              "    DrawerProps,",
+          ), "MobileAction enum")
+          layout = replace_once(layout, lines(
+              "        Self::DrawerExplorer,",
+              "        Self::DrawerProps,",
+          ), lines(
+              "        Self::DrawerExplorer,",
+              "        Self::DrawerBrowser,",
+              "        Self::DrawerProps,",
+          ), "MobileAction action list")
+          label_line = '            Self::DrawerExplorer => "Explorer",'
+          if layout.count(label_line) != 2:
+              raise SystemExit("Expected DrawerExplorer label and short-label mappings")
+          layout = layout.replace(
+              label_line,
+              label_line + '\n            Self::DrawerBrowser => "Tab",',
+          )
+          layout = replace_once(layout, '            Self::DrawerExplorer => "list-tree",', lines(
+              '            Self::DrawerExplorer => "list-tree",',
+              '            Self::DrawerBrowser => "world",',
+          ), "MobileAction icon mapping")
+          layout = replace_once(layout, lines(
+              "            Self::DrawerExplorer",
+              "            | Self::DrawerProps",
+          ), lines(
+              "            Self::DrawerExplorer",
+              "            | Self::DrawerBrowser",
+              "            | Self::DrawerProps",
+          ), "MobileAction Panels grouping")
+          layout = insert_after_line(
+              layout,
+              "                            MenuItem::Action { action: MobileAction::DrawerExplorer },",
+              "                            MenuItem::Action { action: MobileAction::DrawerBrowser },",
+              "default Panels Dock",
+          )
+          layout = insert_after_line(
+              layout,
+              "                            MobileAction::DrawerExplorer,",
+              "                            MobileAction::DrawerBrowser,",
+              "Panels dropdown",
+          )
+          migration_anchor = lines(
+              "        changed",
+              "    }",
+              "",
+              "    pub fn load_or_default() -> Self {",
+          )
+          migration = lines(
+              "        // v10 -> v11: add the browser to existing Panels docks and Panels dropdowns.",
+              "        if saved_version < 11 {",
+              "            if let Some(drawers) = self.widget_mut(\"drawers\") {",
+              "                if let WidgetKind::Bar { items, .. } = &mut drawers.kind {",
+              "                    if !items.iter().any(|it| matches!(it, MenuItem::Action { action: MobileAction::DrawerBrowser }))",
+              "                        && items.len() < MAX_ITEMS_PER_BAR",
+              "                    {",
+              "                        let pos = items.iter()",
+              "                            .position(|it| matches!(it, MenuItem::Action { action: MobileAction::DrawerExplorer }))",
+              "                            .map(|i| i + 1)",
+              "                            .unwrap_or(0);",
+              "                        items.insert(pos, MenuItem::Action { action: MobileAction::DrawerBrowser });",
+              "                        changed = true;",
+              "                    }",
+              "                }",
+              "            }",
+              "            for widget in &mut self.widgets {",
+              "                if let WidgetKind::Bar { items, .. } = &mut widget.kind {",
+              "                    for item in items.iter_mut() {",
+              "                        if let MenuItem::Dropdown { label, items: dropdown_items, .. } = item {",
+              "                            if label == \"Panels\"",
+              "                                && !dropdown_items.contains(&MobileAction::DrawerBrowser)",
+              "                                && dropdown_items.len() < MAX_ITEMS_PER_DROPDOWN",
+              "                            {",
+              "                                let pos = dropdown_items.iter()",
+              "                                    .position(|action| *action == MobileAction::DrawerExplorer)",
+              "                                    .map(|i| i + 1)",
+              "                                    .unwrap_or(0);",
+              "                                dropdown_items.insert(pos, MobileAction::DrawerBrowser);",
+              "                                changed = true;",
+              "                            }",
+              "                        }",
+              "                    }",
+              "                }",
+              "            }",
+              "        }",
+              "        changed",
+              "    }",
+              "",
+              "    pub fn load_or_default() -> Self {",
+          )
+          layout = replace_once(layout, migration_anchor, migration, "v11 layout migration")
           layout_path.write_text(layout)
-          print("Added Tab to the Panels Dock, Panels dropdown, and layout migration.")
+          print("Added Tab to default and saved mobile Panels Dock layouts.")
 
-          # Mobile drawer and in-app browser controls.
+          # Implement the browser as another right-side mobile drawer.
           mobile_path = Path("src/mobile_ui.rs")
           mobile = mobile_path.read_text()
-          mobile = replace_once(mobile, """    Explorer,
-              Properties,""", """    Explorer,
-              Browser,
-              Properties,""", "MobileDrawer enum")
-          mobile = replace_once(mobile, """    pub const ALL: [Self; 14] = [
-                      Self::Explorer,""", """    pub const ALL: [Self; 15] = [
-                      Self::Explorer,
-                      Self::Browser,""", "MobileDrawer list")
-          mobile = replace_once(mobile, """            Self::Explorer => "Explorer",""", """            Self::Explorer => "Explorer",
-                      Self::Browser => "Tab",""", "MobileDrawer label")
-          mobile = replace_once(mobile, """            Self::Explorer => "Explorer",""", """            Self::Explorer => "Explorer",
-                      Self::Browser => "Google",""", "MobileDrawer title")
-          mobile = replace_once(mobile, """            Self::Explorer => "list-tree",""", """            Self::Explorer => "list-tree",
-                      Self::Browser => "world",""", "MobileDrawer icon")
-          mobile = replace_once(mobile, """            MobileAction::DrawerExplorer => Some(Self::Explorer),""", """            MobileAction::DrawerExplorer => Some(Self::Explorer),
-                      MobileAction::DrawerBrowser => Some(Self::Browser),""", "MobileDrawer action mapping")
-          mobile = replace_once(mobile, """    pub cmd_input: String,""", """    pub cmd_input: String,
-              pub browser_address: String,""", "browser address state")
-          mobile = replace_once(mobile, """            cmd_input: String::new(),""", """            cmd_input: String::new(),
-                      browser_address: "https://www.google.com".into(),""", "browser address default")
-          drawer_entry = """    fn mobile_active_drawer(&mut self, ctx: &egui::Context, screen: Rect, insets: [f32; 4], ime_h: f32, portrait: bool) {
-                  let ease = ease_out_cubic(self.mobile_ui.anims.drawer);"""
-          drawer_entry_new = """    fn mobile_active_drawer(&mut self, ctx: &egui::Context, screen: Rect, insets: [f32; 4], ime_h: f32, portrait: bool) {
-                  #[cfg(target_os = "ios")]
-                  if self.mobile_ui.active_or_closing_drawer() != Some(MobileDrawer::Browser) {
-                      rustudio_core::ios_ffi::browser_hide();
-                  }
-                  let ease = ease_out_cubic(self.mobile_ui.anims.drawer);"""
-          mobile = replace_once(mobile, drawer_entry, drawer_entry_new, "browser overlay dismissal")
-          body_match = """                                MobileDrawer::Explorer | MobileDrawer::Properties | MobileDrawer::Output
-          | MobileDrawer::Toolbox | MobileDrawer::Terrain | MobileDrawer::Assets
-          | MobileDrawer::Assistant => self.mobile_panel_body(drawer, ui),"""
-          body_match_new = """                                MobileDrawer::Browser => self.mobile_browser_body(ui),
-          | MobileDrawer::Explorer | MobileDrawer::Properties | MobileDrawer::Output
-          | MobileDrawer::Toolbox | MobileDrawer::Terrain | MobileDrawer::Assets
-          | MobileDrawer::Assistant => self.mobile_panel_body(drawer, ui),"""
-          mobile = replace_once(mobile, body_match, body_match_new, "browser drawer dispatch")
+          mobile = replace_once(mobile, lines("    Explorer,", "    Properties,"), lines(
+              "    Explorer,",
+              "    Browser,",
+              "    Properties,",
+          ), "MobileDrawer enum")
+          mobile = replace_once(mobile, lines(
+              "    pub const ALL: [Self; 14] = [",
+              "        Self::Explorer,",
+          ), lines(
+              "    pub const ALL: [Self; 15] = [",
+              "        Self::Explorer,",
+              "        Self::Browser,",
+          ), "MobileDrawer list")
+          drawer_label = '            Self::Explorer => "Explorer",'
+          if mobile.count(drawer_label) != 2:
+              raise SystemExit("Expected MobileDrawer label and title mappings")
+          mobile = mobile.replace(drawer_label, drawer_label + '\n            Self::Browser => "Tab",', 1)
+          mobile = mobile.replace(drawer_label, drawer_label + '\n            Self::Browser => "Google",', 1)
+          mobile = replace_once(mobile, '            Self::Explorer => "list-tree",', lines(
+              '            Self::Explorer => "list-tree",',
+              '            Self::Browser => "world",',
+          ), "MobileDrawer icon")
+          mobile = replace_once(mobile, "            MobileAction::DrawerExplorer => Some(Self::Explorer),", lines(
+              "            MobileAction::DrawerExplorer => Some(Self::Explorer),",
+              "            MobileAction::DrawerBrowser => Some(Self::Browser),",
+          ), "MobileDrawer action conversion")
+          mobile = replace_once(mobile, "    pub cmd_input: String,", lines(
+              "    pub cmd_input: String,",
+              "    pub browser_address: String,",
+          ), "browser address state")
+          mobile = replace_once(mobile, "            cmd_input: String::new(),", lines(
+              "            cmd_input: String::new(),",
+              '            browser_address: "https://www.google.com".into(),',
+          ), "browser initial page")
+          active_drawer_signature = "    fn mobile_active_drawer(&mut self, ctx: &egui::Context, screen: Rect, insets: [f32; 4], ime_h: f32, portrait: bool) {"
+          mobile = insert_after_line(
+              mobile,
+              active_drawer_signature,
+              lines(
+                  "        #[cfg(target_os = \"ios\")]",
+                  "        if self.mobile_ui.active_or_closing_drawer() != Some(MobileDrawer::Browser) {",
+                  "            rustudio_core::ios_ffi::browser_hide();",
+                  "        }",
+              ),
+              "hide browser when another drawer opens",
+          )
+          mobile = insert_after_line(
+              mobile,
+              "                                MobileDrawer::Explorer | MobileDrawer::Properties | MobileDrawer::Output",
+              "                                MobileDrawer::Browser => self.mobile_browser_body(ui),",
+              "browser drawer dispatch",
+          )
 
-          browser_method = """    fn mobile_browser_body(&mut self, ui: &mut egui::Ui) {
+          browser_method = textwrap.dedent("""\
+              fn mobile_browser_body(&mut self, ui: &mut egui::Ui) {
                   ui.horizontal(|ui| {
                       ui.spacing_mut().item_spacing.x = 4.0;
                       if ui.add_sized([26.0, 27.0], egui::Button::new("‹")).clicked() {
@@ -314,247 +361,249 @@ jobs:
                   ui.allocate_rect(browser_rect, egui::Sense::hover());
               }
 
-              fn mobile_panel_body(&mut self, drawer: MobileDrawer, ui: &mut egui::Ui) {"""
-          mobile = replace_once(mobile, "    fn mobile_panel_body(&mut self, drawer: MobileDrawer, ui: &mut egui::Ui) {", browser_method, "browser body implementation")
+          """).rstrip()
+          mobile = replace_once(
+              mobile,
+              "    fn mobile_panel_body(&mut self, drawer: MobileDrawer, ui: &mut egui::Ui) {",
+              browser_method + "\n\n    fn mobile_panel_body(&mut self, drawer: MobileDrawer, ui: &mut egui::Ui) {",
+              "browser drawer UI method",
+          )
           mobile_path.write_text(mobile)
-          print("Added the right-side Google browser panel and controls.")
+          print("Added Google browser panel controls with address/search, back, forward and reload.")
 
-          # Rust FFI for the native WKWebView hosted in the exact egui drawer body rectangle.
+          # Typed Rust FFI bridge.
           ffi_path = Path("crates/rustudio-core/src/ios_ffi.rs")
           ffi = ffi_path.read_text()
-          ffi = replace_once(ffi, "    fn rustudio_ios_open_url(url: *const c_char);", """    fn rustudio_ios_open_url(url: *const c_char);
-              fn rustudio_ios_browser_set_frame(x: f32, y: f32, width: f32, height: f32);
-              fn rustudio_ios_browser_hide();
-              fn rustudio_ios_browser_load_url(url: *const c_char);
-              fn rustudio_ios_browser_go_back();
-              fn rustudio_ios_browser_go_forward();
-              fn rustudio_ios_browser_reload();""", "browser FFI declarations")
-          open_url_wrapper = """pub fn open_url(url: &str) {
-              let u = to_cstring(url);
-              unsafe { rustudio_ios_open_url(u.as_ptr()) };
-          }"""
-          browser_wrappers = """pub fn open_url(url: &str) {
-              let u = to_cstring(url);
-              unsafe { rustudio_ios_open_url(u.as_ptr()) };
-          }
+          ffi = insert_after_line(ffi, "    fn rustudio_ios_open_url(url: *const c_char);", lines(
+              "    fn rustudio_ios_browser_set_frame(x: f32, y: f32, width: f32, height: f32);",
+              "    fn rustudio_ios_browser_hide();",
+              "    fn rustudio_ios_browser_load_url(url: *const c_char);",
+              "    fn rustudio_ios_browser_go_back();",
+              "    fn rustudio_ios_browser_go_forward();",
+              "    fn rustudio_ios_browser_reload();",
+          ), "browser FFI declarations")
+          wrappers = textwrap.dedent("""\
+              pub fn browser_set_frame(x: f32, y: f32, width: f32, height: f32) {
+                  unsafe { rustudio_ios_browser_set_frame(x, y, width, height) };
+              }
 
-          pub fn browser_set_frame(x: f32, y: f32, width: f32, height: f32) {
-              unsafe { rustudio_ios_browser_set_frame(x, y, width, height) };
-          }
+              pub fn browser_hide() {
+                  unsafe { rustudio_ios_browser_hide() };
+              }
 
-          pub fn browser_hide() {
-              unsafe { rustudio_ios_browser_hide() };
-          }
+              pub fn browser_load_url(url: &str) {
+                  let u = to_cstring(url);
+                  unsafe { rustudio_ios_browser_load_url(u.as_ptr()) };
+              }
 
-          pub fn browser_load_url(url: &str) {
-              let u = to_cstring(url);
-              unsafe { rustudio_ios_browser_load_url(u.as_ptr()) };
-          }
+              pub fn browser_go_back() {
+                  unsafe { rustudio_ios_browser_go_back() };
+              }
 
-          pub fn browser_go_back() {
-              unsafe { rustudio_ios_browser_go_back() };
-          }
+              pub fn browser_go_forward() {
+                  unsafe { rustudio_ios_browser_go_forward() };
+              }
 
-          pub fn browser_go_forward() {
-              unsafe { rustudio_ios_browser_go_forward() };
-          }
+              pub fn browser_reload() {
+                  unsafe { rustudio_ios_browser_reload() };
+              }
 
-          pub fn browser_reload() {
-              unsafe { rustudio_ios_browser_reload() };
-          }"""
-          ffi = replace_once(ffi, open_url_wrapper, browser_wrappers, "browser FFI wrappers")
+          """).rstrip()
+          ffi = replace_once(ffi, "pub fn low_memory() -> bool {", wrappers + "\n\npub fn low_memory() -> bool {", "browser FFI wrappers")
           ffi_path.write_text(ffi)
-          print("Connected mobile browser UI to the iOS bridge.")
+          print("Added the browser FFI functions.")
 
-          # Native WebKit overlay; its frame is supplied by the actual dock panel body.
+          # Create one retained WKWebView and place it over the existing dock drawer body.
           swift_path = Path("tools/ios/Sources/IosBridge.swift")
           swift = swift_path.read_text()
           if "import WebKit" in swift or "RustudioIosBrowserOverlay" in swift:
-              raise SystemExit("WKWebView patch already exists")
+              raise SystemExit("WKWebView code already exists; refusing to duplicate")
           swift = replace_once(swift, "import UIKit", "import UIKit\nimport WebKit", "WebKit import")
-          browser_class = """private final class RustudioIosBrowserOverlay: UIView {
-              let webView: WKWebView
+          browser_class = textwrap.dedent("""\
+              private final class RustudioIosBrowserOverlay: UIView {
+                  let webView: WKWebView
 
-              override init(frame: CGRect) {
-                  webView = WKWebView(frame: .zero)
-                  super.init(frame: frame)
-                  backgroundColor = UIColor(red: 0.045, green: 0.05, blue: 0.065, alpha: 1)
-                  clipsToBounds = true
-                  layer.cornerRadius = 9
-                  layer.borderWidth = 0.75
-                  layer.borderColor = UIColor(white: 0.42, alpha: 0.7).cgColor
-                  webView.translatesAutoresizingMaskIntoConstraints = false
-                  webView.backgroundColor = backgroundColor
-                  webView.isOpaque = false
-                  webView.scrollView.contentInsetAdjustmentBehavior = .never
-                  webView.allowsBackForwardNavigationGestures = true
-                  addSubview(webView)
-                  NSLayoutConstraint.activate([
-                      webView.leadingAnchor.constraint(equalTo: leadingAnchor),
-                      webView.trailingAnchor.constraint(equalTo: trailingAnchor),
-                      webView.topAnchor.constraint(equalTo: topAnchor),
-                      webView.bottomAnchor.constraint(equalTo: bottomAnchor),
-                  ])
-                  if let url = URL(string: "https://www.google.com") {
-                      webView.load(URLRequest(url: url))
+                  override init(frame: CGRect) {
+                      webView = WKWebView(frame: .zero)
+                      super.init(frame: frame)
+                      backgroundColor = UIColor(red: 0.045, green: 0.05, blue: 0.065, alpha: 1)
+                      clipsToBounds = true
+                      layer.cornerRadius = 9
+                      layer.borderWidth = 0.75
+                      layer.borderColor = UIColor(white: 0.42, alpha: 0.7).cgColor
+                      webView.translatesAutoresizingMaskIntoConstraints = false
+                      webView.backgroundColor = backgroundColor
+                      webView.isOpaque = false
+                      webView.scrollView.contentInsetAdjustmentBehavior = .never
+                      webView.allowsBackForwardNavigationGestures = true
+                      addSubview(webView)
+                      NSLayoutConstraint.activate([
+                          webView.leadingAnchor.constraint(equalTo: leadingAnchor),
+                          webView.trailingAnchor.constraint(equalTo: trailingAnchor),
+                          webView.topAnchor.constraint(equalTo: topAnchor),
+                          webView.bottomAnchor.constraint(equalTo: bottomAnchor),
+                      ])
+                      if let url = URL(string: "https://www.google.com") {
+                          webView.load(URLRequest(url: url))
+                      }
+                  }
+
+                  required init?(coder: NSCoder) {
+                      return nil
                   }
               }
 
-              required init?(coder: NSCoder) {
-                  return nil
+          """).rstrip()
+          swift = replace_once(
+              swift,
+              "private final class RustudioIosBridge: NSObject {",
+              browser_class + "\n\nprivate final class RustudioIosBridge: NSObject {",
+              "browser overlay class",
+          )
+          swift = insert_after_line(
+              swift,
+              "    private var textInputView: RustudioIosTextInputView?",
+              "    private var browserOverlay: RustudioIosBrowserOverlay?",
+              "browser overlay retention",
+          )
+          native_methods = textwrap.dedent("""\
+              private func ensureBrowserOverlay() -> RustudioIosBrowserOverlay {
+                  if let browserOverlay { return browserOverlay }
+                  let browser = RustudioIosBrowserOverlay(frame: .zero)
+                  browserOverlay = browser
+                  return browser
               }
-          }
 
-          private final class RustudioIosBridge: NSObject {"""
-          swift = replace_once(swift, "private final class RustudioIosBridge: NSObject {", browser_class, "browser overlay class")
-          swift = replace_once(swift, "    private var textInputView: RustudioIosTextInputView?", """    private var textInputView: RustudioIosTextInputView?
-              private var browserOverlay: RustudioIosBrowserOverlay?""", "browser overlay storage")
-          open_url_method = """    func openURL(_ urlStr: String) {
-              guard let url = URL(string: urlStr) else { return }
-              DispatchQueue.main.async {
-                  UIApplication.shared.open(url, options: [:], completionHandler: nil)
-              }
-          }
-
-          func presentAlert(title: String, body: String) {"""
-          browser_methods = """    func openURL(_ urlStr: String) {
-              guard let url = URL(string: urlStr) else { return }
-              DispatchQueue.main.async {
-                  UIApplication.shared.open(url, options: [:], completionHandler: nil)
-              }
-          }
-
-          private func ensureBrowserOverlay() -> RustudioIosBrowserOverlay {
-              if let browserOverlay { return browserOverlay }
-              let browser = RustudioIosBrowserOverlay(frame: .zero)
-              browserOverlay = browser
-              return browser
-          }
-
-          func setBrowserFrame(x: Float, y: Float, width: Float, height: Float) {
-              let apply = { [weak self] in
-                  guard let self, let root = self.activeWindow()?.rootViewController?.view else { return }
-                  let browser = self.ensureBrowserOverlay()
-                  if browser.superview !== root {
-                      browser.removeFromSuperview()
-                      root.addSubview(browser)
+              func setBrowserFrame(x: Float, y: Float, width: Float, height: Float) {
+                  let apply = { [weak self] in
+                      guard let self, let root = self.activeWindow()?.rootViewController?.view else { return }
+                      let browser = self.ensureBrowserOverlay()
+                      if browser.superview !== root {
+                          browser.removeFromSuperview()
+                          root.addSubview(browser)
+                      }
+                      browser.frame = CGRect(
+                          x: CGFloat(x),
+                          y: CGFloat(y),
+                          width: CGFloat(width),
+                          height: CGFloat(height)
+                      ).intersection(root.bounds)
+                      browser.isHidden = browser.frame.width < 48 || browser.frame.height < 48
                   }
-                  browser.frame = CGRect(
-                      x: CGFloat(x),
-                      y: CGFloat(y),
-                      width: CGFloat(width),
-                      height: CGFloat(height)
-                  ).intersection(root.bounds)
-                  browser.isHidden = browser.frame.width < 48 || browser.frame.height < 48
-              }
-              if Thread.isMainThread {
-                  apply()
-              } else {
-                  DispatchQueue.main.async(execute: apply)
-              }
-          }
-
-          func hideBrowser() {
-              let apply = { [weak self] in
-                  self?.browserOverlay?.isHidden = true
-              }
-              if Thread.isMainThread {
-                  apply()
-              } else {
-                  DispatchQueue.main.async(execute: apply)
-              }
-          }
-
-          func browserLoadURL(_ rawValue: String) {
-              let apply = { [weak self] in
-                  guard let self else { return }
-                  let browser = self.ensureBrowserOverlay()
-                  let raw = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                  var target: URL?
-                  if raw.isEmpty {
-                      target = URL(string: "https://www.google.com")
-                  } else if let parts = URLComponents(string: raw),
-                            let scheme = parts.scheme?.lowercased(),
-                            scheme == "http" || scheme == "https" {
-                      target = parts.url
-                  } else if !raw.contains(where: { $0.isWhitespace }) && raw.contains(".") {
-                      target = URL(string: "https://\\(raw)")
+                  if Thread.isMainThread {
+                      apply()
                   } else {
-                      var search = URLComponents()
-                      search.scheme = "https"
-                      search.host = "www.google.com"
-                      search.path = "/search"
-                      search.queryItems = [URLQueryItem(name: "q", value: raw)]
-                      target = search.url
-                  }
-                  if let target {
-                      browser.webView.load(URLRequest(url: target))
+                      DispatchQueue.main.async(execute: apply)
                   }
               }
-              if Thread.isMainThread {
-                  apply()
-              } else {
-                  DispatchQueue.main.async(execute: apply)
+
+              func hideBrowser() {
+                  let apply = { [weak self] in
+                      self?.browserOverlay?.isHidden = true
+                  }
+                  if Thread.isMainThread {
+                      apply()
+                  } else {
+                      DispatchQueue.main.async(execute: apply)
+                  }
               }
-          }
 
-          func browserGoBack() {
-              let apply = { [weak self] in self?.browserOverlay?.webView.goBack() }
-              if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
-          }
+              func browserLoadURL(_ rawValue: String) {
+                  let apply = { [weak self] in
+                      guard let self else { return }
+                      let browser = self.ensureBrowserOverlay()
+                      let raw = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                      var target: URL?
+                      if raw.isEmpty {
+                          target = URL(string: "https://www.google.com")
+                      } else if let parts = URLComponents(string: raw),
+                                let scheme = parts.scheme?.lowercased(),
+                                scheme == "http" || scheme == "https" {
+                          target = parts.url
+                      } else if !raw.contains(where: { $0.isWhitespace }) && raw.contains(".") {
+                          target = URL(string: "https://\\(raw)")
+                      } else {
+                          var search = URLComponents()
+                          search.scheme = "https"
+                          search.host = "www.google.com"
+                          search.path = "/search"
+                          search.queryItems = [URLQueryItem(name: "q", value: raw)]
+                          target = search.url
+                      }
+                      if let target {
+                          browser.webView.load(URLRequest(url: target))
+                      }
+                  }
+                  if Thread.isMainThread {
+                      apply()
+                  } else {
+                      DispatchQueue.main.async(execute: apply)
+                  }
+              }
 
-          func browserGoForward() {
-              let apply = { [weak self] in self?.browserOverlay?.webView.goForward() }
-              if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
-          }
+              func browserGoBack() {
+                  let apply = { [weak self] in self?.browserOverlay?.webView.goBack() }
+                  if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
+              }
 
-          func browserReload() {
-              let apply = { [weak self] in self?.browserOverlay?.webView.reload() }
-              if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
-          }
+              func browserGoForward() {
+                  let apply = { [weak self] in self?.browserOverlay?.webView.goForward() }
+                  if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
+              }
 
-          func presentAlert(title: String, body: String) {"""
-          swift = replace_once(swift, open_url_method, browser_methods, "browser native methods")
-          open_url_export = """@_cdecl("rustudio_ios_open_url")
-          public func rustudio_ios_open_url(_ url: UnsafePointer<CChar>?) {
-              guard let url else { return }
-              RustudioIosBridge.shared.openURL(String(cString: url))
-          }"""
-          browser_exports = open_url_export + """
+              func browserReload() {
+                  let apply = { [weak self] in self?.browserOverlay?.webView.reload() }
+                  if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
+              }
 
-          @_cdecl("rustudio_ios_browser_set_frame")
-          public func rustudio_ios_browser_set_frame(_ x: Float, _ y: Float, _ width: Float, _ height: Float) {
-              RustudioIosBridge.shared.setBrowserFrame(x: x, y: y, width: width, height: height)
-          }
+          """).rstrip()
+          swift = replace_once(
+              swift,
+              "    func presentAlert(title: String, body: String) {",
+              native_methods + "\n\n    func presentAlert(title: String, body: String) {",
+              "browser native methods",
+          )
+          c_exports = textwrap.dedent("""\
+              @_cdecl("rustudio_ios_browser_set_frame")
+              public func rustudio_ios_browser_set_frame(_ x: Float, _ y: Float, _ width: Float, _ height: Float) {
+                  RustudioIosBridge.shared.setBrowserFrame(x: x, y: y, width: width, height: height)
+              }
 
-          @_cdecl("rustudio_ios_browser_hide")
-          public func rustudio_ios_browser_hide() {
-              RustudioIosBridge.shared.hideBrowser()
-          }
+              @_cdecl("rustudio_ios_browser_hide")
+              public func rustudio_ios_browser_hide() {
+                  RustudioIosBridge.shared.hideBrowser()
+              }
 
-          @_cdecl("rustudio_ios_browser_load_url")
-          public func rustudio_ios_browser_load_url(_ url: UnsafePointer<CChar>?) {
-              guard let url else { return }
-              RustudioIosBridge.shared.browserLoadURL(String(cString: url))
-          }
+              @_cdecl("rustudio_ios_browser_load_url")
+              public func rustudio_ios_browser_load_url(_ url: UnsafePointer<CChar>?) {
+                  guard let url else { return }
+                  RustudioIosBridge.shared.browserLoadURL(String(cString: url))
+              }
 
-          @_cdecl("rustudio_ios_browser_go_back")
-          public func rustudio_ios_browser_go_back() {
-              RustudioIosBridge.shared.browserGoBack()
-          }
+              @_cdecl("rustudio_ios_browser_go_back")
+              public func rustudio_ios_browser_go_back() {
+                  RustudioIosBridge.shared.browserGoBack()
+              }
 
-          @_cdecl("rustudio_ios_browser_go_forward")
-          public func rustudio_ios_browser_go_forward() {
-              RustudioIosBridge.shared.browserGoForward()
-          }
+              @_cdecl("rustudio_ios_browser_go_forward")
+              public func rustudio_ios_browser_go_forward() {
+                  RustudioIosBridge.shared.browserGoForward()
+              }
 
-          @_cdecl("rustudio_ios_browser_reload")
-          public func rustudio_ios_browser_reload() {
-              RustudioIosBridge.shared.browserReload()
-          }"""
-          swift = replace_once(swift, open_url_export, browser_exports, "browser C exports")
+              @_cdecl("rustudio_ios_browser_reload")
+              public func rustudio_ios_browser_reload() {
+                  RustudioIosBridge.shared.browserReload()
+              }
+
+          """).rstrip()
+          swift = replace_once(
+              swift,
+              '@_cdecl("rustudio_ios_low_memory")',
+              c_exports + '\n\n@_cdecl("rustudio_ios_low_memory")',
+              "browser C exports",
+          )
           swift_path.write_text(swift)
-          print("Added a dock-sized WKWebView with Google search, address entry, back, forward and reload.")
+          print("Added the dock-sized native WKWebView and Google search handling.")
           PY
 
       - name: Validate docked browser and existing iOS features
@@ -568,7 +617,7 @@ jobs:
           grep -q 'UIApplication.shared.isIdleTimerDisabled' tools/ios/Sources/IosBridge.swift
           grep -q 'RunType::ServerClients' src/studio_ribbon.rs
           swiftc -frontend -parse tools/ios/Sources/IosBridge.swift
-          echo "Browser Tab, Google WKWebView, Server & Clients and keep-awake checks passed."
+          echo "Google Tab, Server & Clients and keep-awake checks passed."
 
       - name: Set up Xcode
         uses: maxim-lobanov/setup-xcode@v1
