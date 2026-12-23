@@ -381,10 +381,6 @@ jobs:
               "        let is_fullscreen_sheet = scripts_expanded || wide_expanded;",
               "        let is_fullscreen_sheet = scripts_expanded || wide_expanded || browser_expanded;",
               "browser expanded surface")
-          mobile = replace_once(mobile,
-              "        let is_fullscreen_sheet = scripts_expanded || wide_expanded;",
-              "        let is_fullscreen_sheet = scripts_expanded || wide_expanded || browser_expanded;",
-              "browser expanded surface")
           mobile = replace_once(mobile, """                                self.mobile_dock_button(ui, drawer, show_dock_label);
                                 if wide_bottom {""", """                                self.mobile_dock_button(ui, drawer, show_dock_label);
                                 if drawer == MobileDrawer::Browser {
@@ -468,6 +464,10 @@ jobs:
               browser_method + "\n\n    fn mobile_panel_body(&mut self, drawer: MobileDrawer, ui: &mut egui::Ui) {",
               "browser drawer UI method",
           )
+          mobile = replace_once(mobile,
+              "        if self.active_or_closing_drawer() == Some(MobileDrawer::Properties) {",
+              "        if self.active_or_closing_drawer() == Some(MobileDrawer::Browser) {\n            (screen_w * 0.54).clamp(340.0, 620.0)\n        } else if self.active_or_closing_drawer() == Some(MobileDrawer::Properties) {",
+              "wider browser landscape panel")
           mobile_path.write_text(mobile)
           print("Added Google browser panel controls with address/search, back, forward and reload.")
 
