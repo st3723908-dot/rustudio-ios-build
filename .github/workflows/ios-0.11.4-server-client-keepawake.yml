@@ -14,7 +14,9 @@ permissions:
 
 concurrency:
   group: rustudio-0.11.4-server-client-keepawake
-  cancel-in-progress: true
+  # Keep an active macOS IPA build alive when another commit is pushed.
+  # Hosted macOS runner acquisition can take several minutes during capacity pressure.
+  cancel-in-progress: false
 
 env:
   CARGO_INCREMENTAL: 0
