@@ -357,11 +357,10 @@ jobs:
               "browser drawer dispatch",
           )
 
-          mobile = replace_once(mobile, """        let scripts_expanded = drawer == MobileDrawer::Scripts
-              && (self.mobile_ui.scripts_fullscreen || scripts_typing_ime);""", """        let scripts_expanded = drawer == MobileDrawer::Scripts
-              && (self.mobile_ui.scripts_fullscreen || scripts_typing_ime);
-          let browser_expanded = drawer == MobileDrawer::Browser
-              && self.mobile_ui.wide_drawer_fullscreen;""", "browser expanded layout state")
+          mobile = replace_once(mobile,
+              "        let wide_expanded = wide_bottom && self.mobile_ui.wide_drawer_fullscreen;",
+              "        let wide_expanded = wide_bottom && self.mobile_ui.wide_drawer_fullscreen;\n        let browser_expanded = drawer == MobileDrawer::Browser && self.mobile_ui.wide_drawer_fullscreen;",
+              "browser expanded layout state")
           mobile = replace_once(mobile, """            } else if scripts_expanded || wide_expanded {
                   safe_top
               } else {
@@ -394,19 +393,23 @@ jobs:
               } else {
                   self.mobile_ui.landscape_drawer_width(screen.width()).min(avail_w)
               };""", "larger browser landscape width")
-          mobile = replace_once(mobile, """        let is_fullscreen_sheet = scripts_expanded || wide_expanded;""", """        let is_fullscreen_sheet = scripts_expanded || wide_expanded || browser_expanded;""", "browser expanded surface")
-          mobile = replace_once(mobile, """                            self.mobile_dock_button(ui, drawer, show_dock_label);
-                            if wide_bottom {""", """                            self.mobile_dock_button(ui, drawer, show_dock_label);
-                            if drawer == MobileDrawer::Browser {
-                                let icon = if browser_expanded { "minimize" } else { "maximize" };
-                                let tip = if browser_expanded { "Restore Browser Size" } else { "Expand Browser" };
-                                if icon_pill(ui, icon, 30.0, browser_expanded, theme::text(), tip).clicked() {
-                                    android_bridge::haptic(HapticKind::Tick);
-                                    self.mobile_ui.wide_drawer_fullscreen = !browser_expanded;
+          mobile = replace_once(mobile,
+              "        let is_fullscreen_sheet = scripts_expanded || wide_expanded;",
+              "        let is_fullscreen_sheet = scripts_expanded || wide_expanded || browser_expanded;",
+              "browser expanded surface")
+          mobile = replace_once(mobile, """                                self.mobile_dock_button(ui, drawer, show_dock_label);
+                                if wide_bottom {""", """                                self.mobile_dock_button(ui, drawer, show_dock_label);
+                                if drawer == MobileDrawer::Browser {
+                                    let icon = if browser_expanded { "minimize" } else { "maximize" };
+                                    let tip = if browser_expanded { "Restore Browser Size" } else { "Expand Browser" };
+                                    if icon_pill(ui, icon, 30.0, browser_expanded, theme::text(), tip).clicked() {
+                                        android_bridge::haptic(HapticKind::Tick);
+                                        self.mobile_ui.wide_drawer_fullscreen = !browser_expanded;
+                                    }
                                 }
-                            }
-                            if wide_bottom {""", "browser expand control")
+                                if wide_bottom {""", "browser expand control")
           mobile = replace_once(mobile, """            .order(if drawer == MobileDrawer::Scripts || wide_expanded {""", """            .order(if drawer == MobileDrawer::Scripts || wide_expanded || browser_expanded {""", "browser expanded layer order")
+
 
           browser_method = textwrap.dedent("""\
               fn mobile_browser_body(&mut self, ui: &mut egui::Ui) {
