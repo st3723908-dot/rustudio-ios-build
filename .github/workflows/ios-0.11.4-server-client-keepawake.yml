@@ -506,7 +506,7 @@ jobs:
               }
 
               func setBrowserFrame(x: Float, y: Float, width: Float, height: Float) {
-                  let apply = { [weak self] in
+                  let apply: () -> Void = { [weak self] in
                       guard let self, let root = self.activeWindow()?.rootViewController?.view else { return }
                       let browser = self.ensureBrowserOverlay()
                       if browser.superview !== root {
@@ -529,7 +529,7 @@ jobs:
               }
 
               func hideBrowser() {
-                  let apply = { [weak self] in
+                  let apply: () -> Void = { [weak self] in
                       self?.browserOverlay?.isHidden = true
                   }
                   if Thread.isMainThread {
@@ -540,7 +540,7 @@ jobs:
               }
 
               func browserLoadURL(_ rawValue: String) {
-                  let apply = { [weak self] in
+                  let apply: () -> Void = { [weak self] in
                       guard let self else { return }
                       let browser = self.ensureBrowserOverlay()
                       let raw = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -573,17 +573,17 @@ jobs:
               }
 
               func browserGoBack() {
-                  let apply = { [weak self] in self?.browserOverlay?.webView.goBack() }
+                  let apply: () -> Void = { [weak self] in self?.browserOverlay?.webView.goBack() }
                   if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
               }
 
               func browserGoForward() {
-                  let apply = { [weak self] in self?.browserOverlay?.webView.goForward() }
+                  let apply: () -> Void = { [weak self] in self?.browserOverlay?.webView.goForward() }
                   if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
               }
 
               func browserReload() {
-                  let apply = { [weak self] in self?.browserOverlay?.webView.reload() }
+                  let apply: () -> Void = { [weak self] in self?.browserOverlay?.webView.reload() }
                   if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
               }
 
