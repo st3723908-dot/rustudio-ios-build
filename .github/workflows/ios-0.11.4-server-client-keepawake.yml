@@ -20,7 +20,9 @@ concurrency:
 
 env:
   CARGO_INCREMENTAL: 0
-  CARGO_BUILD_JOBS: 2
+  CARGO_BUILD_JOBS: 1
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
+  CARGO_PROFILE_RELEASE_DEBUG: 0
 
 jobs:
   ios-ipa:
@@ -1198,11 +1200,11 @@ jobs:
           anchor = "xcodebuild \\\n"
           if text.count(anchor) != 1:
               raise SystemExit(f"Expected one xcodebuild command, found {text.count(anchor)}")
-          text = text.replace(anchor, anchor + "    -jobs 2 \\\n", 1)
+          text = text.replace(anchor, anchor + "    -jobs 1 \\\n", 1)
           path.write_text(text)
-          if "xcodebuild \\\n    -jobs 2 \\\n" not in text:
+          if "xcodebuild \\\n    -jobs 1 \\\n" not in text:
               raise SystemExit("Xcode job limit was not applied")
-          print("Configured Xcode build parallelism: 2 jobs")
+          print("Configured Xcode build parallelism: 1 job")
           PY
           echo "Runner architecture: $(uname -m)"
           echo "macOS version: $(sw_vers -productVersion)"
@@ -1225,9 +1227,17 @@ jobs:
         env:
           IOS_BUILD_NUMBER: ${{ github.run_number }}
           IOS_BUNDLE_ID: io.github.rippelz.rustudio
+        shell: bash
         run: |
+          set -euo pipefail
+          echo "Memory before native build:"
+          vm_stat || true
+          memory_pressure || true
           chmod +x tools/ios/bundle.sh
           sh tools/ios/bundle.sh
+          echo "Memory after native build:"
+          vm_stat || true
+          memory_pressure || true
 
       - name: Verify IPA contents and metadata
         shell: bash
