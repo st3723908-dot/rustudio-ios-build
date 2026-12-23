@@ -328,6 +328,15 @@ jobs:
               "hide browser when another drawer opens",
           )
           mobile = replace_once(mobile, lines(
+              "            } else {",
+              "                self.mobile_ui.widget_rects.remove(\"mobile_drawer_sheet\");",
+          ), lines(
+              "            } else {",
+              "                #[cfg(target_os = \"ios\")]",
+              "                rustudio_core::ios_ffi::browser_hide();",
+              "                self.mobile_ui.widget_rects.remove(\"mobile_drawer_sheet\");",
+          ), "hide browser after drawer fully closes")
+          mobile = replace_once(mobile, lines(
               "            MobileAction::DrawerExplorer",
               "            | MobileAction::DrawerProps",
           ), lines(
@@ -568,7 +577,10 @@ jobs:
 
               func hideBrowser() {
                   let apply: () -> Void = { [weak self] in
-                      self?.browserOverlay?.isHidden = true
+                      guard let self, let browser = self.browserOverlay else { return }
+                      browser.isHidden = true
+                      browser.frame = .zero
+                      browser.removeFromSuperview()
                   }
                   if Thread.isMainThread {
                       apply()
@@ -732,6 +744,8 @@ jobs:
           grep -q '| MobileAction::DrawerBrowser' src/mobile_ui.rs
           grep -q 'WKWebView' tools/ios/Sources/IosBridge.swift
           grep -q 'root.addSubview(browser)' tools/ios/Sources/IosBridge.swift
+          grep -q 'browser.removeFromSuperview()' tools/ios/Sources/IosBridge.swift
+          grep -q 'browser_hide();' src/mobile_ui.rs
           grep -q 'canvasWidth > 0.5' tools/ios/Sources/IosBridge.swift
           grep -q 'canvas_rect = ui.ctx().content_rect()' src/mobile_ui.rs
           grep -q 'loadInitialPageIfNeeded' tools/ios/Sources/IosBridge.swift
