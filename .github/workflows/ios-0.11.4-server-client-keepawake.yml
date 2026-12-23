@@ -275,11 +275,30 @@ jobs:
               "        Self::Explorer,",
               "        Self::Browser,",
           ), "MobileDrawer list")
-          drawer_label = '            Self::Explorer => "Explorer",'
-          if mobile.count(drawer_label) != 2:
-              raise SystemExit("Expected MobileDrawer label and title mappings")
-          mobile = mobile.replace(drawer_label, drawer_label + '\n            Self::Browser => "Tab",', 1)
-          mobile = mobile.replace(drawer_label, drawer_label + '\n            Self::Browser => "Google",', 1)
+          mobile = replace_once(mobile, lines(
+              "    pub fn label(self) -> &'static str {",
+              "        match self {",
+              '            Self::Explorer => "Explorer",',
+              '            Self::Properties => "Props",',
+          ), lines(
+              "    pub fn label(self) -> &'static str {",
+              "        match self {",
+              '            Self::Explorer => "Explorer",',
+              '            Self::Browser => "Tab",',
+              '            Self::Properties => "Props",',
+          ), "MobileDrawer label")
+          mobile = replace_once(mobile, lines(
+              "    pub fn title(self) -> &'static str {",
+              "        match self {",
+              '            Self::Explorer => "Explorer",',
+              '            Self::Properties => "Properties",',
+          ), lines(
+              "    pub fn title(self) -> &'static str {",
+              "        match self {",
+              '            Self::Explorer => "Explorer",',
+              '            Self::Browser => "Google",',
+              '            Self::Properties => "Properties",',
+          ), "MobileDrawer title")
           mobile = replace_once(mobile, '            Self::Explorer => "list-tree",', lines(
               '            Self::Explorer => "list-tree",',
               '            Self::Browser => "world",',
@@ -308,6 +327,15 @@ jobs:
               ),
               "hide browser when another drawer opens",
           )
+          mobile = replace_once(mobile, lines(
+              "            MobileAction::DrawerExplorer",
+              "            | MobileAction::DrawerProps",
+          ), lines(
+              "            MobileAction::DrawerExplorer",
+              "            | MobileAction::DrawerBrowser",
+              "            | MobileAction::DrawerProps",
+          ), "mobile browser action dispatch")
+
           mobile = insert_before_line(
               mobile,
               "                                MobileDrawer::Explorer | MobileDrawer::Properties | MobileDrawer::Output",
@@ -615,7 +643,9 @@ jobs:
           set -euo pipefail
           cd source
           grep -q 'MobileDrawer::Browser' src/mobile_ui.rs
-          grep -q 'MobileAction::DrawerBrowser' crates/rustudio-core/src/mobile_layout.rs
+          grep -q 'MobileDrawer::Browser => "Tab"' src/mobile_ui.rs
+          grep -q 'MobileDrawer::Browser => "Google"' src/mobile_ui.rs
+          grep -q '| MobileAction::DrawerBrowser' src/mobile_ui.rs
           grep -q 'WKWebView' tools/ios/Sources/IosBridge.swift
           grep -q 'UIApplication.shared.isIdleTimerDisabled' tools/ios/Sources/IosBridge.swift
           grep -q 'RunType::ServerClients' src/studio_ribbon.rs
