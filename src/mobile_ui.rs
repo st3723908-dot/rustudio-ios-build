@@ -9808,6 +9808,7 @@ impl Editor {
         }
     }
 
+    // Keep native iOS overlays synchronized even after drawer close animations finish.
     fn mobile_active_drawer(&mut self, ctx: &egui::Context, screen: Rect, insets: [f32; 4], ime_h: f32, portrait: bool) {
         let ease = ease_out_cubic(self.mobile_ui.anims.drawer);
         let Some(drawer) = self.mobile_ui.open_drawer.or(self.mobile_ui.anims.last_drawer) else {
