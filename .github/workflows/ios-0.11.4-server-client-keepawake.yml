@@ -153,6 +153,9 @@ jobs:
           def insert_after_line(source, anchor, addition, description):
               return replace_once(source, anchor, anchor + "\n" + addition, description)
 
+          def insert_before_line(source, anchor, addition, description):
+              return replace_once(source, anchor, addition + "\n" + anchor, description)
+
           # Add a real action to the mobile Panels Dock, its Panels menu, and customizer.
           layout_path = Path("crates/rustudio-core/src/mobile_layout.rs")
           layout = layout_path.read_text()
@@ -305,7 +308,7 @@ jobs:
               ),
               "hide browser when another drawer opens",
           )
-          mobile = insert_after_line(
+          mobile = insert_before_line(
               mobile,
               "                                MobileDrawer::Explorer | MobileDrawer::Properties | MobileDrawer::Output",
               "                                MobileDrawer::Browser => self.mobile_browser_body(ui),",
