@@ -357,44 +357,95 @@ jobs:
               "browser drawer dispatch",
           )
 
+          mobile = replace_once(mobile, """        let scripts_expanded = drawer == MobileDrawer::Scripts
+              && (self.mobile_ui.scripts_fullscreen || scripts_typing_ime);""", """        let scripts_expanded = drawer == MobileDrawer::Scripts
+              && (self.mobile_ui.scripts_fullscreen || scripts_typing_ime);
+          let browser_expanded = drawer == MobileDrawer::Browser
+              && self.mobile_ui.wide_drawer_fullscreen;""", "browser expanded layout state")
+          mobile = replace_once(mobile, """            } else if scripts_expanded || wide_expanded {
+                  safe_top
+              } else {
+                  let frac = if wide_bottom { 0.48 } else { 0.44 };
+                  let h = (screen.height() * frac).clamp(160.0, 440.0);
+                  (bottom - h).max(safe_top)
+              };""", """            } else if scripts_expanded || wide_expanded || browser_expanded {
+                  safe_top
+              } else {
+                  let frac = if drawer == MobileDrawer::Browser { 0.72 } else if wide_bottom { 0.48 } else { 0.44 };
+                  let h = if drawer == MobileDrawer::Browser {
+                      (screen.height() * frac).clamp(300.0, 720.0)
+                  } else {
+                      (screen.height() * frac).clamp(160.0, 440.0)
+                  };
+                  (bottom - h).max(safe_top)
+              };""", "larger browser portrait height")
+          mobile = replace_once(mobile, """            let w = if scripts_expanded {
+                  avail_w
+              } else {
+                  self.mobile_ui.landscape_drawer_width(screen.width()).min(avail_w)
+              };""", """            let browser_dock_clear_width = self.mobile_ui.widget_rects
+                  .get("drawers")
+                  .map(|r| (screen.max.x - insets[2].max(4.0) - r.max.x - 10.0).max(260.0))
+                  .unwrap_or((screen.width() * 0.52).clamp(340.0, 620.0));
+              let w = if scripts_expanded || browser_expanded {
+                  avail_w
+              } else if drawer == MobileDrawer::Browser {
+                  browser_dock_clear_width.min(avail_w)
+              } else {
+                  self.mobile_ui.landscape_drawer_width(screen.width()).min(avail_w)
+              };""", "larger browser landscape width")
+          mobile = replace_once(mobile, """        let is_fullscreen_sheet = scripts_expanded || wide_expanded;""", """        let is_fullscreen_sheet = scripts_expanded || wide_expanded || browser_expanded;""", "browser expanded surface")
+          mobile = replace_once(mobile, """                            self.mobile_dock_button(ui, drawer, show_dock_label);
+                            if wide_bottom {""", """                            self.mobile_dock_button(ui, drawer, show_dock_label);
+                            if drawer == MobileDrawer::Browser {
+                                let icon = if browser_expanded { "minimize" } else { "maximize" };
+                                let tip = if browser_expanded { "Restore Browser Size" } else { "Expand Browser" };
+                                if icon_pill(ui, icon, 30.0, browser_expanded, theme::text(), tip).clicked() {
+                                    android_bridge::haptic(HapticKind::Tick);
+                                    self.mobile_ui.wide_drawer_fullscreen = !browser_expanded;
+                                }
+                            }
+                            if wide_bottom {""", "browser expand control")
+          mobile = replace_once(mobile, """            .order(if drawer == MobileDrawer::Scripts || wide_expanded {""", """            .order(if drawer == MobileDrawer::Scripts || wide_expanded || browser_expanded {""", "browser expanded layer order")
+
           browser_method = textwrap.dedent("""\
               fn mobile_browser_body(&mut self, ui: &mut egui::Ui) {
                   let canvas_rect = ui.ctx().content_rect();
                   ui.horizontal(|ui| {
                       ui.spacing_mut().item_spacing.x = 4.0;
-                      if ui.add_sized([26.0, 27.0], egui::Button::new("‹")).clicked() {
+                      if ui.add_sized([34.0, 36.0], egui::Button::new("‹")).clicked() {
                           #[cfg(target_os = "ios")]
                           rustudio_core::ios_ffi::browser_go_back();
                       }
-                      if ui.add_sized([26.0, 27.0], egui::Button::new("›")).clicked() {
+                      if ui.add_sized([34.0, 36.0], egui::Button::new("›")).clicked() {
                           #[cfg(target_os = "ios")]
                           rustudio_core::ios_ffi::browser_go_forward();
                       }
-                      if ui.add_sized([28.0, 27.0], egui::Button::new("⌂")).clicked() {
+                      if ui.add_sized([34.0, 36.0], egui::Button::new("⌂")).clicked() {
                           #[cfg(target_os = "ios")]
                           rustudio_core::ios_ffi::browser_home();
                       }
-                      let address_width = (ui.available_width() - 210.0).max(64.0);
+                      let address_width = (ui.available_width() - 244.0).max(72.0);
                       let address = ui.add_sized(
-                          [address_width, 27.0],
+                          [address_width, 36.0],
                           egui::TextEdit::singleline(&mut self.mobile_ui.browser_address)
                               .id(egui::Id::new("mobile_browser_address"))
                               .hint_text("Search Google or enter URL"),
                       );
                       let enter = address.lost_focus()
                           && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                      if ui.add_sized([38.0, 27.0], egui::Button::new("Go")).clicked() || enter {
+                      if ui.add_sized([42.0, 36.0], egui::Button::new("Go")).clicked() || enter {
                           let target = self.mobile_ui.browser_address.trim().to_owned();
                           if !target.is_empty() {
                               #[cfg(target_os = "ios")]
                               rustudio_core::ios_ffi::browser_load_url(&target);
                           }
                       }
-                      if ui.add_sized([26.0, 27.0], egui::Button::new("■")).clicked() {
+                      if ui.add_sized([32.0, 36.0], egui::Button::new("■")).clicked() {
                           #[cfg(target_os = "ios")]
                           rustudio_core::ios_ffi::browser_stop();
                       }
-                      if ui.add_sized([28.0, 27.0], egui::Button::new("↻")).clicked() {
+                      if ui.add_sized([34.0, 36.0], egui::Button::new("↻")).clicked() {
                           #[cfg(target_os = "ios")]
                           rustudio_core::ios_ffi::browser_reload();
                       }
@@ -509,7 +560,10 @@ jobs:
                   }
 
                   override init(frame: CGRect) {
-                      webView = WKWebView(frame: .zero)
+                      let configuration = WKWebViewConfiguration()
+                      configuration.allowsInlineMediaPlayback = true
+                      configuration.mediaTypesRequiringUserActionForPlayback = .all
+                      webView = WKWebView(frame: .zero, configuration: configuration)
                       super.init(frame: frame)
                       backgroundColor = UIColor(red: 0.045, green: 0.05, blue: 0.065, alpha: 1)
                       clipsToBounds = true
@@ -521,6 +575,17 @@ jobs:
                       webView.scrollView.backgroundColor = backgroundColor
                       webView.isOpaque = true
                       webView.scrollView.contentInsetAdjustmentBehavior = .never
+                      webView.scrollView.contentInset = .zero
+                      webView.scrollView.scrollIndicatorInsets = .zero
+                      webView.scrollView.isScrollEnabled = true
+                      webView.scrollView.alwaysBounceVertical = true
+                      webView.scrollView.alwaysBounceHorizontal = false
+                      webView.scrollView.isDirectionalLockEnabled = true
+                      webView.scrollView.delaysContentTouches = false
+                      webView.scrollView.canCancelContentTouches = true
+                      webView.scrollView.keyboardDismissMode = .onDrag
+                      webView.scrollView.showsVerticalScrollIndicator = true
+                      webView.scrollView.decelerationRate = .normal
                       webView.allowsBackForwardNavigationGestures = true
                       addSubview(webView)
                       NSLayoutConstraint.activate([
@@ -599,11 +664,9 @@ jobs:
 
                   guard shouldSchedule else { return }
                   let apply: () -> Void = { [weak self] in self?.applyPendingBrowserFrame() }
-                  if Thread.isMainThread {
-                      apply()
-                  } else {
-                      DispatchQueue.main.async(execute: apply)
-                  }
+                  // Always hop to the next main-queue turn, coalescing native
+                  // overlay geometry updates outside the egui render callback.
+                  DispatchQueue.main.async(execute: apply)
               }
 
               private func applyPendingBrowserFrame() {
@@ -838,6 +901,9 @@ jobs:
           grep -q 'Self::Browser => "Google"' src/mobile_ui.rs
           grep -q '| MobileAction::DrawerBrowser' src/mobile_ui.rs
           grep -q 'WKWebView' tools/ios/Sources/IosBridge.swift
+          grep -q 'scrollView.isDirectionalLockEnabled = true' tools/ios/Sources/IosBridge.swift
+          grep -q 'mediaTypesRequiringUserActionForPlayback = .all' tools/ios/Sources/IosBridge.swift
+          grep -q 'browser_expanded' src/mobile_ui.rs
           grep -q 'root.addSubview(browser)' tools/ios/Sources/IosBridge.swift
           grep -q 'browser.removeFromSuperview()' tools/ios/Sources/IosBridge.swift
           grep -q 'browser.webView.stopLoading()' tools/ios/Sources/IosBridge.swift
