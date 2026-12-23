@@ -20,7 +20,7 @@ env:
 jobs:
   ios-ipa:
     name: Build Rustudio 0.11.4 iPhone/iPad IPA
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
     timeout-minutes: 90
     steps:
       - name: Check out exact Rustudio 0.11.4 source
@@ -744,6 +744,16 @@ jobs:
         uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: '26.2'
+
+      - name: Verify macOS runner and Xcode environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Runner architecture: $(uname -m)"
+          echo "macOS version: $(sw_vers -productVersion)"
+          echo "Xcode path: $(xcode-select -p)"
+          xcodebuild -version
+          test "$(uname -m)" = "x86_64"
 
       - name: Set up Rust for ARM64 iOS
         uses: dtolnay/rust-toolchain@stable
