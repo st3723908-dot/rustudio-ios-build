@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: rustudio-0.11.4-server-client-keepawake
+  group: rustudio-0.11.4-server-client-keepawake-${{ github.sha }}
   # Keep an active macOS IPA build alive when another commit is pushed.
   # Hosted macOS runner acquisition can take several minutes during capacity pressure.
   cancel-in-progress: false
