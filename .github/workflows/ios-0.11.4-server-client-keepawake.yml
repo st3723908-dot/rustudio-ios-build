@@ -20,11 +20,12 @@ concurrency:
 
 env:
   CARGO_INCREMENTAL: 0
+  CARGO_BUILD_JOBS: 2
 
 jobs:
   ios-ipa:
     name: Build Rustudio 0.11.4 iPhone/iPad IPA
-    runs-on: macos-15
+    runs-on: macos-26-intel
     timeout-minutes: 90
     steps:
       - name: Check out exact Rustudio 0.11.4 source
@@ -801,6 +802,28 @@ jobs:
           test -n "$XCODEGEN"
           echo "$(dirname "$XCODEGEN")" >> "$GITHUB_PATH"
           "$XCODEGEN" --version
+
+      - name: Limit Xcode build parallelism
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("source/tools/ios/bundle.sh")
+          text = path.read_text()
+          anchor = "xcodebuild \\\n"
+          if text.count(anchor) != 1:
+              raise SystemExit(f"Expected one xcodebuild command, found {text.count(anchor)}")
+          text = text.replace(anchor, anchor + "    -jobs 2 \\\n", 1)
+          path.write_text(text)
+          if "xcodebuild \\\n    -jobs 2 \\\n" not in text:
+              raise SystemExit("Xcode job limit was not applied")
+          print("Configured Xcode build parallelism: 2 jobs")
+          PY
+          echo "Runner architecture: $(uname -m)"
+          echo "macOS version: $(sw_vers -productVersion)"
+          test "$(uname -m)" = "x86_64"
+
 
       - name: Validate source and Swift bridge
         shell: bash
