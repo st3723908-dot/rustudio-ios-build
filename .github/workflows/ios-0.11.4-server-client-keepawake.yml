@@ -416,21 +416,9 @@ jobs:
                           #[cfg(target_os = "ios")]
                           rustudio_core::ios_ffi::browser_home();
                       }
-                      let address_width = (ui.available_width() - 244.0).max(72.0);
-                      let address = ui.add_sized(
-                          [address_width, 36.0],
-                          egui::TextEdit::singleline(&mut self.mobile_ui.browser_address)
-                              .id(egui::Id::new("mobile_browser_address"))
-                              .hint_text("Search Google or enter URL"),
-                      );
-                      let enter = address.lost_focus()
-                          && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                      if ui.add_sized([42.0, 36.0], egui::Button::new("Go")).clicked() || enter {
-                          let target = self.mobile_ui.browser_address.trim().to_owned();
-                          if !target.is_empty() {
-                              #[cfg(target_os = "ios")]
-                              rustudio_core::ios_ffi::browser_load_url(&target);
-                          }
+                      if ui.add_sized([82.0, 36.0], egui::Button::new("URL / Search")).clicked() {
+                          #[cfg(target_os = "ios")]
+                          rustudio_core::ios_ffi::browser_prompt_address();
                       }
                       if ui.add_sized([32.0, 36.0], egui::Button::new("■")).clicked() {
                           #[cfg(target_os = "ios")]
@@ -441,18 +429,51 @@ jobs:
                           rustudio_core::ios_ffi::browser_reload();
                       }
                   });
+                  let tab_count = {
+                      #[cfg(target_os = "ios")]
+                      { rustudio_core::ios_ffi::browser_tab_count().clamp(1, 8) as usize }
+                      #[cfg(not(target_os = "ios"))]
+                      { 1usize }
+                  };
+                  let active_tab = {
+                      #[cfg(target_os = "ios")]
+                      { rustudio_core::ios_ffi::browser_active_tab().max(0) as usize }
+                      #[cfg(not(target_os = "ios"))]
+                      { 0usize }
+                  };
+                  egui::ScrollArea::horizontal()
+                      .id_salt("mobile_browser_tab_strip")
+                      .auto_shrink([false, true])
+                      .show(ui, |ui| {
+                          ui.horizontal(|ui| {
+                              for index in 0..tab_count {
+                                  ui.spacing_mut().item_spacing.x = 3.0;
+                                  if ui.add_sized(
+                                      [68.0, 30.0],
+                                      egui::Button::new(format!("Tab {}", index + 1)).selected(index == active_tab),
+                                  ).clicked() {
+                                      #[cfg(target_os = "ios")]
+                                      rustudio_core::ios_ffi::browser_select_tab(index as i32);
+                                  }
+                                  if ui.add_sized([24.0, 30.0], egui::Button::new("×")).clicked() {
+                                      #[cfg(target_os = "ios")]
+                                      rustudio_core::ios_ffi::browser_close_tab(index as i32);
+                                  }
+                              }
+                              if tab_count < 8 && ui.add_sized([34.0, 30.0], egui::Button::new("+")).clicked() {
+                                  #[cfg(target_os = "ios")]
+                                  rustudio_core::ios_ffi::browser_new_tab();
+                              }
+                          });
+                      });
                   ui.separator();
                   let browser_rect = ui.available_rect_before_wrap();
                   #[cfg(target_os = "ios")]
                   rustudio_core::ios_ffi::browser_set_frame(
-                      browser_rect.min.x,
-                      browser_rect.min.y,
-                      browser_rect.width(),
-                      browser_rect.height(),
-                      canvas_rect.min.x,
-                      canvas_rect.min.y,
-                      canvas_rect.width(),
-                      canvas_rect.height(),
+                      browser_rect.min.x, browser_rect.min.y,
+                      browser_rect.width(), browser_rect.height(),
+                      canvas_rect.min.x, canvas_rect.min.y,
+                      canvas_rect.width(), canvas_rect.height(),
                   );
                   #[cfg(not(target_os = "ios"))]
                   ui.centered_and_justified(|ui| {
@@ -462,6 +483,7 @@ jobs:
               }
 
           """).rstrip()
+
           mobile = replace_once(
               mobile,
               "    fn mobile_panel_body(&mut self, drawer: MobileDrawer, ui: &mut egui::Ui) {",
@@ -487,6 +509,12 @@ jobs:
               "    fn rustudio_ios_browser_reload();",
               "    fn rustudio_ios_browser_home();",
               "    fn rustudio_ios_browser_stop();",
+              "    fn rustudio_ios_browser_prompt_address();",
+              "    fn rustudio_ios_browser_new_tab();",
+              "    fn rustudio_ios_browser_select_tab(index: i32);",
+              "    fn rustudio_ios_browser_close_tab(index: i32);",
+              "    fn rustudio_ios_browser_tab_count() -> i32;",
+              "    fn rustudio_ios_browser_active_tab() -> i32;",
           ), "browser FFI declarations")
           wrappers = textwrap.dedent("""\
               pub fn browser_set_frame(
@@ -527,6 +555,30 @@ jobs:
 
               pub fn browser_stop() {
                   unsafe { rustudio_ios_browser_stop() };
+              }
+
+              pub fn browser_prompt_address() {
+                  unsafe { rustudio_ios_browser_prompt_address() };
+              }
+
+              pub fn browser_new_tab() {
+                  unsafe { rustudio_ios_browser_new_tab() };
+              }
+
+              pub fn browser_select_tab(index: i32) {
+                  unsafe { rustudio_ios_browser_select_tab(index) };
+              }
+
+              pub fn browser_close_tab(index: i32) {
+                  unsafe { rustudio_ios_browser_close_tab(index) };
+              }
+
+              pub fn browser_tab_count() -> i32 {
+                  unsafe { rustudio_ios_browser_tab_count() }
+              }
+
+              pub fn browser_active_tab() -> i32 {
+                  unsafe { rustudio_ios_browser_active_tab() }
               }
 
           """).rstrip()
@@ -631,15 +683,152 @@ jobs:
                   "    private var browserFrameUpdatePending = false",
                   "    private var browserFrameGeneration: UInt64 = 0",
                   "    private var pendingBrowserFrame: (x: Float, y: Float, width: Float, height: Float, canvasX: Float, canvasY: Float, canvasWidth: Float, canvasHeight: Float, generation: UInt64)?",
+                  "    private var browserTabs: [RustudioIosBrowserOverlay] = []",
+                  "    private var activeBrowserTabIndex = 0",
+                  "    private let browserTabsLock = NSLock()",
+                  "    private var browserTabCountSnapshot = 0",
+                  "    private var activeBrowserTabSnapshot = 0",
               ),
               "browser overlay retention",
           )
           native_methods = textwrap.dedent("""\
+              private func updateBrowserTabSnapshot() {
+                  browserTabsLock.lock()
+                  browserTabCountSnapshot = browserTabs.count
+                  activeBrowserTabSnapshot = activeBrowserTabIndex
+                  browserTabsLock.unlock()
+              }
+
+              func browserTabCount() -> Int {
+                  browserTabsLock.lock()
+                  let count = browserTabCountSnapshot
+                  browserTabsLock.unlock()
+                  return count
+              }
+
+              func browserActiveTab() -> Int {
+                  browserTabsLock.lock()
+                  let index = activeBrowserTabSnapshot
+                  browserTabsLock.unlock()
+                  return index
+              }
+
               private func ensureBrowserOverlay() -> RustudioIosBrowserOverlay {
                   if let browserOverlay { return browserOverlay }
                   let browser = RustudioIosBrowserOverlay(frame: .zero)
+                  browserTabs = [browser]
+                  activeBrowserTabIndex = 0
                   browserOverlay = browser
+                  updateBrowserTabSnapshot()
                   return browser
+              }
+
+              func browserNewTab() {
+                  let apply: () -> Void = { [weak self] in
+                      guard let self, self.browserTabs.count < 8 else { return }
+                      let frame = self.browserOverlay?.frame ?? .zero
+                      self.browserOverlay?.isHidden = true
+                      let tab = RustudioIosBrowserOverlay(frame: frame)
+                      self.browserTabs.append(tab)
+                      self.activeBrowserTabIndex = self.browserTabs.count - 1
+                      self.browserOverlay = tab
+                      if let root = self.activeWindow()?.rootViewController?.view {
+                          root.addSubview(tab)
+                          root.bringSubviewToFront(tab)
+                      }
+                      tab.loadInitialPageIfNeeded()
+                      self.updateBrowserTabSnapshot()
+                  }
+                  DispatchQueue.main.async(execute: apply)
+              }
+
+              func browserSelectTab(_ index: Int) {
+                  let apply: () -> Void = { [weak self] in
+                      guard let self, self.browserTabs.indices.contains(index) else { return }
+                      let frame = self.browserOverlay?.frame ?? .zero
+                      self.browserOverlay?.isHidden = true
+                      let tab = self.browserTabs[index]
+                      if let root = self.activeWindow()?.rootViewController?.view {
+                          if tab.superview !== root { root.addSubview(tab) }
+                          tab.frame = frame
+                          tab.isHidden = false
+                          root.bringSubviewToFront(tab)
+                      }
+                      self.browserOverlay = tab
+                      self.activeBrowserTabIndex = index
+                      tab.loadInitialPageIfNeeded()
+                      self.updateBrowserTabSnapshot()
+                  }
+                  DispatchQueue.main.async(execute: apply)
+              }
+
+              func browserCloseTab(_ index: Int) {
+                  let apply: () -> Void = { [weak self] in
+                      guard let self, self.browserTabs.indices.contains(index) else { return }
+                      if self.browserTabs.count == 1 {
+                          self.browserHome()
+                          return
+                      }
+                      let frame = self.browserOverlay?.frame ?? .zero
+                      let removed = self.browserTabs.remove(at: index)
+                      removed.webView.stopLoading()
+                      removed.removeFromSuperview()
+                      if self.activeBrowserTabIndex > index {
+                          self.activeBrowserTabIndex -= 1
+                      } else if self.activeBrowserTabIndex == index {
+                          self.activeBrowserTabIndex = min(index, self.browserTabs.count - 1)
+                      }
+                      let tab = self.browserTabs[self.activeBrowserTabIndex]
+                      if let root = self.activeWindow()?.rootViewController?.view {
+                          if tab.superview !== root { root.addSubview(tab) }
+                          tab.frame = frame
+                          tab.isHidden = false
+                          root.bringSubviewToFront(tab)
+                      }
+                      self.browserOverlay = tab
+                      tab.loadInitialPageIfNeeded()
+                      self.updateBrowserTabSnapshot()
+                  }
+                  DispatchQueue.main.async(execute: apply)
+              }
+
+              func browserPromptAddress() {
+                  let apply: () -> Void = { [weak self] in
+                      guard let self, let root = self.activeWindow()?.rootViewController else { return }
+                      var presenter = root
+                      while let next = presenter.presentedViewController { presenter = next }
+                      guard presenter.viewIfLoaded?.window != nil else { return }
+                      self.resignTextInputIfNeeded()
+                      self.setKeyboardAccessoryHidden(true)
+                      let alert = UIAlertController(
+                          title: "Open Website or Search",
+                          message: "Enter a web address or search phrase.",
+                          preferredStyle: .alert
+                      )
+                      alert.addTextField { [weak self] field in
+                          field.text = self?.browserOverlay?.webView.url?.absoluteString ?? "https://www.google.com"
+                          field.placeholder = "https://example.com or search"
+                          field.keyboardType = .URL
+                          field.autocapitalizationType = .none
+                          field.autocorrectionType = .no
+                          field.spellCheckingType = .no
+                          field.smartQuotesType = .no
+                          field.smartDashesType = .no
+                          field.clearButtonMode = .whileEditing
+                          field.returnKeyType = .go
+                      }
+                      alert.addAction(UIAlertAction(title: "Go", style: .default) { [weak self, weak alert] _ in
+                          self?.browserLoadURL(alert?.textFields?.first?.text ?? "")
+                          self?.setKeyboardAccessoryHidden(false)
+                      })
+                      alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { [weak self] _ in
+                          self?.setKeyboardAccessoryHidden(false)
+                      })
+                      presenter.present(alert, animated: true) {
+                          alert.textFields?.first?.becomeFirstResponder()
+                      }
+                  }
+                  DispatchQueue.main.async(execute: apply)
               }
 
               func setBrowserFrame(
@@ -877,6 +1066,36 @@ jobs:
                   RustudioIosBridge.shared.browserStop()
               }
 
+              @_cdecl("rustudio_ios_browser_prompt_address")
+              public func rustudio_ios_browser_prompt_address() {
+                  RustudioIosBridge.shared.browserPromptAddress()
+              }
+
+              @_cdecl("rustudio_ios_browser_new_tab")
+              public func rustudio_ios_browser_new_tab() {
+                  RustudioIosBridge.shared.browserNewTab()
+              }
+
+              @_cdecl("rustudio_ios_browser_select_tab")
+              public func rustudio_ios_browser_select_tab(_ index: Int32) {
+                  RustudioIosBridge.shared.browserSelectTab(Int(index))
+              }
+
+              @_cdecl("rustudio_ios_browser_close_tab")
+              public func rustudio_ios_browser_close_tab(_ index: Int32) {
+                  RustudioIosBridge.shared.browserCloseTab(Int(index))
+              }
+
+              @_cdecl("rustudio_ios_browser_tab_count")
+              public func rustudio_ios_browser_tab_count() -> Int32 {
+                  Int32(RustudioIosBridge.shared.browserTabCount())
+              }
+
+              @_cdecl("rustudio_ios_browser_active_tab")
+              public func rustudio_ios_browser_active_tab() -> Int32 {
+                  Int32(RustudioIosBridge.shared.browserActiveTab())
+              }
+
           """).rstrip()
           swift = replace_once(
               swift,
@@ -898,6 +1117,13 @@ jobs:
           grep -q 'Self::Browser => "Google"' src/mobile_ui.rs
           grep -q '| MobileAction::DrawerBrowser' src/mobile_ui.rs
           grep -q 'WKWebView' tools/ios/Sources/IosBridge.swift
+          ! grep -q 'TextEdit::singleline(&mut self.mobile_ui.browser_address)' src/mobile_ui.rs
+          grep -q 'browser_prompt_address();' src/mobile_ui.rs
+          grep -q 'browser_new_tab();' src/mobile_ui.rs
+          grep -q 'browser_select_tab(index as i32);' src/mobile_ui.rs
+          grep -q 'browserCloseTab' tools/ios/Sources/IosBridge.swift
+          grep -q 'browserTabCount' tools/ios/Sources/IosBridge.swift
+          grep -q 'browserPromptAddress' tools/ios/Sources/IosBridge.swift
           grep -q 'scrollView.isDirectionalLockEnabled = true' tools/ios/Sources/IosBridge.swift
           grep -q 'mediaTypesRequiringUserActionForPlayback = .all' tools/ios/Sources/IosBridge.swift
           grep -q 'browser_expanded' src/mobile_ui.rs
