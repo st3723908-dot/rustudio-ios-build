@@ -625,11 +625,13 @@ jobs:
           swift = insert_after_line(
               swift,
               "    private var textInputView: RustudioIosTextInputView?",
-              "    private var browserOverlay: RustudioIosBrowserOverlay?",
-              "    private let browserFrameLock = NSLock()",
-              "    private var browserFrameUpdatePending = false",
-              "    private var browserFrameGeneration: UInt64 = 0",
-              "    private var pendingBrowserFrame: (x: Float, y: Float, width: Float, height: Float, canvasX: Float, canvasY: Float, canvasWidth: Float, canvasHeight: Float, generation: UInt64)?",
+              lines(
+                  "    private var browserOverlay: RustudioIosBrowserOverlay?",
+                  "    private let browserFrameLock = NSLock()",
+                  "    private var browserFrameUpdatePending = false",
+                  "    private var browserFrameGeneration: UInt64 = 0",
+                  "    private var pendingBrowserFrame: (x: Float, y: Float, width: Float, height: Float, canvasX: Float, canvasY: Float, canvasWidth: Float, canvasHeight: Float, generation: UInt64)?",
+              ),
               "browser overlay retention",
           )
           native_methods = textwrap.dedent("""\
