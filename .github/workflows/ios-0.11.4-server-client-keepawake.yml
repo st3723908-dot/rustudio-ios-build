@@ -345,7 +345,7 @@ jobs:
 
           browser_method = textwrap.dedent("""\
               fn mobile_browser_body(&mut self, ui: &mut egui::Ui) {
-                  let canvas_rect = ui.ctx().screen_rect();
+                  let canvas_rect = ui.ctx().content_rect();
                   ui.horizontal(|ui| {
                       ui.spacing_mut().item_spacing.x = 4.0;
                       if ui.add_sized([26.0, 27.0], egui::Button::new("‹")).clicked() {
@@ -733,7 +733,7 @@ jobs:
           grep -q 'WKWebView' tools/ios/Sources/IosBridge.swift
           grep -q 'root.addSubview(browser)' tools/ios/Sources/IosBridge.swift
           grep -q 'canvasWidth > 0.5' tools/ios/Sources/IosBridge.swift
-          grep -q 'canvas_rect = ui.ctx().screen_rect()' src/mobile_ui.rs
+          grep -q 'canvas_rect = ui.ctx().content_rect()' src/mobile_ui.rs
           grep -q 'loadInitialPageIfNeeded' tools/ios/Sources/IosBridge.swift
           grep -q 'UIApplication.shared.isIdleTimerDisabled' tools/ios/Sources/IosBridge.swift
           grep -q 'RunType::ServerClients' src/studio_ribbon.rs
