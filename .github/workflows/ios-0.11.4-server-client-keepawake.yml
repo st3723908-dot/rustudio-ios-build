@@ -6,6 +6,8 @@ on:
       - build/rustudio-0.11.4-server-client-keepawake
     paths:
       - .github/workflows/ios-0.11.4-server-client-keepawake.yml
+      - tools/ios/Sources/IosBridge.swift
+      - src/mobile_ui.rs
 
 permissions:
   contents: read
@@ -556,16 +558,15 @@ jobs:
                       if browser.superview !== root {
                           browser.removeFromSuperview()
                           root.addSubview(browser)
-                      }
-                      browser.frame = requestedFrame.intersection(root.bounds)
-                      browser.isHidden = browser.frame.width < 48 || browser.frame.height < 48
-                      if !browser.isHidden {
                           root.bringSubviewToFront(browser)
+                      }
+                      let clippedFrame = requestedFrame.intersection(root.bounds)
+                      if browser.frame != clippedFrame {
+                          browser.frame = clippedFrame
+                      }
+                      browser.isHidden = clippedFrame.width < 48 || clippedFrame.height < 48
+                      if !browser.isHidden {
                           browser.loadInitialPageIfNeeded()
-                          browser.setNeedsLayout()
-                          browser.layoutIfNeeded()
-                          browser.webView.setNeedsLayout()
-                          browser.webView.layoutIfNeeded()
                       }
                   }
                   if Thread.isMainThread {
@@ -579,6 +580,7 @@ jobs:
                   let apply: () -> Void = { [weak self] in
                       guard let self, let browser = self.browserOverlay else { return }
                       browser.isHidden = true
+                      browser.webView.stopLoading()
                       browser.frame = .zero
                       browser.removeFromSuperview()
                   }
@@ -745,6 +747,8 @@ jobs:
           grep -q 'WKWebView' tools/ios/Sources/IosBridge.swift
           grep -q 'root.addSubview(browser)' tools/ios/Sources/IosBridge.swift
           grep -q 'browser.removeFromSuperview()' tools/ios/Sources/IosBridge.swift
+          grep -q 'browser.webView.stopLoading()' tools/ios/Sources/IosBridge.swift
+          ! grep -q 'browser.webView.layoutIfNeeded()' tools/ios/Sources/IosBridge.swift
           grep -q 'browser_hide();' src/mobile_ui.rs
           grep -q 'canvasWidth > 0.5' tools/ios/Sources/IosBridge.swift
           grep -q 'canvas_rect = ui.ctx().content_rect()' src/mobile_ui.rs
