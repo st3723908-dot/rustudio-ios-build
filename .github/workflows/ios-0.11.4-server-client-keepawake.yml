@@ -1109,6 +1109,205 @@ jobs:
           print("Added the dock-sized native WKWebView and Google search handling.")
           PY
 
+      - name: Add Roblox sub-place management to MCP
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd source
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def replace_once(path, old, new, label):
+              p = Path(path)
+              source = p.read_text()
+              count = source.count(old)
+              if count != 1:
+                  raise SystemExit(f"{label}: expected one insertion anchor, found {count}")
+              p.write_text(source.replace(old, new, 1))
+
+          # Register a native-only MCP module for listing, creating and renaming places.
+          replace_once(
+              "src/mcp/mod.rs",
+              '#[cfg(not(target_arch = "wasm32"))]\nmod monetization;\n',
+              '#[cfg(not(target_arch = "wasm32"))]\nmod monetization;\n#[cfg(not(target_arch = "wasm32"))]\nmod places;\n',
+              "MCP places module",
+          )
+
+          # Expose the missing actions in tools/list, with read/write permission metadata.
+          tool_entries = r'''    tool!("list_sub_places", Read, false, false,
+                  "Lists every place in a Roblox experience, including the start place. Uses the open place's experience by default; pass universe_id to select another experience. Requires a signed-in Roblox account with access to the experience.",
+                  r#"{"universe_id": {"type": "integer", "minimum": 1, "description": "Experience universe ID (defaults to the open Roblox place's universe)"}}"#, []),
+              tool!("create_sub_place", Places, true, false,
+                  "Creates a real Roblox sub-place inside an existing experience using the signed-in account. Pass universe_id to select the experience, or omit it to use the open place's experience. After creation, call open_roblox_place with the returned place_id to build the sub-place; then publish the open place using the normal publish action. Creating the place does not publish its contents.",
+                  r#"{"name": {"type": "string", "minLength": 1, "description": "Name for the new place"}, "universe_id": {"type": "integer", "minimum": 1, "description": "Target experience universe ID (defaults to the open Roblox place's universe)"}}"#, ["name"]),
+              tool!("rename_sub_place", Places, true, false,
+                  "Renames an existing Roblox place in an experience using the signed-in account. This changes its Roblox place name; it does not change the place's contents.",
+                  r#"{"place_id": {"type": "integer", "minimum": 1, "description": "Roblox place ID to rename"}, "name": {"type": "string", "minLength": 1, "description": "New place name"}}"#, ["place_id", "name"]),
+          '''
+          replace_once(
+              "src/mcp/tools.rs",
+              '    tool!("save_place", Places, true, false,',
+              tool_entries + '    tool!("save_place", Places, true, false,',
+              "MCP place tool definitions",
+          )
+
+          # These APIs are native-only, just like the existing Roblox account tools.
+          replace_once(
+              "src/mcp/tools.rs",
+              '                | "save_place"\n',
+              '                | "save_place"\n'
+              '                | "list_sub_places"\n'
+              '                | "create_sub_place"\n'
+              '                | "rename_sub_place"\n',
+              "native-only MCP place tools",
+          )
+
+          # Wire tool calls into the existing editor dispatcher.
+          replace_once(
+              "src/mcp/exec.rs",
+              '            "open_roblox_place" => self.mcp_open_roblox(a),\n'
+              '            "join_team_create" => self.mcp_join(a),\n',
+              '            "open_roblox_place" => self.mcp_open_roblox(a),\n'
+              '            "join_team_create" => self.mcp_join(a),\n'
+              '            #[cfg(not(target_arch = "wasm32"))]\n'
+              '            "list_sub_places" => self.mcp_list_sub_places(a),\n'
+              '            #[cfg(not(target_arch = "wasm32"))]\n'
+              '            "create_sub_place" => self.mcp_create_sub_place(a),\n'
+              '            #[cfg(not(target_arch = "wasm32"))]\n'
+              '            "rename_sub_place" => self.mcp_rename_sub_place(a),\n',
+              "MCP place dispatch",
+          )
+
+          places_source = r'''//! MCP actions for creating and managing Roblox experience places.
+
+          use super::badges::spawn_bg_json;
+          use super::Step;
+          use crate::app::Editor;
+          use rustudio_account::{CloudApi, Endpoints};
+          use serde_json::{json, Value as J};
+
+          type R<T> = Result<T, String>;
+
+          fn place_name(a: &J) -> R<String> {
+              a.get("name")
+                  .and_then(J::as_str)
+                  .map(str::trim)
+                  .filter(|name| !name.is_empty())
+                  .map(str::to_owned)
+                  .ok_or_else(|| "name must be a non-empty string".to_owned())
+          }
+
+          fn place_id(a: &J) -> R<u64> {
+              a.get("place_id")
+                  .and_then(J::as_u64)
+                  .filter(|id| *id > 0)
+                  .ok_or_else(|| "place_id must be a positive integer".to_owned())
+          }
+
+          impl Editor {
+              /// Lists all places in an experience, marking its root/start place.
+              pub(crate) fn mcp_list_sub_places(&self, a: &J) -> R<Step> {
+                  let universe_id = self.mcp_resolve_universe_id(a)?;
+                  let (session, _) = self.mcp_roblox_session()?;
+
+                  spawn_bg_json("list_sub_places", 90, move || {
+                      let api = CloudApi::new(session, Endpoints::default(), None);
+                      let root_place_id = api.universe_root_place_id(universe_id).ok().flatten();
+                      let places = api.places(universe_id).map_err(|e| e.0)?;
+                      let rows: Vec<J> = places
+                          .into_iter()
+                          .map(|place| {
+                              json!({
+                                  "place_id": place.id,
+                                  "universe_id": place.universe_id,
+                                  "name": place.name,
+                                  "is_start_place": root_place_id == Some(place.id),
+                              })
+                          })
+                          .collect();
+
+                      Ok(json!({
+                          "universe_id": universe_id,
+                          "root_place_id": root_place_id,
+                          "count": rows.len(),
+                          "places": rows,
+                      }))
+                  })
+              }
+
+              /// Creates a Roblox place under an existing experience.
+              pub(crate) fn mcp_create_sub_place(&self, a: &J) -> R<Step> {
+                  let universe_id = self.mcp_resolve_universe_id(a)?;
+                  let name = place_name(a)?;
+                  let (session, _) = self.mcp_roblox_session()?;
+
+                  spawn_bg_json("create_sub_place", 120, move || {
+                      let api = CloudApi::new(session, Endpoints::default(), None);
+                      let id = api.create_place(universe_id, &name).map_err(|e| e.0)?;
+                      Ok(json!({
+                          "created": true,
+                          "universe_id": universe_id,
+                          "place_id": id,
+                          "name": name,
+                          "next_tool": "open_roblox_place",
+                          "next_tool_arguments": { "place_id": id },
+                          "message": "The Roblox place now exists. Open it with open_roblox_place, build its contents, then publish the open place.",
+                      }))
+                  })
+              }
+
+              /// Renames an existing Roblox place.
+              pub(crate) fn mcp_rename_sub_place(&self, a: &J) -> R<Step> {
+                  let id = place_id(a)?;
+                  let name = place_name(a)?;
+                  let (session, _) = self.mcp_roblox_session()?;
+
+                  spawn_bg_json("rename_sub_place", 90, move || {
+                      let api = CloudApi::new(session, Endpoints::default(), None);
+                      api.rename_place(id, &name).map_err(|e| e.0)?;
+                      Ok(json!({
+                          "renamed": true,
+                          "place_id": id,
+                          "name": name,
+                      }))
+                  })
+              }
+          }
+          '''
+          places_path = Path("src/mcp/places.rs")
+          if places_path.exists():
+              raise SystemExit("src/mcp/places.rs already exists; refusing to overwrite")
+          places_path.write_text(places_source)
+
+          # Extend the existing registry test so missing registrations fail fast.
+          replace_once(
+              "src/mcp/tools.rs",
+              '        assert!(find("team_create_commit_drafts").is_some_and(|t| t.group == Group::Live));\n',
+              '        assert!(find("team_create_commit_drafts").is_some_and(|t| t.group == Group::Live));\n'
+              '        assert!(find("list_sub_places").is_some_and(|t| t.group == Group::Read));\n'
+              '        assert!(find("create_sub_place").is_some_and(|t| t.group == Group::Places && t.write));\n'
+              '        assert!(find("rename_sub_place").is_some_and(|t| t.group == Group::Places && t.write));\n',
+              "MCP place tool registry tests",
+          )
+
+          print("Added list_sub_places, create_sub_place and rename_sub_place to the native MCP.")
+          PY
+
+      - name: Validate Roblox sub-place MCP tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd source
+          grep -q 'mod places;' src/mcp/mod.rs
+          grep -q '"list_sub_places"' src/mcp/tools.rs
+          grep -q '"create_sub_place"' src/mcp/tools.rs
+          grep -q '"rename_sub_place"' src/mcp/tools.rs
+          grep -q 'mcp_create_sub_place' src/mcp/exec.rs
+          grep -q 'api.create_place(universe_id, &name)' src/mcp/places.rs
+          grep -q 'api.places(universe_id)' src/mcp/places.rs
+          grep -q 'api.rename_place(id, &name)' src/mcp/places.rs
+          echo "Roblox sub-place MCP registration and account API wiring verified."
+
       - name: Validate docked browser and existing iOS features
         shell: bash
         run: |
