@@ -1308,6 +1308,93 @@ jobs:
           grep -q 'api.rename_place(id, &name)' src/mcp/places.rs
           echo "Roblox sub-place MCP registration and account API wiring verified."
 
+      - name: Expand Roblox MCP model and publishing actions
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd source
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def replace_once(path, old, new, label):
+              p = Path(path)
+              text = p.read_text()
+              count = text.count(old)
+              if count != 1:
+                  raise SystemExit(f"{label}: expected one anchor, found {count}")
+              p.write_text(text.replace(old, new, 1))
+
+          # create_model is a semantic alias over Rustudio's existing instance
+          # creation engine. It creates a Model (or caller-selected class) under
+          # the requested parent; callers can add parts/scripts with create_instance.
+          model_tool = '''    tool!("create_model", Edit, true, true,
+                  "Creates a Model container (or another requested Instance class) in the open place. Use class Model for a model, then create its parts and descendants with create_instance and set_properties. Defaults parent to Workspace when omitted.",
+                  r#"{"parent": PATH, "class": {"type": "string", "default": "Model"}, "name": {"type": "string"}, "properties": {"type": "object"}}"#, []),
+          '''
+          replace_once(
+              "src/mcp/tools.rs",
+              '    tool!("create_instance", Edit, true, true,',
+              model_tool + '    tool!("create_instance", Edit, true, true,',
+              "create_model registry",
+          )
+
+          # publish_asset exposes the existing signed-in upload pipeline under a
+          # clear publish action name, preserving its type override, group and update support.
+          publish_tool = '''    tool!("publish_asset", Places, true, false,
+                  "Publishes a local asset file to Roblox using the signed-in account. Supports the same verified upload types as upload_asset: Decal, Image, Audio, Model and Animation. Use asset_type to choose the type; asset_id updates an existing asset. For batch uploads use upload_assets.",
+                  r#"{"file": {"type": "string", "description": "Absolute local file path"}, "display_name": {"type": "string"}, "description": {"type": "string"}, "asset_type": {"enum": ["Decal", "Image", "Audio", "Model", "Animation"]}, "group_id": {"type": "integer", "minimum": 1}, "asset_id": {"type": "integer", "minimum": 1}, "expected_price": {"type": "integer", "minimum": 0}, "resolve_image_id": {"type": "boolean"}}"#, ["file"]),
+          '''
+          replace_once(
+              "src/mcp/tools.rs",
+              '    tool!("upload_asset", Places, true, false,',
+              publish_tool + '    tool!("upload_asset", Places, true, false,',
+              "publish_asset registry",
+          )
+
+          replace_once(
+              "src/mcp/exec.rs",
+              '            "create_instance" => self.mcp_writable().and_then(|_| self.mcp_create(a)).map(Into::into),\n',
+              '            "create_instance" | "create_model" => self.mcp_writable().and_then(|_| self.mcp_create(a)).map(Into::into),\n',
+              "create_model dispatch",
+          )
+          replace_once(
+              "src/mcp/exec.rs",
+              '            "upload_asset" => self.mcp_upload_asset(a),\n',
+              '            "publish_asset" | "upload_asset" => self.mcp_upload_asset(a),\n',
+              "publish_asset dispatch",
+          )
+
+          # Include aliases in the registry's unit test.
+          replace_once(
+              "src/mcp/tools.rs",
+              '        assert!(find("team_create_commit_drafts").is_some_and(|t| t.group == Group::Live));\n',
+              '        assert!(find("team_create_commit_drafts").is_some_and(|t| t.group == Group::Live));\n'
+              '        assert!(find("create_model").is_some_and(|t| t.group == Group::Edit && t.write));\n'
+              '        assert!(find("publish_asset").is_some_and(|t| t.group == Group::Places && t.write));\n',
+              "model and publish registry tests",
+          )
+
+          print("Registered create_model and publish_asset using existing tested Rustudio engines.")
+          PY
+
+      - name: Validate expanded Roblox MCP surface
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd source
+          grep -q '"create_model"' src/mcp/tools.rs
+          grep -q '"publish_asset"' src/mcp/tools.rs
+          grep -q '"create_instance" | "create_model"' src/mcp/exec.rs
+          grep -q '"publish_asset" | "upload_asset"' src/mcp/exec.rs
+          grep -q 'tool!("bee_open"' src/mcp/tools.rs
+          grep -q 'tool!("bee_edit"' src/mcp/tools.rs
+          grep -q 'tool!("bee_sample"' src/mcp/tools.rs
+          grep -q 'tool!("bee_seek"' src/mcp/tools.rs
+          grep -q 'tool!("bee_clip"' src/mcp/tools.rs
+          grep -q 'tool!("upload_assets"' src/mcp/tools.rs
+          grep -q 'tool!("insert_model"' src/mcp/tools.rs
+          echo "Model creation, asset publishing, batch upload, model insertion and animation tools verified."
+
       - name: Validate docked browser and existing iOS features
         shell: bash
         run: |
