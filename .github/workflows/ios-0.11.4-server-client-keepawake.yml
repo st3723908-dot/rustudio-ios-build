@@ -2476,3 +2476,5 @@ jobs:
           path: source/target/ios/rustudio-0.11.4-ios.ipa
           if-no-files-found: error
           retention-days: 14
+
+# Re-run after MCP compiler compatibility correction.
