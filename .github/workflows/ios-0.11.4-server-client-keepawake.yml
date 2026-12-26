@@ -1420,6 +1420,34 @@ jobs:
                   "Performs a read-only hygiene audit of a place subtree (Workspace by default): class counts, model/part/script totals, empty models, invalid or extreme part sizes, unanchored parts, empty scripts, duplicate sibling names and actionable warnings. This is a structural audit, not a guarantee that game logic is correct.",
                   r#"{"path": PATH, "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum issue paths to return; default 50"}}"#, [])
           '''
+          more_tools = r'''
+              tool!("create_part", Edit, true, true,
+                  "Creates a production-ready BasePart with explicit dimensions, position, material, color and physics defaults. Validates geometry through the normal property resolver. Use this instead of raw create_instance when an AI is authoring visible geometry.",
+                  r#"{"parent": PATH, "name": {"type": "string"}, "class": {"enum": ["Part", "MeshPart", "WedgePart", "CornerWedgePart", "TrussPart"]}, "position": VEC3, "size": VEC3, "color": VEC3, "material": {"type": "string"}, "shape": {"enum": ["Block", "Ball", "Cylinder"]}, "anchored": {"type": "boolean"}, "can_collide": {"type": "boolean"}}"#, []),
+              tool!("create_script", Edit, true, true,
+                  "Creates Script, LocalScript or ModuleScript only after compiling the supplied Luau source. A syntax error prevents insertion. The new script is inserted with its source in one operation.",
+                  r#"{"parent": PATH, "class": {"enum": ["Script", "LocalScript", "ModuleScript"]}, "name": {"type": "string"}, "source": {"type": "string", "maxLength": 200000}}"#, ["parent", "source"]),
+              tool!("create_light", Edit, true, true,
+                  "Creates a PointLight, SpotLight or SurfaceLight with explicit brightness, range, color and shadow settings. Uses class-appropriate property validation before insertion.",
+                  r#"{"parent": PATH, "class": {"enum": ["PointLight", "SpotLight", "SurfaceLight"]}, "name": {"type": "string"}, "brightness": {"type": "number", "minimum": 0, "maximum": 100}, "range": {"type": "number", "minimum": 0, "maximum": 2048}, "color": VEC3, "shadows": {"type": "boolean"}}"#, ["parent"]),
+              tool!("create_sound", Edit, true, true,
+                  "Creates a configured Sound instance. Accepts an existing Roblox asset ID or rbxassetid URI, validates volume and playback settings, and never starts playback automatically.",
+                  r#"{"parent": PATH, "name": {"type": "string"}, "sound_id": {"type": "string"}, "volume": {"type": "number", "minimum": 0, "maximum": 10}, "playback_speed": {"type": "number", "minimum": 0.01, "maximum": 20}, "looped": {"type": "boolean"}}"#, ["parent"]),
+              tool!("create_ui", Edit, true, true,
+                  "Builds a ScreenGui hierarchy from a declarative item list and inserts it in one undoable operation. Each item specifies class, name, parent_index (0 = ScreenGui, later indexes refer to earlier items) and normal property values. Creates a named, reusable UI hierarchy instead of unrelated loose GUI objects.",
+                  r#"{"parent": PATH, "name": {"type": "string"}, "display_order": {"type": "integer"}, "reset_on_spawn": {"type": "boolean"}, "items": {"type": "array", "maxItems": 100, "items": {"type": "object", "required": ["class"], "properties": {"class": {"type": "string"}, "name": {"type": "string"}, "parent_index": {"type": "integer", "minimum": 0}, "properties": {"type": "object"}}}}}"#, ["items"]),
+              tool!("validate_scripts", Read, false, false,
+                  "Compiles scripts in a subtree with Rustudio's Luau compiler and returns a per-script report with error line and message. Read-only; does not execute scripts. Use before Play or publishing.",
+                  r#"{"path": PATH, "limit": {"type": "integer", "minimum": 1, "maximum": 200}}"#, []),
+              tool!("batch_move_instances", Edit, true, true,
+                  "Moves a set of non-overlapping instances under one parent in a single undoable reparent operation. Rejects invalid paths, services, ancestor/descendant selections and parenting cycles before changing anything.",
+                  r#"{"paths": {"type": "array", "minItems": 1, "maxItems": 100, "items": PATH}, "parent": PATH}"#, ["paths", "parent"]),
+              tool!("cleanup_empty_models", Edit, true, true,
+                  "Finds Models in a subtree that contain no BaseParts. Defaults to a dry-run listing; apply=true removes only outermost empty Model roots in one undoable operation. Never removes scripts or parts from a non-empty model.",
+                  r#"{"path": PATH, "apply": {"type": "boolean", "description": "Default false"}, "limit": {"type": "integer", "minimum": 1, "maximum": 500}}"#, [])
+          '''
+          model_tools += "\n" + more_tools
+
           replace_once(
               "src/mcp/tools.rs",
               '    tool!("clone_instance", Edit, true, true,',
@@ -1436,6 +1464,14 @@ jobs:
                       "batch_set_properties" => self.mcp_writable().and_then(|_| self.mcp_batch_set_properties(a)).map(Into::into),
                       "set_model_primary_part" => self.mcp_writable().and_then(|_| self.mcp_set_model_primary_part(a)).map(Into::into),
                       "audit_place" => self.mcp_audit_place(a).map(Into::into),
+                      "create_part" => self.mcp_writable().and_then(|_| self.mcp_create_part(a)).map(Into::into),
+                      "create_script" => self.mcp_writable().and_then(|_| self.mcp_create_script(a)).map(Into::into),
+                      "create_light" => self.mcp_writable().and_then(|_| self.mcp_create_light(a)).map(Into::into),
+                      "create_sound" => self.mcp_writable().and_then(|_| self.mcp_create_sound(a)).map(Into::into),
+                      "create_ui" => self.mcp_writable().and_then(|_| self.mcp_create_ui(a)).map(Into::into),
+                      "validate_scripts" => self.mcp_validate_scripts(a).map(Into::into),
+                      "batch_move_instances" => self.mcp_writable().and_then(|_| self.mcp_batch_move_instances(a)).map(Into::into),
+                      "cleanup_empty_models" => self.mcp_cleanup_empty_models(a).map(Into::into),
           '''
           replace_once(
               "src/mcp/exec.rs",
@@ -1901,6 +1937,321 @@ jobs:
               }
 
           '''
+          more_methods = r'''
+              fn mcp_create_part(&mut self, a: &J) -> R<ToolResult> {
+                  let class = s(a, "class").unwrap_or("Part");
+                  if !class_exists(class) || !rustudio_core::doc::is_a(class, "BasePart") {
+                      return Err(format!("{class:?} is not a supported BasePart class"));
+                  }
+                  let mut props = a.get("properties").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+                  if let Some(v) = a.get("position") { props.insert("Position".into(), v.clone()); }
+                  if let Some(v) = a.get("size") { props.insert("Size".into(), v.clone()); }
+                  if let Some(v) = a.get("color") { props.insert("Color".into(), v.clone()); }
+                  if let Some(v) = a.get("material") { props.insert("Material".into(), v.clone()); }
+                  if let Some(v) = a.get("shape") { props.insert("Shape".into(), v.clone()); }
+                  if let Some(v) = a.get("anchored") { props.insert("Anchored".into(), v.clone()); }
+                  if let Some(v) = a.get("can_collide") { props.insert("CanCollide".into(), v.clone()); }
+                  props.entry("Size").or_insert_with(|| json!([4.0, 1.0, 4.0]));
+                  props.entry("Anchored").or_insert_with(|| json!(true));
+                  props.entry("CanCollide").or_insert_with(|| json!(true));
+                  props.entry("CanQuery").or_insert_with(|| json!(true));
+                  props.entry("CanTouch").or_insert_with(|| json!(true));
+                  props.entry("Material").or_insert_with(|| json!("SmoothPlastic"));
+                  props.entry("Color").or_insert_with(|| json!([0.38, 0.42, 0.48]));
+                  props.entry("CastShadow").or_insert_with(|| json!(true));
+                  let args = json!({
+                      "parent": s(a, "parent").unwrap_or("Workspace"),
+                      "class": class,
+                      "name": s(a, "name").unwrap_or("Part"),
+                      "properties": J::Object(props)
+                  });
+                  let result = self.mcp_create(&args)?;
+                  self.mcp_flush_live_edits();
+                  Ok(result)
+              }
+
+              fn mcp_create_script(&mut self, a: &J) -> R<ToolResult> {
+                  let parent = self.mcp_resolve(s(a, "parent").unwrap_or("ServerScriptService"))?;
+                  let class = s(a, "class").unwrap_or("Script");
+                  if !matches!(class, "Script" | "LocalScript" | "ModuleScript") {
+                      return Err("class must be Script, LocalScript or ModuleScript".into());
+                  }
+                  let source = req(a, "source")?;
+                  if source.len() > 200_000 { return Err("source exceeds 200000 bytes".into()); }
+
+                  let checked = self.mcp_get_bytecode(&json!({"source": source, "mode": "bytecode", "max_lines": 1}))?;
+                  let report_text = checked.content.first()
+                      .and_then(|v| v.get("text"))
+                      .and_then(J::as_str)
+                      .ok_or("Luau compiler returned no validation report")?;
+                  let report: J = serde_json::from_str(report_text).map_err(|e| format!("invalid compiler report: {e}"))?;
+                  if report.get("ok").and_then(J::as_bool) != Some(true) {
+                      let err = report.get("error").cloned().unwrap_or(J::Null);
+                      return Err(format!("Luau compilation failed; script was not created: {err}"));
+                  }
+
+                  let name = s(a, "name").unwrap_or(class);
+                  let mut builder = InstanceBuilder::new(class).with_name(name);
+                  builder.add_property(ustr("Source"), Variant::String(source.to_string()));
+                  let r = self.game.doc.insert(parent, builder);
+                  if self.game.doc.class_of(r).is_none() { return Err("script could not be created".into()); }
+                  self.mcp_sync_buffer(r, source.to_string());
+                  self.mcp_flush_live_edits();
+                  Ok(ToolResult::json(&json!({
+                      "path": tree::path(&self.game.doc, r),
+                      "id": tree::id(r),
+                      "compiled": true,
+                      "lines": source.lines().count()
+                  })))
+              }
+
+              fn mcp_create_light(&mut self, a: &J) -> R<ToolResult> {
+                  let class = s(a, "class").unwrap_or("PointLight");
+                  if !matches!(class, "PointLight" | "SpotLight" | "SurfaceLight") {
+                      return Err("class must be PointLight, SpotLight or SurfaceLight".into());
+                  }
+                  let mut props = a.get("properties").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+                  if let Some(v) = a.get("brightness") { props.insert("Brightness".into(), v.clone()); }
+                  if let Some(v) = a.get("range") { props.insert("Range".into(), v.clone()); }
+                  if let Some(v) = a.get("color") { props.insert("Color".into(), v.clone()); }
+                  if let Some(v) = a.get("shadows") { props.insert("Shadows".into(), v.clone()); }
+                  props.entry("Brightness").or_insert_with(|| json!(1.0));
+                  props.entry("Range").or_insert_with(|| json!(16.0));
+                  props.entry("Shadows").or_insert_with(|| json!(true));
+                  let args = json!({
+                      "parent": req(a, "parent")?,
+                      "class": class,
+                      "name": s(a, "name").unwrap_or("Light"),
+                      "properties": J::Object(props)
+                  });
+                  let result = self.mcp_create(&args)?;
+                  self.mcp_flush_live_edits();
+                  Ok(result)
+              }
+
+              fn mcp_create_sound(&mut self, a: &J) -> R<ToolResult> {
+                  let mut props = a.get("properties").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+                  if let Some(v) = a.get("sound_id") {
+                      let raw = v.as_str().ok_or("sound_id must be a string")?.trim();
+                      if raw.is_empty() || raw.len() > 256 { return Err("sound_id must contain 1 to 256 characters".into()); }
+                      let normalized = if raw.starts_with("rbxassetid://") { raw.to_string() }
+                          else if raw.chars().all(|c| c.is_ascii_digit()) { format!("rbxassetid://{raw}") }
+                          else { return Err("sound_id must be a numeric asset ID or rbxassetid:// URI".into()); };
+                      props.insert("SoundId".into(), json!(normalized));
+                  }
+                  if let Some(v) = a.get("volume") { props.insert("Volume".into(), v.clone()); }
+                  if let Some(v) = a.get("playback_speed") { props.insert("PlaybackSpeed".into(), v.clone()); }
+                  if let Some(v) = a.get("looped") { props.insert("Looped".into(), v.clone()); }
+                  props.entry("Volume").or_insert_with(|| json!(0.5));
+                  props.entry("PlaybackSpeed").or_insert_with(|| json!(1.0));
+                  props.entry("Looped").or_insert_with(|| json!(false));
+                  props.entry("Playing").or_insert_with(|| json!(false));
+                  let args = json!({
+                      "parent": req(a, "parent")?,
+                      "class": "Sound",
+                      "name": s(a, "name").unwrap_or("Sound"),
+                      "properties": J::Object(props)
+                  });
+                  let result = self.mcp_create(&args)?;
+                  self.mcp_flush_live_edits();
+                  Ok(result)
+              }
+
+              fn mcp_create_ui(&mut self, a: &J) -> R<ToolResult> {
+                  let name = s(a, "name").unwrap_or("GeneratedUI").trim();
+                  if name.is_empty() || name.len() > 100 { return Err("UI name must contain 1 to 100 characters".into()); }
+                  let entries = a.get("items").and_then(J::as_array).ok_or("items must be an array")?;
+                  if entries.is_empty() || entries.len() > 100 { return Err("items must contain between 1 and 100 GUI objects".into()); }
+                  let parent = match s(a, "parent") {
+                      Some(path) => self.mcp_resolve(path)?,
+                      None => self.mcp_resolve("StarterGui")?,
+                  };
+                  let mut scratch = rustudio_core::doc::Document::new_place();
+                  let root_parent = scratch.default_parent();
+                  let mut root_builder = InstanceBuilder::new("ScreenGui").with_name(name);
+                  let mut root_props = serde_json::Map::new();
+                  root_props.insert("ResetOnSpawn".into(), a.get("reset_on_spawn").cloned().unwrap_or(json!(false)));
+                  root_props.insert("DisplayOrder".into(), a.get("display_order").cloned().unwrap_or(json!(5)));
+                  root_props.insert("IgnoreGuiInset".into(), json!(true));
+                  let (root_values, root_rename) = Self::mcp_resolve_props("ScreenGui", &root_props)?;
+                  if root_rename.is_some() { return Err("ScreenGui cannot be renamed through properties".into()); }
+                  for (key, value) in root_values { root_builder.add_property(ustr(&key), value); }
+                  let root = scratch.insert(root_parent, root_builder);
+                  let mut refs = vec![root];
+                  let mut classes = vec!["ScreenGui".to_string()];
+
+                  for (index, entry) in entries.iter().enumerate() {
+                      let obj = entry.as_object().ok_or_else(|| format!("items[{index}] must be an object"))?;
+                      let class = obj.get("class").and_then(J::as_str).ok_or_else(|| format!("items[{index}].class is required"))?;
+                      if !class_exists(class) || rustudio_core::doc::is_a(class, "BasePart") || rustudio_core::doc::is_a(class, "LuaSourceContainer") {
+                          return Err(format!("items[{index}].class {class:?} is not an allowed GUI instance class"));
+                      }
+                      let parent_index = obj.get("parent_index").and_then(J::as_u64).unwrap_or(0) as usize;
+                      if parent_index >= refs.len() { return Err(format!("items[{index}].parent_index must refer to ScreenGui or an earlier item")); }
+                      let parent_class = &classes[parent_index];
+                      if rustudio_core::doc::is_a(class, "GuiObject") && !matches!(parent_class.as_str(), "ScreenGui" | "Frame" | "ScrollingFrame" | "CanvasGroup" | "ViewportFrame") {
+                          return Err(format!("items[{index}]: GuiObject parent must be a GUI container, got {parent_class}"));
+                      }
+                      if rustudio_core::doc::is_a(class, "UIComponent") && !rustudio_core::doc::is_a(parent_class, "GuiObject") {
+                          return Err(format!("items[{index}]: UIComponent parent must be a GuiObject"));
+                      }
+                      let empty = serde_json::Map::new();
+                      let props = obj.get("properties").and_then(J::as_object).unwrap_or(&empty);
+                      let (resolved, rename) = Self::mcp_resolve_props(class, props)?;
+                      let item_name = obj.get("name").and_then(J::as_str).filter(|n| !n.trim().is_empty())
+                          .or(rename.as_deref()).unwrap_or(class);
+                      let mut builder = InstanceBuilder::new(class).with_name(item_name);
+                      for (key, value) in resolved { builder.add_property(ustr(&key), value); }
+                      let child = scratch.insert(refs[parent_index], builder);
+                      refs.push(child);
+                      classes.push(class.to_string());
+                  }
+
+                  let bytes = scratch.copy(&[root]).ok_or("could not serialize generated ScreenGui")?;
+                  let inserted = self.game.doc.paste(&bytes, parent, "Create UI (MCP)");
+                  let gui = *inserted.first().ok_or("generated ScreenGui could not be inserted")?;
+                  self.mcp_flush_live_edits();
+                  Ok(ToolResult::json(&json!({
+                      "path": tree::path(&self.game.doc, gui),
+                      "id": tree::id(gui),
+                      "objects_created": entries.len() + 1,
+                      "gui_objects": entries.len(),
+                      "undo": "One undo removes the complete ScreenGui."
+                  })))
+              }
+
+              fn mcp_validate_scripts(&self, a: &J) -> R<ToolResult> {
+                  let root = self.mcp_resolve(s(a, "path").unwrap_or("game"))?;
+                  let limit = a.get("limit").and_then(J::as_u64).unwrap_or(100).clamp(1, 200) as usize;
+                  let doc = &self.game.doc;
+                  let scripts: Vec<Ref> = doc.dom.descendants_of(root)
+                      .filter(|i| rustudio_core::doc::is_a(i.class.as_str(), "LuaSourceContainer"))
+                      .map(|i| i.referent()).take(limit).collect();
+                  let mut passed = Vec::new();
+                  let mut failed = Vec::new();
+                  let mut no_source = Vec::new();
+                  for r in scripts.iter().copied() {
+                      let path = tree::path(doc, r);
+                      let check = match self.mcp_get_bytecode(&json!({"path": path, "mode": "bytecode", "max_lines": 1})) {
+                          Ok(v) => v,
+                          Err(e) => { failed.push(json!({"path": path, "message": e})); continue; }
+                      };
+                      let raw = check.content.first().and_then(|v| v.get("text")).and_then(J::as_str).unwrap_or("{}");
+                      let report: J = serde_json::from_str(raw).unwrap_or(J::Null);
+                      if report.get("ok").and_then(J::as_bool) == Some(true) {
+                          passed.push(path);
+                      } else if report.get("error").is_some() {
+                          failed.push(json!({"path": path, "error": report.get("error")}));
+                      } else {
+                          no_source.push(path);
+                      }
+                  }
+                  Ok(ToolResult::json(&json!({
+                      "scanned": scripts.len(),
+                      "passed": passed.len(),
+                      "failed": failed.len(),
+                      "without_source": no_source,
+                      "passed_paths": passed,
+                      "errors": failed,
+                      "truncated": scripts.len() == limit,
+                      "note": "Compilation checks syntax and bytecode generation only. It does not prove runtime behavior."
+                  })))
+              }
+
+              fn mcp_batch_move_instances(&mut self, a: &J) -> R<ToolResult> {
+                  let parent = self.mcp_resolve(req(a, "parent")?)?;
+                  let paths = a.get("paths").and_then(J::as_array).ok_or("paths must be an array")?;
+                  if paths.is_empty() || paths.len() > 100 { return Err("paths must contain between 1 and 100 instance paths".into()); }
+                  let mut refs = Vec::<Ref>::new();
+                  let mut seen = std::collections::HashSet::new();
+                  for (index, item) in paths.iter().enumerate() {
+                      let p = item.as_str().ok_or_else(|| format!("paths[{index}] must be a string"))?;
+                      let r = self.mcp_resolve(p)?;
+                      if !seen.insert(r) { return Err(format!("duplicate instance path {p:?}")); }
+                      if !self.game.doc.can_edit_structure(r) { return Err(format!("{p} cannot be reparented")); }
+                      if r == parent || self.game.doc.is_ancestor(r, parent) { return Err(format!("moving {p} would create a parenting cycle")); }
+                      refs.push(r);
+                  }
+                  for i in 0..refs.len() {
+                      for j in (i + 1)..refs.len() {
+                          if self.game.doc.is_ancestor(refs[i], refs[j]) || self.game.doc.is_ancestor(refs[j], refs[i]) {
+                              return Err("paths cannot contain both an ancestor and its descendant".into());
+                          }
+                      }
+                  }
+                  let moved = self.game.doc.reparent(&refs, parent);
+                  if moved != refs.len() { return Err(format!("only {moved} of {} requested instances moved", refs.len())); }
+                  self.mcp_flush_live_edits();
+                  Ok(ToolResult::json(&json!({
+                      "moved": moved,
+                      "parent": tree::path(&self.game.doc, parent),
+                      "paths": refs.iter().map(|r| tree::path(&self.game.doc, *r)).collect::<Vec<_>>()
+                  })))
+              }
+
+              fn mcp_cleanup_empty_models(&mut self, a: &J) -> R<ToolResult> {
+                  let root = self.mcp_resolve(s(a, "path").unwrap_or("Workspace"))?;
+                  let apply = flag(a, "apply", false);
+                  if apply { self.mcp_writable()?; }
+                  let limit = a.get("limit").and_then(J::as_u64).unwrap_or(100).clamp(1, 500) as usize;
+                  let doc = &self.game.doc;
+                  let candidates: Vec<Ref> = doc.dom.descendants_of(root)
+                      .filter(|i| rustudio_core::doc::is_a(i.class.as_str(), "Model"))
+                      .filter(|i| !doc.dom.descendants_of(i.referent()).any(|child| rustudio_core::doc::is_a(child.class.as_str(), "BasePart")))
+                      .map(|i| i.referent()).collect();
+                  let outermost: Vec<Ref> = candidates.iter().copied()
+                      .filter(|r| !candidates.iter().copied().any(|other| other != *r && doc.is_ancestor(other, *r)))
+                      .take(limit).collect();
+                  let preview = outermost.iter().map(|r| tree::path(doc, *r)).collect::<Vec<_>>();
+                  let removed = if apply { self.game.doc.remove(&outermost) } else { 0 };
+                  if apply { self.mcp_flush_live_edits(); }
+                  Ok(ToolResult::json(&json!({
+                      "empty_model_roots": preview,
+                      "count": outermost.len(),
+                      "applied": apply,
+                      "instances_removed": removed,
+                      "note": "Dry-run by default. Removal includes descendants of each listed empty Model."
+                  })))
+              }
+          '''
+          methods += "\n" + more_methods
+
+          # Fix Rustudio source API types used by the new model toolkit. The DOM
+          # returns Ustr and owned Variants here, not borrowed &str / references.
+          for old, new in [
+              ('input.entry("Size".into())', 'input.entry("Size")'),
+              ('input.entry("Anchored".into())', 'input.entry("Anchored")'),
+              ('input.entry("CanCollide".into())', 'input.entry("CanCollide")'),
+              ('input.entry("CanQuery".into())', 'input.entry("CanQuery")'),
+              ('input.entry("CanTouch".into())', 'input.entry("CanTouch")'),
+              ('input.entry("CastShadow".into())', 'input.entry("CastShadow")'),
+              ('input.entry("Material".into())', 'input.entry("Material")'),
+              ('input.entry("Color".into())', 'input.entry("Color")'),
+              ('rustudio_core::doc::is_a(root_class, "Model")', 'rustudio_core::doc::is_a(root_class.as_str(), "Model")'),
+              ('Some(Variant::Float32(v)) => *v as f64', 'Some(Variant::Float32(v)) => v as f64'),
+              ('Some(Variant::Float64(v)) => *v', 'Some(Variant::Float64(v)) => v'),
+              ('doc.dom.get_by_ref(*r).is_some()', 'doc.dom.get_by_ref(r).is_some()'),
+              ('doc.class_of(root).is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart"))', 'doc.class_of(root).is_some_and(|c| rustudio_core::doc::is_a(c.as_str(), "BasePart"))'),
+              ('if !rustudio_core::doc::is_a(class, "BasePart") { continue; }', 'if !rustudio_core::doc::is_a(class.as_str(), "BasePart") { continue; }'),
+              ('rustudio_core::doc::is_a(c, "BasePart")', 'rustudio_core::doc::is_a(c.as_str(), "BasePart")'),
+              ('Self::mcp_resolve_props(class, &props)?', 'Self::mcp_resolve_props(class.as_str(), &props)?'),
+              ('rustudio_core::doc::is_a(model_class, "Model")', 'rustudio_core::doc::is_a(model_class.as_str(), "Model")'),
+              ('rustudio_core::doc::is_a(part_class, "BasePart")', 'rustudio_core::doc::is_a(part_class.as_str(), "BasePart")'),
+          ]:
+              methods = methods.replace(old, new)
+
+          # Registry unit tests verify every new tool name is exposed.
+          more_names = '        for name in ["build_model", "validate_model", "optimize_model", "colorize_model", "layout_model", "batch_set_properties", "set_model_primary_part", "audit_place", "create_part", "create_script", "create_light", "create_sound", "create_ui", "validate_scripts", "batch_move_instances", "cleanup_empty_models"] {\n            assert!(find(name).is_some(), "missing MCP tool {name}");\n        }\n'
+          old_names = '        for name in ["build_model", "validate_model", "optimize_model", "colorize_model", "layout_model", "batch_set_properties", "set_model_primary_part", "audit_place"] {\n            assert!(find(name).is_some(), "missing MCP tool {name}");\n        }\n'
+          if old_names not in Path("src/mcp/tools.rs").read_text():
+              raise SystemExit("Could not locate previous MCP registry coverage test")
+          test_path = Path("src/mcp/tools.rs")
+          test_src = test_path.read_text().replace(old_names, more_names)
+          test_path.write_text(test_src)
+          print("Added eight more specialized tools for parts, scripts, lights, sounds, UI, validation, batch moves and safe cleanup.")
+          PY
+
+          '''
           replace_once(
               "src/mcp/exec.rs",
               "    fn mcp_clone(&mut self, a: &J) -> R<ToolResult> {",
@@ -1939,7 +2290,7 @@ jobs:
         run: |
           set -euo pipefail
           cd source
-          for tool in build_model validate_model optimize_model colorize_model layout_model batch_set_properties set_model_primary_part audit_place; do
+          for tool in build_model validate_model optimize_model colorize_model layout_model batch_set_properties set_model_primary_part audit_place create_part create_script create_light create_sound create_ui validate_scripts batch_move_instances cleanup_empty_models; do
             grep -Fq "$tool" src/mcp/tools.rs
             grep -Fq "$tool" src/mcp/exec.rs
           done
