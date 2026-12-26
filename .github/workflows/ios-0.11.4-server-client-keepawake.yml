@@ -2251,7 +2251,6 @@ jobs:
           print("Added eight more specialized tools for parts, scripts, lights, sounds, UI, validation, batch moves and safe cleanup.")
           PY
 
-          '''
           replace_once(
               "src/mcp/exec.rs",
               "    fn mcp_clone(&mut self, a: &J) -> R<ToolResult> {",
