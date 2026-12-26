@@ -2251,8 +2251,6 @@ jobs:
               raise SystemExit("MCP quality registry coverage appears to have already been inserted")
           test_path.write_text(test_src.replace(registry_anchor, registry_anchor + more_names, 1))
           print("Added eight more specialized tools for parts, scripts, lights, sounds, UI, validation, batch moves and safe cleanup.")
-          PY
-
           replace_once(
               "src/mcp/exec.rs",
               "    fn mcp_clone(&mut self, a: &J) -> R<ToolResult> {",
