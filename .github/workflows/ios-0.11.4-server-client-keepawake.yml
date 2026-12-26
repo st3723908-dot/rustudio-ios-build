@@ -2214,6 +2214,11 @@ jobs:
                   })))
               }
           '''
+          # Apply this exact conversion to the injected optimizer method before it is merged.
+          more_methods = more_methods.replace(
+              'if !rustudio_core::doc::is_a(class, "BasePart") { continue; }',
+              'if !rustudio_core::doc::is_a(class.as_str(), "BasePart") { continue; }',
+          )
           methods += "\n" + more_methods
 
           # Fix Rustudio source API types used by the new model toolkit. The DOM
