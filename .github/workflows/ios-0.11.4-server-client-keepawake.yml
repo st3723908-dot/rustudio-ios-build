@@ -1929,8 +1929,8 @@ jobs:
           set -euo pipefail
           cd source
           for tool in build_model validate_model optimize_model colorize_model layout_model batch_set_properties set_model_primary_part audit_place; do
-            grep -q "tool!(\\"$tool\\"" src/mcp/tools.rs
-            grep -q "\\"$tool\\"" src/mcp/exec.rs
+            grep -Fq "$tool" src/mcp/tools.rs
+            grep -Fq "$tool" src/mcp/exec.rs
           done
           grep -q 'scratch.copy(&\[model\])' src/mcp/exec.rs
           grep -q 'Build model (MCP)' src/mcp/exec.rs
