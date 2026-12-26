@@ -1937,7 +1937,7 @@ jobs:
           grep -q 'One undo restores all targeted properties' src/mcp/exec.rs
           grep -q 'quality_score' src/mcp/exec.rs
           grep -q 'dry-run' src/mcp/tools.rs
-          echo "Model assembly, atomic batch editing, quality audit, styling and optimization checks passed."
+          echo "MCP toolkit validation passed: model assembly, atomic batch editing, quality audit, styling and optimization checks."
 
       - name: Validate expanded Roblox MCP surface
         shell: bash
