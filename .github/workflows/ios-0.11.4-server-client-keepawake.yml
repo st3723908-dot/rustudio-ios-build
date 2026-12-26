@@ -1920,6 +1920,17 @@ jobs:
               "model-quality MCP registry tests",
           )
 
+          # Teach every connected model-capable agent to use a quality-first
+          # pipeline rather than producing unstructured primitive piles.
+          server_path = Path("src/mcp/server.rs")
+          server = server_path.read_text()
+          guidance_anchor = "Use undo for place edits."
+          if server.count(guidance_anchor) != 2:
+              raise SystemExit(f"Expected two MCP instruction anchors, found {server.count(guidance_anchor)}")
+          guidance = """ Model quality protocol: inspect the target with get_tree and get_properties before editing. For authored models, plan a readable silhouette and proportions, then build a named hierarchy with primary, secondary and detail forms; vary part sizes and shapes deliberately, use a restrained coordinated palette, and choose materials intentionally. Do not create a pile of identical default Parts. Specify Size, Position or CFrame, Color, Material and Shape wherever they matter. For organic or complex silhouettes, prefer inserting a verified .rbxm/.rbxmx or MeshPart asset instead of approximating it with dozens of cubes. After building, call validate_model and screenshot, fix the reported issues, and iterate. Use colorize_model for a consistent palette, set_model_primary_part for stable model pivots, optimize_model with apply=false before applying changes, layout_model with apply=false before rearranging authored geometry, and audit_place for scene-wide hygiene. build_model creates one undoable Model group."""
+          server = server.replace(guidance_anchor, guidance_anchor + guidance)
+          server_path.write_text(server)
+          print("Added quality-first model assembly instructions to MCP initialize guidance.")
           print("Added 8 dedicated model-building, validation, optimization, layout, color and batch-edit MCP tools.")
           PY
 
