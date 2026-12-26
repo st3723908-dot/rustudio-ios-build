@@ -2220,6 +2220,13 @@ jobs:
               'if !rustudio_core::doc::is_a(class.as_str(), "BasePart") { continue; }',
           )
           methods += "\n" + more_methods
+          # Normalize the optimizer's Ustr class before injecting the Rust methods.
+          optimizer_bad = 'is_a(class, "BasePart") { continue; }'
+          optimizer_good = 'is_a(class.as_str(), "BasePart") { continue; }'
+          if optimizer_bad in methods:
+              methods = methods.replace(optimizer_bad, optimizer_good)
+          if optimizer_bad in methods:
+              raise SystemExit("Optimizer Ustr conversion was not applied")
 
           # Fix Rustudio source API types used by the new model toolkit. The DOM
           # returns Ustr and owned Variants here, not borrowed &str / references.
