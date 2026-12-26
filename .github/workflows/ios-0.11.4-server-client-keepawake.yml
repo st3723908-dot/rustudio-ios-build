@@ -1445,7 +1445,6 @@ jobs:
           )
 
           methods = r'''
-              #[cfg(not(target_arch = "wasm32"))]
               fn mcp_build_model(&mut self, a: &J) -> R<ToolResult> {
                   let parent = match s(a, "parent") {
                       Some(p) => self.mcp_resolve(p)?,
