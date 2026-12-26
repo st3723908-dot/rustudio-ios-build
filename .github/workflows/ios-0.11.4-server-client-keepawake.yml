@@ -1418,7 +1418,7 @@ jobs:
                   r#"{"model": PATH, "part": PATH}"#, ["model", "part"]),
               tool!("audit_place", Read, false, false,
                   "Performs a read-only hygiene audit of a place subtree (Workspace by default): class counts, model/part/script totals, empty models, invalid or extreme part sizes, unanchored parts, empty scripts, duplicate sibling names and actionable warnings. This is a structural audit, not a guarantee that game logic is correct.",
-                  r#"{"path": PATH, "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum issue paths to return; default 50"}}"#, [])
+                  r#"{"path": PATH, "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum issue paths to return; default 50"}}"#, []),
           '''
           more_tools = r'''
               tool!("create_part", Edit, true, true,
@@ -1444,7 +1444,7 @@ jobs:
                   r#"{"paths": {"type": "array", "minItems": 1, "maxItems": 100, "items": PATH}, "parent": PATH}"#, ["paths", "parent"]),
               tool!("cleanup_empty_models", Edit, true, true,
                   "Finds Models in a subtree that contain no BaseParts. Defaults to a dry-run listing; apply=true removes only outermost empty Model roots in one undoable operation. Never removes scripts or parts from a non-empty model.",
-                  r#"{"path": PATH, "apply": {"type": "boolean", "description": "Default false"}, "limit": {"type": "integer", "minimum": 1, "maximum": 500}}"#, [])
+                  r#"{"path": PATH, "apply": {"type": "boolean", "description": "Default false"}, "limit": {"type": "integer", "minimum": 1, "maximum": 500}}"#, []),
           '''
           model_tools += "\n" + more_tools
 
@@ -2232,7 +2232,6 @@ jobs:
               ('Some(Variant::Float64(v)) => *v', 'Some(Variant::Float64(v)) => v'),
               ('doc.dom.get_by_ref(*r).is_some()', 'doc.dom.get_by_ref(r).is_some()'),
               ('doc.class_of(root).is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart"))', 'doc.class_of(root).is_some_and(|c| rustudio_core::doc::is_a(c.as_str(), "BasePart"))'),
-              ('if !rustudio_core::doc::is_a(class, "BasePart") { continue; }', 'if !rustudio_core::doc::is_a(class.as_str(), "BasePart") { continue; }'),
               ('rustudio_core::doc::is_a(c, "BasePart")', 'rustudio_core::doc::is_a(c.as_str(), "BasePart")'),
               ('Self::mcp_resolve_props(class, &props)?', 'Self::mcp_resolve_props(class.as_str(), &props)?'),
               ('rustudio_core::doc::is_a(model_class, "Model")', 'rustudio_core::doc::is_a(model_class.as_str(), "Model")'),
