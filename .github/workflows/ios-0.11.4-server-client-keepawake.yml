@@ -2233,7 +2233,7 @@ jobs:
               ('doc.dom.get_by_ref(*r).is_some()', 'doc.dom.get_by_ref(r).is_some()'),
               ('doc.class_of(root).is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart"))', 'doc.class_of(root).is_some_and(|c| rustudio_core::doc::is_a(c.as_str(), "BasePart"))'),
               ('rustudio_core::doc::is_a(c, "BasePart")', 'rustudio_core::doc::is_a(c.as_str(), "BasePart")'),
-              ('rustudio_core::doc::is_a(class, "BasePart")', 'rustudio_core::doc::is_a(class.as_str(), "BasePart")'),
+              ('let Some(class) = doc.class_of(r) else { continue };\n                      if !rustudio_core::doc::is_a(class, "BasePart")', 'let Some(class) = doc.class_of(r) else { continue };\n                      if !rustudio_core::doc::is_a(class.as_str(), "BasePart")'),
               ('Self::mcp_resolve_props(class, &props)?', 'Self::mcp_resolve_props(class.as_str(), &props)?'),
               ('rustudio_core::doc::is_a(model_class, "Model")', 'rustudio_core::doc::is_a(model_class.as_str(), "Model")'),
               ('rustudio_core::doc::is_a(part_class, "BasePart")', 'rustudio_core::doc::is_a(part_class.as_str(), "BasePart")'),
