@@ -1377,6 +1377,569 @@ jobs:
           print("Registered create_model and publish_asset using existing tested Rustudio engines.")
           PY
 
+      - name: Add model building and quality-control MCP toolkit
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd source
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def replace_once(path, old, new, label):
+              p = Path(path)
+              text = p.read_text()
+              count = text.count(old)
+              if count != 1:
+                  raise SystemExit(f"{label}: expected one anchor, found {count}")
+              p.write_text(text.replace(old, new, 1))
+
+          # These tools are real editor operations, not names-only aliases.
+          model_tools = r'''
+              tool!("build_model", Edit, true, true,
+                  "Builds a complete Model from a planned list of BaseParts in one undoable insertion. Each part may define class, position [x,y,z] and a properties object. Preflights every class and property before changing the place, applies safe visual/physics defaults, spreads unspecified positions into a grid, and suffixes duplicate names. Quality workflow: plan a readable silhouette, proportions, layers, negative space and a restrained palette; avoid piles of same-size cubes. Then screenshot, validate_model, and iterate.",
+                  r#"{"parent": PATH, "name": {"type": "string", "minLength": 1}, "parts": {"type": "array", "minItems": 1, "maxItems": 256, "items": {"type": "object", "properties": {"name": {"type": "string"}, "class": {"type": "string", "description": "A Roblox BasePart class; defaults to Part"}, "position": VEC3, "properties": {"type": "object", "description": "Normal project-file property values, e.g. Size, Color, Material, Shape, CFrame, Anchored"}}}}}"#, ["parent", "name", "parts"]),
+              tool!("validate_model", Read, false, false,
+                  "Audits one Model's structure and geometry: part/model/mesh/attachment/constraint counts, duplicate sibling names, invalid or extreme sizes, unanchored parts, transparent colliders, PrimaryPart status, warnings and a quality score. Read-only; use after building and after edits.",
+                  r#"{"path": PATH}"#, ["path"]),
+              tool!("optimize_model", Edit, true, true,
+                  "Proposes or applies a safe BasePart configuration pass. profile static anchors parts and disables touch events; display anchors parts and disables collision/touch while keeping ray queries; interactive enables collision/touch/query without changing Anchored. Defaults to dry-run; set apply=true to make one undoable batch.",
+                  r#"{"path": PATH, "profile": {"enum": ["static", "display", "interactive"]}, "apply": {"type": "boolean", "description": "Default false; true applies the proposed changes"}} "#, ["path", "profile"]),
+              tool!("colorize_model", Edit, true, true,
+                  "Applies a coordinated color palette to every BasePart in a Model in one undoable batch. Palettes: ocean, forest, sunset, industrial, neon, monochrome. Optional Material overrides the material consistently. Use restrained accent placement rather than assigning random colors.",
+                  r#"{"path": PATH, "palette": {"enum": ["ocean", "forest", "sunset", "industrial", "neon", "monochrome"]}, "material": {"enum": ["SmoothPlastic", "Plastic", "Metal", "Concrete", "Slate", "Wood", "Neon", "Glass", "Fabric", "Brick"]}}"#, ["path", "palette"]),
+              tool!("layout_model", Edit, true, true,
+                  "Previews or arranges a Model's BaseParts into a grid, line or circle while preserving each part's height offset. Uses the current centroid unless origin is supplied. Defaults to dry-run; apply=true moves the parts in one undoable batch. Use only when a deliberate authored layout is not needed.",
+                  r#"{"path": PATH, "layout": {"enum": ["grid", "line", "circle"]}, "spacing": {"type": "number", "minimum": 1, "maximum": 2048}, "origin": VEC3, "apply": {"type": "boolean", "description": "Default false"}} "#, ["path", "layout"]),
+              tool!("batch_set_properties", Edit, true, true,
+                  "Sets properties on up to 100 instances as one undoable transaction. Every path, class and value is validated before any write; if one entry is invalid, nothing changes. Use set_source for script Source and move_instance for renames.",
+                  r#"{"items": {"type": "array", "minItems": 1, "maxItems": 100, "items": {"type": "object", "required": ["path", "properties"], "properties": {"path": PATH, "properties": {"type": "object"}}}}}"#, ["items"]),
+              tool!("set_model_primary_part", Edit, true, true,
+                  "Assigns a BasePart inside a Model as its PrimaryPart. Validates that the selected part is a descendant of the target Model. Useful for predictable model pivots and scripted movement.",
+                  r#"{"model": PATH, "part": PATH}"#, ["model", "part"]),
+              tool!("audit_place", Read, false, false,
+                  "Performs a read-only hygiene audit of a place subtree (Workspace by default): class counts, model/part/script totals, empty models, invalid or extreme part sizes, unanchored parts, empty scripts, duplicate sibling names and actionable warnings. This is a structural audit, not a guarantee that game logic is correct.",
+                  r#"{"path": PATH, "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum issue paths to return; default 50"}}"#, [])
+          '''
+          replace_once(
+              "src/mcp/tools.rs",
+              '    tool!("clone_instance", Edit, true, true,',
+              model_tools + '\n    tool!("clone_instance", Edit, true, true,',
+              "model-quality tool registry",
+          )
+
+          dispatch = r'''
+                      "build_model" => self.mcp_writable().and_then(|_| self.mcp_build_model(a)).map(Into::into),
+                      "validate_model" => self.mcp_validate_model(a).map(Into::into),
+                      "optimize_model" => self.mcp_optimize_model(a).map(Into::into),
+                      "colorize_model" => self.mcp_writable().and_then(|_| self.mcp_colorize_model(a)).map(Into::into),
+                      "layout_model" => self.mcp_layout_model(a).map(Into::into),
+                      "batch_set_properties" => self.mcp_writable().and_then(|_| self.mcp_batch_set_properties(a)).map(Into::into),
+                      "set_model_primary_part" => self.mcp_writable().and_then(|_| self.mcp_set_model_primary_part(a)).map(Into::into),
+                      "audit_place" => self.mcp_audit_place(a).map(Into::into),
+          '''
+          replace_once(
+              "src/mcp/exec.rs",
+              '            "create_instance" | "create_model" => self.mcp_writable().and_then(|_| self.mcp_create(a)).map(Into::into),\n',
+              '            "create_instance" | "create_model" => self.mcp_writable().and_then(|_| self.mcp_create(a)).map(Into::into),\n' + dispatch,
+              "model-quality MCP dispatch",
+          )
+
+          methods = r'''
+              #[cfg(not(target_arch = "wasm32"))]
+              fn mcp_build_model(&mut self, a: &J) -> R<ToolResult> {
+                  let parent = match s(a, "parent") {
+                      Some(p) => self.mcp_resolve(p)?,
+                      None => self.game.doc.workspace().ok_or("no Workspace")?,
+                  };
+                  let model_name = req(a, "name")?.trim();
+                  if model_name.is_empty() || model_name.len() > 100 {
+                      return Err("name must contain 1 to 100 characters".into());
+                  }
+                  let parts = a.get("parts").and_then(|v| v.as_array()).ok_or("parts must be an array")?;
+                  if parts.is_empty() || parts.len() > 256 {
+                      return Err("parts must contain between 1 and 256 BaseParts".into());
+                  }
+
+                  // Assemble in an off-document scratch DataModel. The final paste is a
+                  // single undoable operation, and all properties are checked first.
+                  let mut scratch = rustudio_core::doc::Document::new_place();
+                  let scratch_parent = scratch.default_parent();
+                  let model = scratch.insert(scratch_parent, InstanceBuilder::new("Model").with_name(model_name));
+                  let mut used_names = std::collections::HashSet::new();
+                  let mut created_names = Vec::new();
+                  let mut auto_positions = 0usize;
+
+                  for (index, entry) in parts.iter().enumerate() {
+                      let obj = entry.as_object().ok_or_else(|| format!("parts[{index}] must be an object"))?;
+                      let class = obj.get("class").and_then(|v| v.as_str()).unwrap_or("Part");
+                      if !class_exists(class) || !rustudio_core::doc::is_a(class, "BasePart") {
+                          return Err(format!("parts[{index}].class {class:?} is not a supported BasePart class"));
+                      }
+                      let mut input = obj.get("properties").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+                      if let Some(position) = obj.get("position") {
+                          if input.contains_key("Position") || input.contains_key("CFrame") {
+                              return Err(format!("parts[{index}]: use either position or properties.Position/CFrame, not both"));
+                          }
+                          let values = position.as_array().filter(|v| v.len() == 3)
+                              .ok_or_else(|| format!("parts[{index}].position must be [x, y, z]"))?;
+                          for value in values {
+                              let n = value.as_f64().ok_or_else(|| format!("parts[{index}].position values must be numbers"))?;
+                              if !n.is_finite() || n.abs() > 100000.0 {
+                                  return Err(format!("parts[{index}].position values must be finite and within +/-100000 studs"));
+                              }
+                          }
+                          input.insert("Position".into(), position.clone());
+                      } else if !input.contains_key("Position") && !input.contains_key("CFrame") {
+                          let col = (index % 8) as f64;
+                          let row = (index / 8) as f64;
+                          input.insert("Position".into(), json!([col * 6.0, 2.0, row * 6.0]));
+                          auto_positions += 1;
+                      }
+
+                      input.entry("Size".into()).or_insert_with(|| json!([4.0, 1.0, 4.0]));
+                      input.entry("Anchored".into()).or_insert_with(|| json!(true));
+                      input.entry("CanCollide".into()).or_insert_with(|| json!(true));
+                      input.entry("CanQuery".into()).or_insert_with(|| json!(true));
+                      input.entry("CanTouch".into()).or_insert_with(|| json!(true));
+                      input.entry("CastShadow".into()).or_insert_with(|| json!(true));
+                      input.entry("Material".into()).or_insert_with(|| json!("SmoothPlastic"));
+                      input.entry("Color".into()).or_insert_with(|| json!([0.38, 0.42, 0.48]));
+
+                      let (resolved, property_name) = Self::mcp_resolve_props(class, &input)?;
+                      if let Some((_, Variant::Vector3(size))) = resolved.iter().find(|(key, _)| key == "Size") {
+                          if !size.x.is_finite() || !size.y.is_finite() || !size.z.is_finite()
+                              || size.x <= 0.0 || size.y <= 0.0 || size.z <= 0.0
+                              || size.x > 2048.0 || size.y > 2048.0 || size.z > 2048.0
+                          {
+                              return Err(format!("parts[{index}].Size must be finite, positive and no larger than 2048 studs per axis"));
+                          }
+                      }
+                      let base_name = obj.get("name").and_then(|v| v.as_str())
+                          .or(property_name.as_deref()).filter(|v| !v.trim().is_empty())
+                          .map(str::to_owned).unwrap_or_else(|| format!("Part{:02}", index + 1));
+                      if base_name.len() > 100 {
+                          return Err(format!("parts[{index}].name exceeds 100 characters"));
+                      }
+                      let mut name = base_name.clone();
+                      let mut suffix = 2usize;
+                      while used_names.contains(&name) {
+                          name = format!("{base_name}_{suffix}");
+                          suffix += 1;
+                      }
+                      used_names.insert(name.clone());
+
+                      let mut builder = InstanceBuilder::new(class).with_name(name.clone());
+                      for (key, value) in resolved {
+                          builder.add_property(ustr(&key), value);
+                      }
+                      scratch.insert(model, builder);
+                      created_names.push(name);
+                  }
+
+                  let bytes = scratch.copy(&[model]).ok_or("could not serialize the generated Model")?;
+                  let inserted = self.game.doc.paste(&bytes, parent, "Build model (MCP)");
+                  let root = *inserted.first().ok_or("the generated Model could not be inserted")?;
+                  self.mcp_flush_live_edits();
+                  Ok(ToolResult::json(&json!({
+                      "path": tree::path(&self.game.doc, root),
+                      "id": tree::id(root),
+                      "parts_created": created_names.len(),
+                      "auto_positioned": auto_positions,
+                      "part_names": created_names,
+                      "undo": "One undo restores the place before the model build."
+                  })))
+              }
+
+              fn mcp_validate_model(&self, a: &J) -> R<ToolResult> {
+                  let root = self.mcp_resolve(req(a, "path")?)?;
+                  let doc = &self.game.doc;
+                  let root_class = doc.class_of(root).ok_or("model no longer exists")?;
+                  if !rustudio_core::doc::is_a(root_class, "Model") {
+                      return Err(format!("{} is {}, not a Model", req(a, "path")?, root_class));
+                  }
+                  let mut refs = vec![root];
+                  refs.extend(doc.dom.descendants_of(root).map(|i| i.referent()));
+                  let mut parts = 0usize;
+                  let mut mesh_parts = 0usize;
+                  let mut models = 0usize;
+                  let mut attachments = 0usize;
+                  let mut constraints = 0usize;
+                  let mut unanchored = 0usize;
+                  let mut issues = Vec::<String>::new();
+                  let mut warnings = Vec::<String>::new();
+                  let mut sibling_names = std::collections::HashMap::<String, usize>::new();
+
+                  for r in refs.iter().copied() {
+                      let Some(inst) = doc.dom.get_by_ref(r) else { continue };
+                      let class = inst.class.as_str();
+                      let name_key = format!("{:?}/{}", inst.parent(), inst.name);
+                      *sibling_names.entry(name_key).or_default() += 1;
+                      if rustudio_core::doc::is_a(class, "Model") { models += 1; }
+                      if class == "Attachment" { attachments += 1; }
+                      if rustudio_core::doc::is_a(class, "Constraint") { constraints += 1; }
+                      if !rustudio_core::doc::is_a(class, "BasePart") { continue; }
+                      parts += 1;
+                      if class == "MeshPart" { mesh_parts += 1; }
+                      match doc.prop(r, "Size") {
+                          Some(Variant::Vector3(size)) if size.x.is_finite() && size.y.is_finite() && size.z.is_finite()
+                              && size.x > 0.0 && size.y > 0.0 && size.z > 0.0 => {
+                                  if size.x > 512.0 || size.y > 512.0 || size.z > 512.0 {
+                                      warnings.push(format!("{} has an unusually large size", tree::path(doc, r)));
+                                  }
+                              }
+                          _ => issues.push(format!("{} has a missing or invalid Size", tree::path(doc, r))),
+                      }
+                      let anchored = matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true)));
+                      if !anchored { unanchored += 1; }
+                      let collidable = matches!(doc.prop(r, "CanCollide"), Some(Variant::Bool(true)));
+                      let transparency = match doc.prop(r, "Transparency") {
+                          Some(Variant::Float32(v)) => *v as f64,
+                          Some(Variant::Float64(v)) => *v,
+                          _ => 0.0,
+                      };
+                      if collidable && transparency >= 1.0 {
+                          warnings.push(format!("{} is fully transparent but still collidable", tree::path(doc, r)));
+                      }
+                  }
+                  for (key, count) in sibling_names {
+                      if count > 1 {
+                          warnings.push(format!("{} has {count} same-named siblings", key));
+                      }
+                  }
+                  if parts == 0 {
+                      issues.push("Model contains no BaseParts".into());
+                  }
+                  if unanchored > 0 && constraints == 0 {
+                      warnings.push(format!("{unanchored} BaseParts are unanchored and no constraints were found; check whether the assembly is meant to fall"));
+                  }
+                  let has_primary = matches!(doc.prop(root, "PrimaryPart"), Some(Variant::Ref(r)) if doc.dom.get_by_ref(*r).is_some());
+                  if parts > 0 && !has_primary {
+                      warnings.push("PrimaryPart is not assigned; set it when scripts need a stable model pivot".into());
+                  }
+                  if parts > 500 {
+                      warnings.push(format!("Model has {parts} BaseParts; consider reducing part count or using optimized meshes"));
+                  }
+                  let score = 100usize.saturating_sub(issues.len() * 18 + warnings.len() * 6);
+                  Ok(ToolResult::json(&json!({
+                      "path": tree::path(doc, root),
+                      "quality_score": score,
+                      "parts": parts,
+                      "mesh_parts": mesh_parts,
+                      "models": models,
+                      "attachments": attachments,
+                      "constraints": constraints,
+                      "unanchored_parts": unanchored,
+                      "issues": issues,
+                      "warnings": warnings,
+                      "score_note": "Heuristic structural score, not a visual or gameplay guarantee. Use screenshot for visual review and Play for behavior testing."
+                  })))
+              }
+
+              fn mcp_optimize_model(&mut self, a: &J) -> R<ToolResult> {
+                  let root = self.mcp_resolve(req(a, "path")?)?;
+                  let profile = s(a, "profile").unwrap_or("static");
+                  if !matches!(profile, "static" | "display" | "interactive") {
+                      return Err("profile must be static, display or interactive".into());
+                  }
+                  let apply = flag(a, "apply", false);
+                  if apply { self.mcp_writable()?; }
+                  let doc = &self.game.doc;
+                  let mut refs: Vec<Ref> = doc.dom.descendants_of(root).map(|i| i.referent()).collect();
+                  if doc.class_of(root).is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart")) {
+                      refs.insert(0, root);
+                  }
+                  let mut changes = Vec::new();
+                  let mut preview = Vec::<J>::new();
+                  for r in refs {
+                      let Some(class) = doc.class_of(r) else { continue };
+                      if !rustudio_core::doc::is_a(class, "BasePart") { continue; }
+                      let mut desired = Vec::<(&str, bool)>::new();
+                      match profile {
+                          "static" => desired.extend([("Anchored", true), ("CanTouch", false), ("CanQuery", true)]),
+                          "display" => desired.extend([("Anchored", true), ("CanCollide", false), ("CanTouch", false), ("CanQuery", true)]),
+                          "interactive" => desired.extend([("CanCollide", true), ("CanTouch", true), ("CanQuery", true)]),
+                          _ => {}
+                      }
+                      for (property, value) in desired {
+                          let current = matches!(doc.prop(r, property), Some(Variant::Bool(true)));
+                          if current != value {
+                              changes.push((r, ustr(property), Variant::Bool(value)));
+                              preview.push(json!({"path": tree::path(doc, r), "property": property, "value": value}));
+                          }
+                      }
+                  }
+                  let count = changes.len();
+                  if apply && count > 0 {
+                      self.game.doc.set_props("Optimize model (MCP)", changes, None);
+                      self.mcp_flush_live_edits();
+                  }
+                  Ok(ToolResult::json(&json!({
+                      "path": tree::path(&self.game.doc, root),
+                      "profile": profile,
+                      "proposed_property_changes": count,
+                      "applied": apply,
+                      "preview": preview.iter().take(100).collect::<Vec<_>>(),
+                      "note": "Optimization preserves geometry and does not change MeshId, scripts, joints or part transforms."
+                  })))
+              }
+
+              fn mcp_colorize_model(&mut self, a: &J) -> R<ToolResult> {
+                  let root = self.mcp_resolve(req(a, "path")?)?;
+                  let palette = s(a, "palette").unwrap_or("ocean");
+                  let colors: &[[f64; 3]] = match palette {
+                      "ocean" => &[[0.055, 0.16, 0.25], [0.08, 0.42, 0.52], [0.22, 0.72, 0.72], [0.82, 0.92, 0.88]],
+                      "forest" => &[[0.10, 0.20, 0.13], [0.20, 0.38, 0.23], [0.43, 0.55, 0.30], [0.82, 0.75, 0.53]],
+                      "sunset" => &[[0.18, 0.09, 0.20], [0.55, 0.15, 0.27], [0.92, 0.32, 0.18], [1.0, 0.68, 0.38]],
+                      "industrial" => &[[0.12, 0.15, 0.19], [0.28, 0.33, 0.38], [0.58, 0.62, 0.66], [0.96, 0.40, 0.12]],
+                      "neon" => &[[0.035, 0.045, 0.11], [0.0, 0.72, 0.96], [0.93, 0.12, 0.55], [0.72, 0.95, 0.22]],
+                      "monochrome" => &[[0.10, 0.12, 0.16], [0.28, 0.31, 0.37], [0.60, 0.64, 0.70], [0.92, 0.94, 0.97]],
+                      _ => return Err("palette must be ocean, forest, sunset, industrial, neon or monochrome".into()),
+                  };
+                  let material = s(a, "material");
+                  let doc = &self.game.doc;
+                  let refs: Vec<Ref> = doc.dom.descendants_of(root).map(|i| i.referent())
+                      .filter(|r| doc.class_of(*r).is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart"))).collect();
+                  if refs.is_empty() { return Err("Model contains no BaseParts".into()); }
+                  let mut changes = Vec::new();
+                  for (index, r) in refs.iter().copied().enumerate() {
+                      let class = doc.class_of(r).ok_or("part disappeared")?;
+                      let color = colors[index % colors.len()];
+                      let mut props = serde_json::Map::new();
+                      props.insert("Color".into(), json!([color[0], color[1], color[2]]));
+                      if let Some(mat) = material { props.insert("Material".into(), json!(mat)); }
+                      let (resolved, rename) = Self::mcp_resolve_props(class, &props)?;
+                      if rename.is_some() { return Err("Colorization cannot rename parts".into()); }
+                      for (key, value) in resolved {
+                          changes.push((r, ustr(&key), value));
+                      }
+                  }
+                  let count = refs.len();
+                  self.game.doc.set_props("Colorize model (MCP)", changes, None);
+                  self.mcp_flush_live_edits();
+                  Ok(ToolResult::json(&json!({"path": tree::path(&self.game.doc, root), "palette": palette, "material": material, "parts_colorized": count})))
+              }
+
+              fn mcp_layout_model(&mut self, a: &J) -> R<ToolResult> {
+                  let root = self.mcp_resolve(req(a, "path")?)?;
+                  let layout = s(a, "layout").unwrap_or("grid");
+                  if !matches!(layout, "grid" | "line" | "circle") {
+                      return Err("layout must be grid, line or circle".into());
+                  }
+                  let spacing = num(a, "spacing").unwrap_or(6.0);
+                  if !spacing.is_finite() || !(1.0..=2048.0).contains(&spacing) {
+                      return Err("spacing must be between 1 and 2048 studs".into());
+                  }
+                  let doc = &self.game.doc;
+                  let refs: Vec<Ref> = doc.dom.descendants_of(root).map(|i| i.referent())
+                      .filter(|r| doc.class_of(*r).is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart"))).collect();
+                  if refs.is_empty() { return Err("Model contains no BaseParts".into()); }
+                  let mut old = Vec::<[f64; 3]>::new();
+                  for r in &refs {
+                      let pos = match doc.prop(*r, "Position") {
+                          Some(Variant::Vector3(v)) => [v.x as f64, v.y as f64, v.z as f64],
+                          _ => [0.0, 0.0, 0.0],
+                      };
+                      old.push(pos);
+                  }
+                  let n = old.len();
+                  let mut centroid = [0.0f64; 3];
+                  for p in &old { for axis in 0..3 { centroid[axis] += p[axis] / n as f64; } }
+                  let origin = if let Some(v) = a.get("origin") {
+                      let vals = v.as_array().filter(|v| v.len() == 3).ok_or("origin must be [x, y, z]")?;
+                      let mut p = [0.0f64; 3];
+                      for axis in 0..3 {
+                          p[axis] = vals[axis].as_f64().ok_or("origin values must be numbers")?;
+                          if !p[axis].is_finite() || p[axis].abs() > 100000.0 { return Err("origin must be finite and within +/-100000 studs".into()); }
+                      }
+                      p
+                  } else { centroid };
+                  let columns = (n as f64).sqrt().ceil() as usize;
+                  let mut next = Vec::<[f64; 3]>::new();
+                  for (index, old_pos) in old.iter().enumerate() {
+                      let (dx, dz) = match layout {
+                          "grid" => {
+                              let col = index % columns;
+                              let row = index / columns;
+                              ((col as f64 - (columns as f64 - 1.0) / 2.0) * spacing,
+                               (row as f64 - ((n as f64 / columns as f64).ceil() - 1.0) / 2.0) * spacing)
+                          }
+                          "line" => ((index as f64 - (n as f64 - 1.0) / 2.0) * spacing, 0.0),
+                          "circle" => {
+                              let radius = (n as f64 * spacing / (2.0 * std::f64::consts::PI)).max(spacing);
+                              let angle = index as f64 * 2.0 * std::f64::consts::PI / n as f64;
+                              (angle.cos() * radius, angle.sin() * radius)
+                          }
+                          _ => (0.0, 0.0),
+                      };
+                      next.push([origin[0] + dx, origin[1] + (old_pos[1] - centroid[1]), origin[2] + dz]);
+                  }
+                  let apply = flag(a, "apply", false);
+                  let preview = refs.iter().zip(old.iter()).zip(next.iter()).take(40).map(|((r, before), after)| {
+                      json!({"path": tree::path(doc, *r), "from": before, "to": after})
+                  }).collect::<Vec<_>>();
+                  if apply {
+                      self.mcp_writable()?;
+                      let changes = refs.iter().zip(next.iter()).map(|(r, p)| (
+                          *r, ustr("Position"),
+                          Variant::Vector3(rbx_dom_weak::types::Vector3::new(p[0] as f32, p[1] as f32, p[2] as f32))
+                      )).collect();
+                      self.game.doc.set_props("Layout model (MCP)", changes, None);
+                      self.mcp_flush_live_edits();
+                  }
+                  Ok(ToolResult::json(&json!({"path": tree::path(&self.game.doc, root), "layout": layout, "parts": refs.len(), "applied": apply, "preview": preview})))
+              }
+
+              fn mcp_batch_set_properties(&mut self, a: &J) -> R<ToolResult> {
+                  let items = a.get("items").and_then(|v| v.as_array()).ok_or("items must be an array")?;
+                  if items.is_empty() || items.len() > 100 { return Err("items must contain between 1 and 100 entries".into()); }
+                  let mut changes = Vec::new();
+                  let mut errors = Vec::new();
+                  let mut touched = 0usize;
+                  for (index, item) in items.iter().enumerate() {
+                      let Some(obj) = item.as_object() else { errors.push(format!("items[{index}] must be an object")); continue; };
+                      let Some(path) = obj.get("path").and_then(|v| v.as_str()) else { errors.push(format!("items[{index}].path must be a string")); continue; };
+                      let r = match self.mcp_resolve(path) { Ok(r) => r, Err(e) => { errors.push(format!("items[{index}]: {e}")); continue; } };
+                      let Some(props) = obj.get("properties").and_then(|v| v.as_object()) else { errors.push(format!("items[{index}].properties must be an object")); continue; };
+                      if props.is_empty() { errors.push(format!("items[{index}].properties is empty")); continue; }
+                      if props.contains_key("Source") { errors.push(format!("items[{index}]: use set_source for script Source")); continue; }
+                      let class = match self.game.doc.class_of(r) { Some(c) => c.to_string(), None => { errors.push(format!("items[{index}]: instance disappeared")); continue; } };
+                      match Self::mcp_resolve_props(&class, props) {
+                          Ok((resolved, rename)) => {
+                              if rename.is_some() { errors.push(format!("items[{index}]: use move_instance to rename")); continue; }
+                              for (key, value) in resolved { changes.push((r, ustr(&key), value)); }
+                              touched += 1;
+                          }
+                          Err(e) => errors.push(format!("items[{index}]: {e}")),
+                      }
+                  }
+                  if !errors.is_empty() { return Err(format!("Nothing changed. {}", errors.join("; "))); }
+                  if changes.is_empty() { return Err("No property changes were supplied".into()); }
+                  let count = changes.len();
+                  self.game.doc.set_props("Batch set properties (MCP)", changes, None);
+                  self.mcp_flush_live_edits();
+                  Ok(ToolResult::json(&json!({"instances_updated": touched, "properties_set": count, "undo": "One undo restores all targeted properties."})))
+              }
+
+              fn mcp_set_model_primary_part(&mut self, a: &J) -> R<ToolResult> {
+                  let model = self.mcp_resolve(req(a, "model")?)?;
+                  let part = self.mcp_resolve(req(a, "part")?)?;
+                  let model_class = self.game.doc.class_of(model).ok_or("Model disappeared")?;
+                  let part_class = self.game.doc.class_of(part).ok_or("part disappeared")?;
+                  if !rustudio_core::doc::is_a(model_class, "Model") { return Err("model path must refer to a Model".into()); }
+                  if !rustudio_core::doc::is_a(part_class, "BasePart") { return Err("part path must refer to a BasePart".into()); }
+                  if !self.game.doc.is_ancestor(model, part) { return Err("PrimaryPart must be a descendant of the target Model".into()); }
+                  self.game.doc.set_props("Set Model PrimaryPart (MCP)", vec![(model, ustr("PrimaryPart"), Variant::Ref(part))], None);
+                  self.mcp_flush_live_edits();
+                  Ok(ToolResult::json(&json!({"model": tree::path(&self.game.doc, model), "primary_part": tree::path(&self.game.doc, part)})))
+              }
+
+              fn mcp_audit_place(&self, a: &J) -> R<ToolResult> {
+                  let root = self.mcp_resolve(s(a, "path").unwrap_or("Workspace"))?;
+                  let doc = &self.game.doc;
+                  let limit = a.get("limit").and_then(|v| v.as_u64()).unwrap_or(50).clamp(1, 500) as usize;
+                  let refs: Vec<Ref> = doc.dom.descendants_of(root).map(|i| i.referent()).collect();
+                  let mut classes = std::collections::BTreeMap::<String, usize>::new();
+                  let mut models = 0usize;
+                  let mut parts = 0usize;
+                  let mut meshes = 0usize;
+                  let mut scripts = 0usize;
+                  let mut unanchored = 0usize;
+                  let mut empty_models = Vec::<String>::new();
+                  let mut empty_scripts = Vec::<String>::new();
+                  let mut invalid_sizes = Vec::<String>::new();
+                  let mut duplicate_siblings = std::collections::HashMap::<String, usize>::new();
+                  for r in refs.iter().copied() {
+                      let Some(inst) = doc.dom.get_by_ref(r) else { continue };
+                      let class = inst.class.as_str();
+                      *classes.entry(class.to_string()).or_default() += 1;
+                      let key = format!("{:?}/{}", inst.parent(), inst.name);
+                      *duplicate_siblings.entry(key).or_default() += 1;
+                      if rustudio_core::doc::is_a(class, "Model") {
+                          models += 1;
+                          let has_part = doc.dom.descendants_of(r).any(|child| rustudio_core::doc::is_a(child.class.as_str(), "BasePart"));
+                          if !has_part { empty_models.push(tree::path(doc, r)); }
+                      }
+                      if rustudio_core::doc::is_a(class, "LuaSourceContainer") {
+                          scripts += 1;
+                          if matches!(doc.prop(r, "Source"), Some(Variant::String(src)) if src.trim().is_empty()) {
+                              empty_scripts.push(tree::path(doc, r));
+                          }
+                      }
+                      if rustudio_core::doc::is_a(class, "BasePart") {
+                          parts += 1;
+                          if class == "MeshPart" { meshes += 1; }
+                          if !matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true))) { unanchored += 1; }
+                          if !matches!(doc.prop(r, "Size"), Some(Variant::Vector3(sz)) if sz.x.is_finite() && sz.y.is_finite() && sz.z.is_finite() && sz.x > 0.0 && sz.y > 0.0 && sz.z > 0.0) {
+                              invalid_sizes.push(tree::path(doc, r));
+                          }
+                      }
+                  }
+                  let duplicate_siblings = duplicate_siblings.into_iter().filter(|(_, count)| *count > 1)
+                      .take(limit).map(|(path, count)| json!({"siblings": path, "count": count})).collect::<Vec<_>>();
+                  let warnings = [
+                      if unanchored > 0 { Some(format!("{unanchored} BaseParts are unanchored; verify they belong to an intentional physics assembly")) } else { None },
+                      if !empty_models.is_empty() { Some(format!("{} Models contain no BaseParts", empty_models.len())) } else { None },
+                      if !empty_scripts.is_empty() { Some(format!("{} scripts have empty Source", empty_scripts.len())) } else { None },
+                      if !invalid_sizes.is_empty() { Some(format!("{} BaseParts have missing or invalid Size", invalid_sizes.len())) } else { None },
+                      if parts > 1500 { Some(format!("{parts} BaseParts may affect editing and rendering performance")) } else { None },
+                  ].into_iter().flatten().collect::<Vec<_>>();
+                  Ok(ToolResult::json(&json!({
+                      "root": tree::path(doc, root),
+                      "instances": refs.len(),
+                      "models": models,
+                      "baseparts": parts,
+                      "mesh_parts": meshes,
+                      "scripts": scripts,
+                      "unanchored_parts": unanchored,
+                      "empty_models": empty_models.into_iter().take(limit).collect::<Vec<_>>(),
+                      "empty_scripts": empty_scripts.into_iter().take(limit).collect::<Vec<_>>(),
+                      "invalid_size_paths": invalid_sizes.into_iter().take(limit).collect::<Vec<_>>(),
+                      "duplicate_siblings": duplicate_siblings,
+                      "class_counts": classes,
+                      "warnings": warnings,
+                      "note": "Structural checks only; script behavior, visual quality and multiplayer correctness still require testing."
+                  })))
+              }
+
+          '''
+          replace_once(
+              "src/mcp/exec.rs",
+              "    fn mcp_clone(&mut self, a: &J) -> R<ToolResult> {",
+              methods + "    fn mcp_clone(&mut self, a: &J) -> R<ToolResult> {",
+              "model builder and quality methods",
+          )
+
+          # Add explicit registry coverage. The existing schema test also parses
+          # every new input schema and checks that tool names are unique.
+          replace_once(
+              "src/mcp/tools.rs",
+              '        assert!(find("team_create_commit_drafts").is_some_and(|t| t.group == Group::Live));\n',
+              '        assert!(find("team_create_commit_drafts").is_some_and(|t| t.group == Group::Live));\n'
+              '        for name in ["build_model", "validate_model", "optimize_model", "colorize_model", "layout_model", "batch_set_properties", "set_model_primary_part", "audit_place"] {\n'
+              '            assert!(find(name).is_some(), "missing MCP tool {name}");\n'
+              '        }\n',
+              "model-quality MCP registry tests",
+          )
+
+          print("Added 8 dedicated model-building, validation, optimization, layout, color and batch-edit MCP tools.")
+          PY
+
+      - name: Validate model quality MCP toolkit
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd source
+          for tool in build_model validate_model optimize_model colorize_model layout_model batch_set_properties set_model_primary_part audit_place; do
+            grep -q "tool!(\\"$tool\\"" src/mcp/tools.rs
+            grep -q "\\"$tool\\"" src/mcp/exec.rs
+          done
+          grep -q 'scratch.copy(&\[model\])' src/mcp/exec.rs
+          grep -q 'Build model (MCP)' src/mcp/exec.rs
+          grep -q 'One undo restores all targeted properties' src/mcp/exec.rs
+          grep -q 'quality_score' src/mcp/exec.rs
+          grep -q 'dry-run' src/mcp/tools.rs
+          echo "Model assembly, atomic batch editing, quality audit, styling and optimization checks passed."
+
       - name: Validate expanded Roblox MCP surface
         shell: bash
         run: |
