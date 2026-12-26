@@ -2242,12 +2242,14 @@ jobs:
 
           # Registry unit tests verify every new tool name is exposed.
           more_names = '        for name in ["build_model", "validate_model", "optimize_model", "colorize_model", "layout_model", "batch_set_properties", "set_model_primary_part", "audit_place", "create_part", "create_script", "create_light", "create_sound", "create_ui", "validate_scripts", "batch_move_instances", "cleanup_empty_models"] {\n            assert!(find(name).is_some(), "missing MCP tool {name}");\n        }\n'
-          old_names = '        for name in ["build_model", "validate_model", "optimize_model", "colorize_model", "layout_model", "batch_set_properties", "set_model_primary_part", "audit_place"] {\n            assert!(find(name).is_some(), "missing MCP tool {name}");\n        }\n'
-          if old_names not in Path("src/mcp/tools.rs").read_text():
-              raise SystemExit("Could not locate previous MCP registry coverage test")
+          registry_anchor = '        assert!(find("team_create_commit_drafts").is_some_and(|t| t.group == Group::Live));\n'
           test_path = Path("src/mcp/tools.rs")
-          test_src = test_path.read_text().replace(old_names, more_names)
-          test_path.write_text(test_src)
+          test_src = test_path.read_text()
+          if registry_anchor not in test_src:
+              raise SystemExit("Could not find stable MCP registry test anchor")
+          if "find(name).is_some()" in test_src:
+              raise SystemExit("MCP quality registry coverage appears to have already been inserted")
+          test_path.write_text(test_src.replace(registry_anchor, registry_anchor + more_names, 1))
           print("Added eight more specialized tools for parts, scripts, lights, sounds, UI, validation, batch moves and safe cleanup.")
           PY
 
