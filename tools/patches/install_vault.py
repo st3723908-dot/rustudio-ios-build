@@ -125,6 +125,7 @@ reminder_anchor = '    lines.push(format!("- Current Studio Mode: {mode}"));'
 reminder_text = reminder_anchor + '''
     lines.push("- Persistent Vault memory is available through vault_search, vault_get, vault_save and related tools. Search Vault before asking the user to repeat durable project context. Save useful long-lived project decisions, architecture facts, reusable implementation notes and explicit preferences when they will help future sessions. Do not save credentials, tokens, passwords or sensitive personal data. Update stale memories and ask before destructive deletion unless the user explicitly requested it.".into());'''
 replace_once("src/assistant/tools.rs", reminder_anchor, reminder_text, "Assistant Vault memory policy")
+assistant_src = assistant_tools.read_text()
 
 assistant_anchor = "    // Read-only, so Plan mode keeps it too.\n    tools.extend(super::skills::tool_definition(&super::skills::enabled()));"
 assistant_block = """    // Vault is long-term memory, not place editing. Expose its read tools in Plan mode
