@@ -1,4 +1,4 @@
-name: Rustudio 0.11.4 Server & Clients + Keep Awake IPA
+name: LarpStudio 0.11.4 Server & Clients + Keep Awake IPA
 
 on:
   push:
@@ -6,6 +6,7 @@ on:
       - build/rustudio-0.11.4-server-client-keepawake
     paths:
       - .github/workflows/ios-0.11.4-server-client-keepawake.yml
+      - assets/larpstudio-icon.json
       - tools/ios/Sources/IosBridge.swift
       - src/mobile_ui.rs
 
@@ -2443,6 +2444,42 @@ jobs:
           grep -q 'RunType::ServerClients' src/studio_ribbon.rs
           echo "Swift parsing and Server & Clients checks passed."
 
+      - name: Apply LarpStudio app branding and icon
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --user pillow
+          python3 - <<'PY'
+          import json
+          import os
+          import plistlib
+          from pathlib import Path
+          from PIL import Image, ImageDraw
+
+          root = Path(os.environ["GITHUB_WORKSPACE"])
+          icon = json.loads((root / "assets/larpstudio-icon.json").read_text())
+          size = 1024
+          image = Image.new("RGB", (size, size), icon["background"])
+          draw = ImageDraw.Draw(image)
+          scale = size / icon["width"]
+          for polygon in icon["polygons"]:
+              points = [(round(x * scale), round(y * scale)) for x, y in polygon]
+              draw.polygon(points, fill=icon["foreground"])
+
+          icon_path = Path("source/assets/icons/rustudio-1024.png")
+          icon_path.parent.mkdir(parents=True, exist_ok=True)
+          image.save(icon_path, format="PNG", optimize=True)
+
+          plist_path = Path("source/tools/ios/Info.plist")
+          with plist_path.open("rb") as stream:
+              plist = plistlib.load(stream)
+          plist["CFBundleDisplayName"] = "LarpStudio"
+          plist["CFBundleName"] = "LarpStudio"
+          with plist_path.open("wb") as stream:
+              plistlib.dump(plist, stream, sort_keys=False)
+          print("Applied LarpStudio display name and 1024x1024 app icon.")
+          PY
+
       - name: Build unsigned, re-signable iOS IPA
         working-directory: source
         env:
@@ -2484,7 +2521,7 @@ jobs:
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: rustudio-0.11.4-server-client-keep-awake-ipa-build${{ github.run_number }}
+          name: larpstudio-0.11.4-server-client-keep-awake-ipa-build${{ github.run_number }}
           path: source/target/ios/rustudio-0.11.4-ios.ipa
           if-no-files-found: error
           retention-days: 14
