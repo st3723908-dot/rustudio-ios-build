@@ -1,0 +1,120 @@
+from pathlib import Path
+
+def replace_once(path, old, new, label):
+    p = Path(path)
+    source = p.read_text()
+    count = source.count(old)
+    if count == 0 and new in source:
+        return
+    if count != 1:
+        raise SystemExit(f"{label}: expected one anchor, found {count}")
+    p.write_text(source.replace(old, new, 1))
+
+# Install the standalone persistent Vault implementation from the build-config repo.
+vault_source = Path("../build-config/tools/patches/vault.rs").read_text()
+Path("src/vault.rs").write_text(vault_source)
+
+replace_once(
+    "src/lib.rs",
+    "pub mod assistant;\n",
+    "pub mod assistant;\npub mod vault;\n",
+    "Vault module export",
+)
+
+replace_once(
+    "src/app.rs",
+    "    Assistant,\n    /// Roblox AI Generator",
+    "    Assistant,\n    /// Persistent AI knowledge library and long-term memory store.\n    Vault,\n    /// Roblox AI Generator",
+    "Vault tab enum",
+)
+replace_once(
+    "src/app.rs",
+    '            Tab::Assistant => "AI Assistant",\n',
+    '            Tab::Assistant => "AI Assistant",\n            Tab::Vault => "Vault",\n',
+    "Vault tab title",
+)
+replace_once(
+    "src/app.rs",
+    "            Tab::Assistant => self.ed.assistant_ui(ui),\n",
+    "            Tab::Assistant => self.ed.assistant_ui(ui),\n            Tab::Vault => crate::vault::ui(ui),\n",
+    "Vault tab renderer",
+)
+replace_once(
+    "src/app.rs",
+    '            (Tab::Assistant, "AI Assistant"),\n',
+    '            (Tab::Assistant, "AI Assistant"),\n            (Tab::Vault, "Vault"),\n',
+    "Vault panel menu",
+)
+
+replace_once(
+    "src/panels.rs",
+    '    row("assistant", "AI Assistant", Right, &[], 0.28),\n',
+    '    row("assistant", "AI Assistant", Right, &[], 0.28),\n    row("vault", "Vault", Right, &[TabWith("assistant")], 0.28),\n',
+    "Vault default docking",
+)
+replace_once(
+    "src/panels.rs",
+    '            Tab::Assistant => "assistant",\n',
+    '            Tab::Assistant => "assistant",\n            Tab::Vault => "vault",\n',
+    "Vault panel key",
+)
+
+tools_path = Path("src/mcp/tools.rs")
+tools = tools_path.read_text()
+anchor = '''    tool!("session_info", Read, false, false,
+        "This rustudio window: pid, title, the open place (file, Roblox place, live Team Create session), mode (edit / play / run and the side shown), whether it has unsaved changes, instance count, which MCP tool groups are on, and the other rustudio windows with MCP on (their URLs).",
+        "{}", []),
+'''
+vault_tools = '''    tool!("vault_stats", Read, false, false,
+        "Returns Vault storage usage, entry count, pinned count and configured limits. Vault is persistent long-term AI memory stored in the app data directory.",
+        "{}", []),
+    tool!("vault_list", Read, false, false,
+        "Lists saved Vault memories, newest first with pinned entries first. Use offset and limit for paging.",
+        r#"{"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500}}"#, []),
+    tool!("vault_search", Read, false, false,
+        "Searches persistent Vault memory by title, content, tags, category or tag filter. Retrieve relevant memories before answering project-specific questions.",
+        r#"{"query":{"type":"string"},"category":{"type":"string"},"tag":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":200}}"#, []),
+    tool!("vault_get", Read, false, false,
+        "Retrieves the full content and metadata of one Vault memory by id.",
+        r#"{"id":{"type":"string"}}"#, ["id"]),
+    tool!("vault_export", Read, false, false,
+        "Exports the complete Vault as portable JSON. Use this for backups and migration.",
+        "{}", []),
+    tool!("vault_save", Edit, true, false,
+        "Saves a new persistent long-term memory in Vault. Store durable project facts, architecture decisions, user-approved preferences, reusable code references and task context. Do not save secrets or sensitive personal data. Content may be up to 32 MiB.",
+        r#"{"title":{"type":"string"},"content":{"type":"string"},"category":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"pinned":{"type":"boolean"}}"#, ["title","content"]),
+    tool!("vault_update", Edit, true, false,
+        "Updates an existing Vault memory by id. Only supplied fields change; tags replace the previous tag list.",
+        r#"{"id":{"type":"string"},"title":{"type":"string"},"content":{"type":"string"},"category":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"pinned":{"type":"boolean"}}"#, ["id"]),
+    tool!("vault_delete", Edit, true, false,
+        "Permanently deletes one Vault memory by id. Confirm with the user before deleting unless the user explicitly requested deletion.",
+        r#"{"id":{"type":"string"}}"#, ["id"]),
+    tool!("vault_import", Edit, true, false,
+        "Imports a Vault JSON backup without replacing existing memories. Supply either json as a serialized Vault backup or data as a Vault object. Duplicate ids are regenerated.",
+        r#"{"json":{"type":"string"},"data":{"type":"object"}}"#, []),
+'''
+if anchor not in tools:
+    if "tool!(\"vault_stats\"" not in tools:
+        raise SystemExit("Vault MCP tool insertion anchor not found")
+else:
+    tools_path.write_text(tools.replace(anchor, anchor + vault_tools, 1))
+
+replace_once(
+    "src/mcp/exec.rs",
+    '            "session_info" => Ok(self.mcp_session_info().into()),\n',
+    '            "session_info" => Ok(self.mcp_session_info().into()),\n'
+    '            "vault_stats" | "vault_list" | "vault_search" | "vault_get" | "vault_export" | "vault_save" | "vault_update" | "vault_delete" | "vault_import" => crate::vault::mcp_call(tool, a).map(Into::into),\n',
+    "Vault MCP dispatch",
+)
+
+server_path = Path("src/mcp/server.rs")
+server = server_path.read_text()
+guidance_anchor = "Use undo for place edits."
+guidance = " Use Vault as durable project memory: search before asking the user to repeat known project facts, save durable non-sensitive decisions and reusable technical knowledge, retrieve full entries when needed, update stale entries, and never store credentials, tokens, passwords or sensitive personal data. Ask before destructive memory deletion unless explicitly requested."
+if server.count(guidance_anchor) == 2:
+    server = server.replace(guidance_anchor, guidance_anchor + guidance)
+    server_path.write_text(server)
+elif guidance not in server:
+    raise SystemExit(f"Expected two MCP instruction anchors, found {server.count(guidance_anchor)}")
+
+print("Vault UI, persistent JSON storage, assistant tab, and nine Vault MCP tools installed.")
