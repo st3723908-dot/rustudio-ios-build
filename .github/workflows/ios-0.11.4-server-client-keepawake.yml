@@ -38,6 +38,13 @@ jobs:
           ref: db1f50fe04122b291e009fc3f898bcf535b52cac
           path: source
 
+      - name: Check out LarpStudio build configuration and branding assets
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: build-config
+
       - name: Verify Server & Clients support and patch iOS keep-awake lifecycle
         shell: bash
         run: |
@@ -2457,7 +2464,7 @@ jobs:
           from pathlib import Path
           from PIL import Image, ImageDraw
 
-          root = Path(os.environ["GITHUB_WORKSPACE"])
+          root = Path(os.environ["GITHUB_WORKSPACE"]) / "build-config"
           icon = json.loads((root / "assets/larpstudio-icon.json").read_text())
           size = 1024
           image = Image.new("RGB", (size, size), icon["background"])
