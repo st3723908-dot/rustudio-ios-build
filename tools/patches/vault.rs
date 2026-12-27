@@ -257,6 +257,14 @@ fn make_id(store: &VaultStore) -> String {
 pub fn mcp_call(tool: &str, args: &J) -> Result<crate::mcp::server::ToolResult, String> {
     let mut store = load_store()?;
     match tool {
+        "vault_backup" => {
+            save_store(&store)?;
+            Ok(crate::mcp::server::ToolResult::json(&json!({
+                "ok": true,
+                "entries": store.entries.len(),
+                "message": "Vault checkpoint saved with automatic recovery copies."
+            })))
+        }
         "vault_stats" => {
             let bytes = serde_json::to_vec(&store).map_or(0, |b| b.len());
             let pinned = store.entries.iter().filter(|e| e.pinned).count();
@@ -266,7 +274,9 @@ pub fn mcp_call(tool: &str, args: &J) -> Result<crate::mcp::server::ToolResult, 
                 "bytes_used": bytes,
                 "max_bytes": MAX_STORE_BYTES,
                 "max_entries": MAX_ENTRIES,
-                "storage": "local persistent app data"
+                "storage": "local persistent app data",
+                "backup_policy": "atomic writes, two automatic recovery generations, and an iOS Documents JSON backup",
+                "files_backup": if cfg!(target_os = "ios") { "Documents/LarpStudio Vault Backup.json" } else { "not available on this platform" }
             })))
         }
         "vault_list" => {
