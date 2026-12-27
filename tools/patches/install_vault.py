@@ -47,6 +47,13 @@ replace_once(
     "Vault saved-tab restoration",
 )
 replace_once(
+    "src/app/dock_strips.rs",
+    '        Tab::Assistant => "sparkles",\n',
+    '        Tab::Assistant => "sparkles",\n        Tab::Vault => "brain",\n',
+    "Vault dock icon",
+)
+
+replace_once(
     "src/app.rs",
     '            Tab::Assistant => "AI Assistant",\n',
     '            Tab::Assistant => "AI Assistant",\n            Tab::Vault => "Vault",\n',
