@@ -120,7 +120,7 @@ elif guidance not in server:
 # Make the Vault tools visible to the built-in Roblox Assistant provider as well as BYOK/MCP clients.
 assistant_tools = Path("src/assistant/tools.rs")
 assistant_src = assistant_tools.read_text()
-assistant_anchor = "    // Read-only, so Plan mode keeps it too.\\n    tools.extend(super::skills::tool_definition(&super::skills::enabled()));"
+assistant_anchor = "    // Read-only, so Plan mode keeps it too.\n    tools.extend(super::skills::tool_definition(&super::skills::enabled()));"
 assistant_block = """    // Vault is long-term memory, not place editing. Expose its read tools in Plan mode
     // and its write tools in Agent mode through the same MCP schemas and dispatcher.
     let vault_tools = crate::mcp::tools::list()
