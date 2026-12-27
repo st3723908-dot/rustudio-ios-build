@@ -2448,8 +2448,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m pip install --user pillow
-          python3 - <<'PY'
+          python3 -m venv "$RUNNER_TEMP/larp-icon-venv"
+          "$RUNNER_TEMP/larp-icon-venv/bin/pip" install pillow
+          "$RUNNER_TEMP/larp-icon-venv/bin/python" - <<'PY'
           import json
           import os
           import plistlib
@@ -2493,6 +2494,7 @@ jobs:
           memory_pressure || true
           chmod +x tools/ios/bundle.sh
           sh tools/ios/bundle.sh
+          mv target/ios/rustudio-0.11.4-ios.ipa target/ios/larpstudio-0.11.4-ios.ipa
           echo "Memory after native build:"
           vm_stat || true
           memory_pressure || true
@@ -2502,7 +2504,7 @@ jobs:
         working-directory: source
         run: |
           set -euo pipefail
-          IPA="target/ios/rustudio-0.11.4-ios.ipa"
+          IPA="target/ios/larpstudio-0.11.4-ios.ipa"
           test -f "$IPA"
           unzip -t "$IPA"
           unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/Rustudio'
@@ -2512,17 +2514,19 @@ jobs:
           VERSION="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$TMP_PLIST")"
           BUILD="$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$TMP_PLIST")"
           BUNDLE="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$TMP_PLIST")"
+          DISPLAY_NAME="$(/usr/libexec/PlistBuddy -c 'Print CFBundleDisplayName' "$TMP_PLIST")"
           rm -f "$TMP_PLIST"
           test "$VERSION" = "0.11.4"
           test "$BUILD" = "${{ github.run_number }}"
           test "$BUNDLE" = "io.github.rippelz.rustudio"
-          echo "Verified Rustudio $VERSION build $BUILD ($BUNDLE): $IPA"
+          test "$DISPLAY_NAME" = "LarpStudio"
+          echo "Verified LarpStudio $VERSION build $BUILD ($BUNDLE): $IPA"
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
           name: larpstudio-0.11.4-server-client-keep-awake-ipa-build${{ github.run_number }}
-          path: source/target/ios/rustudio-0.11.4-ios.ipa
+          path: source/target/ios/larpstudio-0.11.4-ios.ipa
           if-no-files-found: error
           retention-days: 14
 
