@@ -2217,12 +2217,12 @@ jobs:
           # Apply this exact conversion to the injected optimizer method before it is merged.
           more_methods = more_methods.replace(
               'if !rustudio_core::doc::is_a(class, "BasePart") { continue; }',
-              'if !rustudio_core::doc::is_a(class.as_str(), "BasePart") { continue; }',
+              'if !rustudio_core::doc::is_a(&class, "BasePart") { continue; }',
           )
           methods += "\n" + more_methods
           # Normalize the optimizer's Ustr class before injecting the Rust methods.
           optimizer_bad = 'is_a(class, "BasePart") { continue; }'
-          optimizer_good = 'is_a(class.as_str(), "BasePart") { continue; }'
+          optimizer_good = 'is_a(&class, "BasePart") { continue; }'
           if optimizer_bad in methods:
               methods = methods.replace(optimizer_bad, optimizer_good)
           if optimizer_bad in methods:
