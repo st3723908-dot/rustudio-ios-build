@@ -7,6 +7,8 @@ on:
     paths:
       - .github/workflows/ios-0.11.4-server-client-keepawake.yml
       - assets/larpstudio-icon.json
+      - tools/patches/install_vault.py
+      - tools/patches/vault.rs
       - tools/ios/Sources/IosBridge.swift
       - src/mobile_ui.rs
 
@@ -2375,6 +2377,22 @@ jobs:
           grep -q 'RunType::ServerClients' src/studio_ribbon.rs
           swiftc -frontend -parse tools/ios/Sources/IosBridge.swift
           echo "Google Tab, Server & Clients and keep-awake checks passed."
+
+      - name: Install persistent AI Vault and memory MCP tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd source
+          python3 ../build-config/tools/patches/install_vault.py
+          grep -Fq 'Tab::Vault => crate::vault::ui(ui)' src/app.rs
+          grep -Fq 'pub mod vault;' src/lib.rs
+          for tool in vault_stats vault_list vault_search vault_get vault_export vault_save vault_update vault_delete vault_import; do
+            grep -Fq "\\"$tool\\"" src/mcp/tools.rs
+            grep -Fq "\\"$tool\\"" src/mcp/exec.rs
+          done
+          grep -Fq 'Persistent AI knowledge library' src/vault.rs
+          grep -Fq 'Use Vault as durable project memory' src/mcp/server.rs
+          echo "Persistent Vault UI, storage module and all nine MCP tools verified."
 
       - name: Set up Xcode
         uses: maxim-lobanov/setup-xcode@v1
