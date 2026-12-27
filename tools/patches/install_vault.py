@@ -81,12 +81,12 @@ replace_once(
 
 replace_once(
     "src/app.rs",
-    "                if let Some(d) = l.dock() {\\n                    dock = d;\\n                }\\n                panels = l.panels(&dock);",
-    "                if let Some(d) = l.dock() {\\n                    dock = d;\\n                }\\n"
-    "                // Migrate existing saved layouts without resetting other panels.\\n"
-    "                if dock.find_tab(&Tab::Vault).is_none() {\\n"
-    "                    crate::panels::place(&mut dock, Tab::Vault, &l.homes);\\n"
-    "                }\\n"
+    "                if let Some(d) = l.dock() {\n                    dock = d;\n                }\n                panels = l.panels(&dock);",
+    "                if let Some(d) = l.dock() {\n                    dock = d;\n                }\n"
+    "                // Migrate existing saved layouts without resetting other panels.\n"
+    "                if dock.find_tab(&Tab::Vault).is_none() {\n"
+    "                    crate::panels::place(&mut dock, Tab::Vault, &l.homes);\n"
+    "                }\n"
     "                panels = l.panels(&dock);",
     "Vault existing-layout migration",
 )
