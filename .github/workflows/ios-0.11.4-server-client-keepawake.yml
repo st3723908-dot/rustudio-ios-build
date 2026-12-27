@@ -2396,6 +2396,53 @@ jobs:
           grep -Fq 'LarpStudio Vault Backup.json' src/vault.rs
           echo "Vault UI, saved-layout restoration, durable storage, Files backup and MCP dispatch checks passed."
 
+      - name: Replace Google browser panel with persistent Vault
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd source
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("src/mobile_ui.rs")
+          source = path.read_text()
+
+          replacements = [
+              ('            Self::Browser => "Tab",', '            Self::Browser => "Vault",'),
+              ('            Self::Browser => "Google",', '            Self::Browser => "Vault",'),
+              ('            Self::Browser => "world",', '            Self::Browser => "brain",'),
+          ]
+          for old, new in replacements:
+              count = source.count(old)
+              if count != 1:
+                  raise SystemExit(f"Vault drawer rename expected one occurrence, found {count}: {old}")
+              source = source.replace(old, new, 1)
+
+          start_marker = "    fn mobile_browser_body(&mut self, ui: &mut egui::Ui) {"
+          end_marker = "    fn mobile_panel_body(&mut self, drawer: MobileDrawer, ui: &mut egui::Ui) {"
+          if source.count(start_marker) != 1 or source.count(end_marker) != 1:
+              raise SystemExit("Could not uniquely locate generated browser and panel renderer methods")
+          start = source.index(start_marker)
+          end = source.index(end_marker, start)
+          replacement = """    fn mobile_browser_body(&mut self, ui: &mut egui::Ui) {
+          crate::vault::ui(ui);
+      }
+
+      """
+          source = source[:start] + replacement + source[end:]
+          if "fn mobile_browser_body" not in source or "crate::vault::ui(ui);" not in source:
+              raise SystemExit("Vault panel renderer verification failed")
+          if 'Self::Browser => "Google"' in source or 'Self::Browser => "Tab"' in source:
+              raise SystemExit("Legacy Google/Tab label remains in the mobile drawer")
+          path.write_text(source)
+          print("Replaced the Google browser surface with the persistent Vault UI.")
+          PY
+          grep -Fq 'Self::Browser => "Vault"' src/mobile_ui.rs
+          grep -Fq 'Self::Browser => "brain"' src/mobile_ui.rs
+          grep -Fq 'crate::vault::ui(ui);' src/mobile_ui.rs
+          ! grep -Fq 'Self::Browser => "Google"' src/mobile_ui.rs
+          echo "Google-to-Vault panel replacement checks passed."
+
       - name: Set up Xcode
         uses: maxim-lobanov/setup-xcode@v1
         with:
