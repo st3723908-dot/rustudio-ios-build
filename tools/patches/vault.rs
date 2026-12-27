@@ -423,6 +423,7 @@ pub fn ui(ui: &mut egui::Ui) {
 
     ui.heading("Vault");
     ui.label("Persistent AI knowledge library — saved outside the current chat context.");
+    ui.label("Every save is committed atomically, with two automatic recovery copies. On iPhone, a JSON backup is also refreshed in the app's Documents folder for access through Files.");
     ui.horizontal_wrapped(|ui| {
         ui.label(format!("{} memories", store.entries.len()));
         ui.separator();
@@ -448,6 +449,12 @@ pub fn ui(ui: &mut egui::Ui) {
             match serde_json::to_string_pretty(&store) {
                 Ok(data) => { ctx.copy_text(data); state.notice = "Vault backup copied as JSON.".into(); }
                 Err(e) => state.notice = format!("Export failed: {e}"),
+            }
+        }
+        if ui.button("Backup now").clicked() {
+            match save_store(&store) {
+                Ok(()) => state.notice = "Vault saved. Automatic recovery copies refreshed.".into(),
+                Err(e) => state.notice = format!("Backup failed: {e}"),
             }
         }
         if ui.button("Import").clicked() { state.importing = !state.importing; }
