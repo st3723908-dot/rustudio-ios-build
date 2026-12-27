@@ -60,6 +60,30 @@ fn store_path() -> Option<PathBuf> {
         .map(|root| root.join("rustudio").join("vault").join("vault.json"))
 }
 
+#[cfg(target_os = "ios")]
+fn files_backup_path() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|home| home.join("Documents").join("LarpStudio Vault Backup.json"))
+}
+
+#[cfg(target_os = "ios")]
+fn write_files_backup(bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let path = files_backup_path().ok_or("The iOS app home directory is unavailable.")?;
+    let parent = path.parent().ok_or("The iOS Documents directory is unavailable.")?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("Could not create Files backup: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true).truncate(true).write(true).open(&tmp)
+        .map_err(|e| format!("Could not open Files backup: {e}"))?;
+    file.write_all(bytes).map_err(|e| format!("Could not write Files backup: {e}"))?;
+    file.sync_all().map_err(|e| format!("Could not flush Files backup: {e}"))?;
+    drop(file);
+    std::fs::rename(&tmp, &path).map_err(|e| format!("Could not commit Files backup: {e}"))?;
+    Ok(())
+}
+
 fn read_store_file(path: &std::path::Path) -> Result<Option<VaultStore>, String> {
     if !path.exists() {
         return Ok(None);
@@ -91,10 +115,16 @@ fn load_store() -> Result<VaultStore, String> {
             Ok(Some(store)) => return Ok(store),
             Ok(None) => {}
             Err(primary_error) => {
-                let backup = path.with_extension("json.bak");
-                let backup2 = path.with_extension("json.bak2");
-                let temp = path.with_extension("json.tmp");
-                for candidate in [&backup, &backup2, &temp] {
+                let mut candidates = vec![
+                    path.with_extension("json.bak"),
+                    path.with_extension("json.bak2"),
+                    path.with_extension("json.tmp"),
+                ];
+                #[cfg(target_os = "ios")]
+                if let Some(files_backup) = files_backup_path() {
+                    candidates.push(files_backup);
+                }
+                for candidate in &candidates {
                     if let Ok(Some(store)) = read_store_file(candidate) {
                         // Restore the newest valid copy without deleting the recovery source.
                         let _ = save_store(&store);
@@ -108,12 +138,17 @@ fn load_store() -> Result<VaultStore, String> {
         }
 
         // A missing primary file can happen after an interrupted first save or a restore.
-        for candidate in [
+        let mut candidates = vec![
             path.with_extension("json.bak"),
             path.with_extension("json.bak2"),
             path.with_extension("json.tmp"),
-        ] {
-            if let Ok(Some(store)) = read_store_file(&candidate) {
+        ];
+        #[cfg(target_os = "ios")]
+        if let Some(files_backup) = files_backup_path() {
+            candidates.push(files_backup);
+        }
+        for candidate in &candidates {
+            if let Ok(Some(store)) = read_store_file(candidate) {
                 let _ = save_store(&store);
                 return Ok(store);
             }
@@ -175,6 +210,10 @@ fn save_store(store: &VaultStore) -> Result<(), String> {
             .map_err(|e| format!("Could not commit Vault update: {e}"))?;
         if let Ok(directory) = std::fs::File::open(parent) {
             let _ = directory.sync_all();
+        }
+        #[cfg(target_os = "ios")]
+        if let Err(error) = write_files_backup(&bytes) {
+            eprintln!("LarpStudio Vault: local save succeeded but Files backup refresh failed: {error}");
         }
         Ok(())
     }
