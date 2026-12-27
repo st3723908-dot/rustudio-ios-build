@@ -30,20 +30,20 @@ replace_once(
 # Persist the Vault tab in the dock layout.
 replace_once(
     "src/layout_store.rs",
-    "    Assistant,\\n    Generator,",
-    "    Assistant,\\n    Vault,\\n    Generator,",
+    "    Assistant,\n    Generator,",
+    "    Assistant,\n    Vault,\n    Generator,",
     "SavedTab Vault variant",
 )
 replace_once(
     "src/layout_store.rs",
-    "            Tab::Assistant => SavedTab::Assistant,\\n",
-    "            Tab::Assistant => SavedTab::Assistant,\\n            Tab::Vault => SavedTab::Vault,\\n",
+    "            Tab::Assistant => SavedTab::Assistant,\n",
+    "            Tab::Assistant => SavedTab::Assistant,\n            Tab::Vault => SavedTab::Vault,\n",
     "Vault saved-tab serialization",
 )
 replace_once(
     "src/layout_store.rs",
-    "            SavedTab::Assistant => Tab::Assistant,\\n",
-    "            SavedTab::Assistant => Tab::Assistant,\\n            SavedTab::Vault => Tab::Vault,\\n",
+    "            SavedTab::Assistant => Tab::Assistant,\n",
+    "            SavedTab::Assistant => Tab::Assistant,\n            SavedTab::Vault => Tab::Vault,\n",
     "Vault saved-tab restoration",
 )
 replace_once(
