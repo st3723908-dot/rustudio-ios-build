@@ -172,8 +172,8 @@ pub fn mcp_call(tool: &str, args: &J) -> Result<crate::mcp::server::ToolResult, 
             let tag = args.get("tag").and_then(J::as_str).map(str::to_lowercase);
             let limit = args.get("limit").and_then(J::as_u64).unwrap_or(30).clamp(1, 200) as usize;
             let results = store.entries.iter()
-                .filter(|e| category.as_ref().is_none_or(|c| e.category.to_lowercase() == *c))
-                .filter(|e| tag.as_ref().is_none_or(|t| e.tags.iter().any(|x| x.to_lowercase() == *t)))
+                .filter(|e| category.as_ref().map_or(true, |c| e.category.eq_ignore_ascii_case(c)))
+                .filter(|e| tag.as_ref().map_or(true, |t| e.tags.iter().any(|x| x.eq_ignore_ascii_case(t))))
                 .filter(|e| query.is_empty() || e.title.to_lowercase().contains(&query)
                     || e.content.to_lowercase().contains(&query)
                     || e.tags.iter().any(|t| t.to_lowercase().contains(&query)))
@@ -296,7 +296,16 @@ pub fn ui(ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let id = egui::Id::new(UI_STATE_ID);
     let mut state = ctx.data(|d| d.get_temp::<VaultUiState>(id)).unwrap_or_default();
-    let mut store = load_store().unwrap_or_default();
+    let mut store = match load_store() {
+        Ok(store) => store,
+        Err(error) => {
+            ui.heading("Vault");
+            ui.colored_label(egui::Color32::RED, "Vault storage unavailable");
+            ui.label(error);
+            ui.label("The existing Vault file was left untouched. Check app storage permissions or restore a backup.");
+            return;
+        }
+    };
 
     ui.heading("Vault");
     ui.label("Persistent AI knowledge library — saved outside the current chat context.");
@@ -365,8 +374,6 @@ pub fn ui(ui: &mut egui::Ui) {
     ui.separator();
 
     let query = state.query.to_lowercase();
-    let selected_entry = state.selected.as_ref()
-        .and_then(|id| store.entries.iter().find(|e| &e.id == id)).cloned();
     ui.horizontal_top(|ui| {
         ui.allocate_ui_with_layout(
             egui::vec2((ui.available_width() * 0.38).max(180.0), ui.available_height()),
