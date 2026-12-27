@@ -126,7 +126,7 @@ replace_once(
     "src/mcp/exec.rs",
     '            "session_info" => Ok(self.mcp_session_info().into()),\n',
     '            "session_info" => Ok(self.mcp_session_info().into()),\n'
-    '            "vault_stats" | "vault_list" | "vault_search" | "vault_get" | "vault_export" | "vault_save" | "vault_update" | "vault_delete" | "vault_import" => crate::vault::mcp_call(tool, a).map(Into::into),\n',
+    '            "vault_backup" | "vault_stats" | "vault_list" | "vault_search" | "vault_get" | "vault_export" | "vault_save" | "vault_update" | "vault_delete" | "vault_import" => crate::vault::mcp_call(tool, a).map(Into::into),\n',
     "Vault MCP dispatch",
 )
 
