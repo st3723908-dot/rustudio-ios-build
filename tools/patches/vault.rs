@@ -147,11 +147,23 @@ fn load_store() -> Result<VaultStore, String> {
         if let Some(files_backup) = files_backup_path() {
             candidates.push(files_backup);
         }
+        let mut recovery_errors = Vec::new();
         for candidate in &candidates {
-            if let Ok(Some(store)) = read_store_file(candidate) {
-                let _ = save_store(&store);
-                return Ok(store);
+            match read_store_file(candidate) {
+                Ok(Some(store)) => {
+                    eprintln!("LarpStudio Vault: recovered {} entries from {}", store.entries.len(), candidate.display());
+                    let _ = save_store(&store);
+                    return Ok(store);
+                }
+                Ok(None) => {}
+                Err(error) => recovery_errors.push(error),
             }
+        }
+        if !recovery_errors.is_empty() {
+            return Err(format!(
+                "The primary Vault file is missing and one or more recovery copies are damaged. No empty Vault was created. {}",
+                recovery_errors.join(" | ")
+            ));
         }
         Ok(VaultStore { version: 1, entries: Vec::new() })
     }
