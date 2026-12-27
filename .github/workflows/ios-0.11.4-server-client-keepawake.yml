@@ -2391,8 +2391,9 @@ jobs:
             grep -Fq "\\"$tool\\"" src/mcp/tools.rs
             grep -Fq "\\"$tool\\"" src/mcp/exec.rs
           done
-          grep -Fq 'Persistent AI knowledge library' src/vault.rs
+          grep -Fq 'Persistent long-term knowledge store' src/vault.rs
           grep -Fq 'Use Vault as durable project memory' src/mcp/server.rs
+          grep -Fq 'let vault_tools = crate::mcp::tools::list()' src/assistant/tools.rs
           echo "Persistent Vault UI, storage module and all nine MCP tools verified."
 
       - name: Set up Xcode
