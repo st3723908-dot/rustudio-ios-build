@@ -52,32 +52,73 @@ fn now_ms() -> u64 {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn store_path() -> Option<PathBuf> {
+    // Keep the original location so existing Vault data survives this upgrade.
+    // HOME is a reliable final fallback inside the iOS application sandbox.
     dirs::data_local_dir()
         .or_else(dirs::home_dir)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
         .map(|root| root.join("rustudio").join("vault").join("vault.json"))
+}
+
+fn read_store_file(path: &std::path::Path) -> Result<Option<VaultStore>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let metadata = std::fs::metadata(path)
+        .map_err(|e| format!("Vault metadata ({}): {e}", path.display()))?;
+    if metadata.len() > MAX_STORE_BYTES as u64 {
+        return Err(format!("Vault file {} exceeds the 512 MiB safety limit.", path.display()));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("Could not read Vault {}: {e}", path.display()))?;
+    let mut store: VaultStore = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Vault data {} is invalid: {e}", path.display()))?;
+    if store.entries.len() > MAX_ENTRIES {
+        return Err(format!(
+            "Vault file {} contains more than {MAX_ENTRIES} entries; it was left untouched.",
+            path.display()
+        ));
+    }
+    store.version = 1;
+    Ok(Some(store))
 }
 
 fn load_store() -> Result<VaultStore, String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let Some(path) = store_path() else {
-            return Err("The app data directory is unavailable.".into());
-        };
-        if !path.exists() {
-            return Ok(VaultStore { version: 1, entries: Vec::new() });
+        let path = store_path().ok_or("The app data directory is unavailable.")?;
+        match read_store_file(&path) {
+            Ok(Some(store)) => return Ok(store),
+            Ok(None) => {}
+            Err(primary_error) => {
+                let backup = path.with_extension("json.bak");
+                let backup2 = path.with_extension("json.bak2");
+                let temp = path.with_extension("json.tmp");
+                for candidate in [&backup, &backup2, &temp] {
+                    if let Ok(Some(store)) = read_store_file(candidate) {
+                        // Restore the newest valid copy without deleting the recovery source.
+                        let _ = save_store(&store);
+                        return Ok(store);
+                    }
+                }
+                return Err(format!(
+                    "{primary_error} No valid automatic recovery copy was found. The original file was not overwritten."
+                ));
+            }
         }
-        let metadata = std::fs::metadata(&path).map_err(|e| format!("Vault metadata: {e}"))?;
-        if metadata.len() > MAX_STORE_BYTES as u64 {
-            return Err("Vault file exceeds the 512 MiB safety limit.".into());
+
+        // A missing primary file can happen after an interrupted first save or a restore.
+        for candidate in [
+            path.with_extension("json.bak"),
+            path.with_extension("json.bak2"),
+            path.with_extension("json.tmp"),
+        ] {
+            if let Ok(Some(store)) = read_store_file(&candidate) {
+                let _ = save_store(&store);
+                return Ok(store);
+            }
         }
-        let bytes = std::fs::read(&path).map_err(|e| format!("Could not read Vault: {e}"))?;
-        let mut store: VaultStore =
-            serde_json::from_slice(&bytes).map_err(|e| format!("Vault data is invalid: {e}"))?;
-        store.version = 1;
-        if store.entries.len() > MAX_ENTRIES {
-            store.entries.truncate(MAX_ENTRIES);
-        }
-        Ok(store)
+        Ok(VaultStore { version: 1, entries: Vec::new() })
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -95,12 +136,46 @@ fn save_store(store: &VaultStore) -> Result<(), String> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        use std::io::Write;
+
         let path = store_path().ok_or("The app data directory is unavailable.")?;
         let parent = path.parent().ok_or("Vault storage path has no parent.")?;
-        std::fs::create_dir_all(parent).map_err(|e| format!("Could not create Vault directory: {e}"))?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create Vault directory: {e}"))?;
+
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, &bytes).map_err(|e| format!("Could not write Vault: {e}"))?;
-        std::fs::rename(&tmp, &path).map_err(|e| format!("Could not commit Vault update: {e}"))?;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp)
+            .map_err(|e| format!("Could not open Vault temporary file: {e}"))?;
+        file.write_all(&bytes).map_err(|e| format!("Could not write Vault: {e}"))?;
+        file.sync_all().map_err(|e| format!("Could not flush Vault to storage: {e}"))?;
+        drop(file);
+
+        // Rotate only a valid current file. Keep two recovery generations so a
+        // damaged write or interrupted update cannot silently replace good data.
+        if matches!(read_store_file(&path), Ok(Some(_))) {
+            let backup = path.with_extension("json.bak");
+            let backup2 = path.with_extension("json.bak2");
+            if matches!(read_store_file(&backup), Ok(Some(_))) {
+                let _ = std::fs::copy(&backup, &backup2);
+            }
+            std::fs::copy(&path, &backup)
+                .map_err(|e| format!("Could not preserve the previous Vault backup: {e}"))?;
+            std::fs::File::open(&backup)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| format!("Could not flush the previous Vault backup: {e}"))?;
+        }
+
+        // rename is atomic on the iOS sandbox filesystem. The old primary stays
+        // intact until the complete, flushed temporary file is committed.
+        std::fs::rename(&tmp, &path)
+            .map_err(|e| format!("Could not commit Vault update: {e}"))?;
+        if let Ok(directory) = std::fs::File::open(parent) {
+            let _ = directory.sync_all();
+        }
         Ok(())
     }
     #[cfg(target_arch = "wasm32")]
