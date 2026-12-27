@@ -2385,9 +2385,16 @@ jobs:
           set -euo pipefail
           cd source
           python3 ../build-config/tools/patches/install_vault.py
+          python3 -m py_compile ../build-config/tools/patches/install_vault.py
           grep -Fq 'Tab::Vault => crate::vault::ui(ui)' src/app.rs
           grep -Fq 'pub mod vault;' src/lib.rs
-          echo "Persistent Vault UI, storage module, assistant integration and MCP tool patch applied."
+          grep -Fq 'Tab::Vault => SavedTab::Vault' src/layout_store.rs
+          grep -Fq 'SavedTab::Vault => Tab::Vault' src/layout_store.rs
+          grep -Fq '"vault_backup"' src/mcp/tools.rs
+          grep -Fq '"vault_backup"' src/mcp/exec.rs
+          grep -Fq 'sync_all' src/vault.rs
+          grep -Fq 'LarpStudio Vault Backup.json' src/vault.rs
+          echo "Vault UI, saved-layout restoration, durable storage, Files backup and MCP dispatch checks passed."
 
       - name: Set up Xcode
         uses: maxim-lobanov/setup-xcode@v1
@@ -2533,10 +2540,13 @@ jobs:
               plistlib.dump(plist, stream, sort_keys=False)
           print("Applied LarpStudio display name, every native/web logo variant, and Files-accessible Vault backup support.")
           PY
-          test -s source/assets/icons/rustudio-1024.png
-          test -s source/assets/icons/rustudio-256.png
-          test -s source/assets/icons/rustudio-64.png
+          for size in 1024 512 256 128 64 48 32 24 16; do
+            test -s "source/assets/icons/rustudio-$size.png"
+          done
+          test -s source/assets/icons/rustudio-christmas-1024.png
+          test -s source/assets/icons/rustudio-christmas-64.png
           test -s source/assets/icons/rustudio.svg
+          test -s source/assets/icons/rustudio-christmas.svg
           test -s source/assets/icons/rustudio.ico
           test -s source/web/apple-touch-icon.png
 
@@ -2574,12 +2584,16 @@ jobs:
           BUILD="$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$TMP_PLIST")"
           BUNDLE="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$TMP_PLIST")"
           DISPLAY_NAME="$(/usr/libexec/PlistBuddy -c 'Print CFBundleDisplayName' "$TMP_PLIST")"
+          FILE_SHARING="$(/usr/libexec/PlistBuddy -c 'Print UIFileSharingEnabled' "$TMP_PLIST")"
+          OPEN_IN_PLACE="$(/usr/libexec/PlistBuddy -c 'Print LSSupportsOpeningDocumentsInPlace' "$TMP_PLIST")"
           rm -f "$TMP_PLIST"
           test "$VERSION" = "0.11.4"
           test "$BUILD" = "${{ github.run_number }}"
           test "$BUNDLE" = "io.github.rippelz.rustudio"
           test "$DISPLAY_NAME" = "LarpStudio"
-          echo "Verified LarpStudio $VERSION build $BUILD ($BUNDLE): $IPA"
+          test "$FILE_SHARING" = "true"
+          test "$OPEN_IN_PLACE" = "true"
+          echo "Verified LarpStudio $VERSION build $BUILD ($BUNDLE), Files backup support: $IPA"
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
