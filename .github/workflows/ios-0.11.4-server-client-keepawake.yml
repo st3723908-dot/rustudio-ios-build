@@ -2464,7 +2464,7 @@ jobs:
           grep -q 'RunType::ServerClients' src/studio_ribbon.rs
           echo "Swift parsing and Server & Clients checks passed."
 
-      - name: Apply LarpStudio app branding and icon
+      - name: Apply LarpStudio app branding and every bundled logo
         shell: bash
         run: |
           set -euo pipefail
@@ -2487,19 +2487,58 @@ jobs:
               points = [(round(x * scale), round(y * scale)) for x, y in polygon]
               draw.polygon(points, fill=icon["foreground"])
 
-          icon_path = Path("source/assets/icons/rustudio-1024.png")
-          icon_path.parent.mkdir(parents=True, exist_ok=True)
-          image.save(icon_path, format="PNG", optimize=True)
+          icons = Path("source/assets/icons")
+          icons.mkdir(parents=True, exist_ok=True)
+          resampling = getattr(Image, "Resampling", Image).LANCZOS
+          sizes = [1024, 512, 256, 128, 64, 48, 32, 24, 16]
+          for dimension in sizes:
+              rendered = image if dimension == size else image.resize((dimension, dimension), resampling)
+              rendered.save(icons / f"rustudio-{dimension}.png", format="PNG", optimize=True)
+
+          # The native app, window chrome, web favicon, and old seasonal logo all
+          # load separate assets. Replace every bundled Rustudio mark, not just
+          # the iOS AppIcon source image.
+          image.save(
+              icons / "rustudio.ico",
+              format="ICO",
+              sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
+          )
+          polygons = []
+          for polygon in icon["polygons"]:
+              points = " ".join(f"{x},{y}" for x, y in polygon)
+              polygons.append(f'<polygon points="{points}" fill="{icon["foreground"]}"/>')
+          svg = (
+              f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {icon["width"]} {icon["height"]}">'
+              f'<rect width="100%" height="100%" fill="{icon["background"]}"/>'
+              + "".join(polygons)
+              + "</svg>"
+          )
+          (icons / "rustudio.svg").write_text(svg)
+          (icons / "rustudio-christmas.svg").write_text(svg)
+          for dimension in [1024, 64]:
+              rendered = image if dimension == size else image.resize((dimension, dimension), resampling)
+              rendered.save(icons / f"rustudio-christmas-{dimension}.png", format="PNG", optimize=True)
+
+          web_icon = image.resize((180, 180), resampling)
+          web_icon.save(Path("source/web/apple-touch-icon.png"), format="PNG", optimize=True)
 
           plist_path = Path("source/tools/ios/Info.plist")
           with plist_path.open("rb") as stream:
               plist = plistlib.load(stream)
           plist["CFBundleDisplayName"] = "LarpStudio"
           plist["CFBundleName"] = "LarpStudio"
+          plist["UIFileSharingEnabled"] = True
+          plist["LSSupportsOpeningDocumentsInPlace"] = True
           with plist_path.open("wb") as stream:
               plistlib.dump(plist, stream, sort_keys=False)
-          print("Applied LarpStudio display name and 1024x1024 app icon.")
+          print("Applied LarpStudio display name, every native/web logo variant, and Files-accessible Vault backup support.")
           PY
+          test -s source/assets/icons/rustudio-1024.png
+          test -s source/assets/icons/rustudio-256.png
+          test -s source/assets/icons/rustudio-64.png
+          test -s source/assets/icons/rustudio.svg
+          test -s source/assets/icons/rustudio.ico
+          test -s source/web/apple-touch-icon.png
 
       - name: Build unsigned, re-signable iOS IPA
         working-directory: source
