@@ -23,71 +23,18 @@ replace_once(
 
 replace_once(
     "src/app.rs",
-    "    Assistant,\n    /// Roblox AI Generator",
-    "    Assistant,\n    /// Persistent AI knowledge library and long-term memory store.\n    Vault,\n    /// Roblox AI Generator",
-    "Vault tab enum",
-)
-# Persist the Vault tab in the dock layout.
-replace_once(
-    "src/layout_store.rs",
-    "    Assistant,\n    Generator,",
-    "    Assistant,\n    Vault,\n    Generator,",
-    "SavedTab Vault variant",
-)
-replace_once(
-    "src/layout_store.rs",
-    "            Tab::Assistant => SavedTab::Assistant,\n",
-    "            Tab::Assistant => SavedTab::Assistant,\n            Tab::Vault => SavedTab::Vault,\n",
-    "Vault saved-tab serialization",
-)
-replace_once(
-    "src/layout_store.rs",
-    "            SavedTab::Assistant => Tab::Assistant,\n",
-    "            SavedTab::Assistant => Tab::Assistant,\n            SavedTab::Vault => Tab::Vault,\n",
-    "Vault saved-tab restoration",
-)
-replace_once(
-    "src/app/dock_strips.rs",
-    '        Tab::Assistant => "sparkles",\n',
-    '        Tab::Assistant => "sparkles",\n        Tab::Vault => "brain",\n',
-    "Vault dock icon",
-)
-
-replace_once(
-    "src/app.rs",
-    '            Tab::Assistant => "AI Assistant",\n',
-    '            Tab::Assistant => "AI Assistant",\n            Tab::Vault => "Vault",\n',
-    "Vault tab title",
-)
-replace_once(
-    "src/app.rs",
-    "            Tab::Assistant => self.ed.assistant_ui(ui),\n",
-    "            Tab::Assistant => self.ed.assistant_ui(ui),\n            Tab::Vault => crate::vault::ui(ui),\n",
-    "Vault tab renderer",
-)
-replace_once(
-    "src/app.rs",
-    '            (Tab::Assistant, "AI Assistant"),\n',
-    '            (Tab::Assistant, "AI Assistant"),\n            (Tab::Vault, "Vault"),\n',
-    "Vault panel menu",
-)
-
-replace_once(
-    "src/panels.rs",
-    '    row("assistant", "AI Assistant", Right, &[], 0.28),\n',
-    '    row("assistant", "AI Assistant", Right, &[], 0.28),\n    row("vault", "Vault", Right, &[TabWith("assistant")], 0.28),\n',
-    "Vault default docking",
-)
-
-replace_once(
-    "src/app.rs",
-    "                if let Some(d) = l.dock() {\n                    dock = d;\n                }\n                panels = l.panels(&dock);",
-    "                if let Some(d) = l.dock() {\n                    dock = d;\n                }\n"
-    "                // Migrate existing saved layouts without resetting other panels.\n"
-    "                if dock.find_tab(&Tab::Vault).is_none() {\n"
-    "                    crate::panels::place(&mut dock, Tab::Vault, &l.homes);\n"
-    "                }\n"
-    "                panels = l.panels(&dock);",
+    """                if let Some(d) = l.dock() {
+                    dock = d;
+                }
+                panels = l.panels(&dock);""",
+    """                if let Some(d) = l.dock() {
+                    dock = d;
+                }
+                // Migrate existing saved layouts without resetting other panels.
+                if dock.find_tab(&Tab::Vault).is_none() {
+                    crate::panels::place(&mut dock, Tab::Vault, &l.homes);
+                }
+                panels = l.panels(&dock);""",
     "Vault existing-layout migration",
 )
 replace_once(
