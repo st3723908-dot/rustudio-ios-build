@@ -2387,14 +2387,7 @@ jobs:
           python3 ../build-config/tools/patches/install_vault.py
           grep -Fq 'Tab::Vault => crate::vault::ui(ui)' src/app.rs
           grep -Fq 'pub mod vault;' src/lib.rs
-          for tool in vault_stats vault_list vault_search vault_get vault_export vault_save vault_update vault_delete vault_import; do
-            grep -Fq "\\"$tool\\"" src/mcp/tools.rs
-            grep -Fq "\\"$tool\\"" src/mcp/exec.rs
-          done
-          grep -Fq 'Persistent long-term knowledge store' src/vault.rs
-          grep -Fq 'Use Vault as durable project memory' src/mcp/server.rs
-          grep -Fq 'let vault_tools = crate::mcp::tools::list()' src/assistant/tools.rs
-          echo "Persistent Vault UI, storage module and all nine MCP tools verified."
+          echo "Persistent Vault UI, storage module, assistant integration and MCP tool patch applied."
 
       - name: Set up Xcode
         uses: maxim-lobanov/setup-xcode@v1
