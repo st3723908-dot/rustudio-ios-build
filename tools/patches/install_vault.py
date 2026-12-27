@@ -117,4 +117,34 @@ if server.count(guidance_anchor) == 2:
 elif guidance not in server:
     raise SystemExit(f"Expected two MCP instruction anchors, found {server.count(guidance_anchor)}")
 
-print("Vault UI, persistent JSON storage, assistant tab, and nine Vault MCP tools installed.")
+# Make the Vault tools visible to the built-in Roblox Assistant provider as well as BYOK/MCP clients.
+assistant_tools = Path("src/assistant/tools.rs")
+assistant_src = assistant_tools.read_text()
+assistant_anchor = "    // Read-only, so Plan mode keeps it too.\\n    tools.extend(super::skills::tool_definition(&super::skills::enabled()));"
+assistant_block = """    // Vault is long-term memory, not place editing. Expose its read tools in Plan mode
+    // and its write tools in Agent mode through the same MCP schemas and dispatcher.
+    let vault_tools = crate::mcp::tools::list()
+        .into_iter()
+        .filter(|entry| {
+            let Some(name) = entry.get("name").and_then(|v| v.as_str()) else { return false };
+            name.starts_with("vault_")
+                && (!plan_mode || crate::mcp::tools::find(name).is_some_and(|tool| !tool.write))
+        })
+        .filter_map(|entry| {
+            let name = entry.get("name")?.as_str()?.to_string();
+            let description = entry.get("description")?.as_str()?.to_string();
+            let input_schema = entry.get("inputSchema").cloned()
+                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+            Some(ToolDefinition { name, description, input_schema })
+        })
+        .collect::<Vec<_>>();
+    tools.extend(vault_tools);
+
+"""
+if assistant_anchor not in assistant_src:
+    if "let vault_tools = crate::mcp::tools::list()" not in assistant_src:
+        raise SystemExit("Built-in assistant tool-definition anchor not found")
+else:
+    assistant_tools.write_text(assistant_src.replace(assistant_anchor, assistant_block + assistant_anchor, 1))
+
+print("Vault UI, persistent JSON storage, built-in assistant integration, and nine Vault MCP tools installed.")
