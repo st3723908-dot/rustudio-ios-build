@@ -2396,46 +2396,6 @@ jobs:
           grep -Fq 'LarpStudio Vault Backup.json' src/vault.rs
           echo "Vault UI, saved-layout restoration, durable storage, Files backup and MCP dispatch checks passed."
 
-      - name: Replace Google browser panel with persistent Vault
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd source
-          python3 - <<'PY'
-          from pathlib import Path
-
-          path = Path("src/mobile_ui.rs")
-          source = path.read_text()
-          replacements = [
-              ('            Self::Browser => "Tab",', '            Self::Browser => "Vault",'),
-              ('            Self::Browser => "Google",', '            Self::Browser => "Vault",'),
-              ('            Self::Browser => "world",', '            Self::Browser => "brain",'),
-          ]
-          for old, new in replacements:
-              count = source.count(old)
-              if count != 1:
-                  raise SystemExit(f"Expected one browser mapping for {old!r}, found {count}")
-              source = source.replace(old, new, 1)
-
-          start_marker = "    fn mobile_browser_body(&mut self, ui: &mut egui::Ui) {"
-          end_marker = "    fn mobile_panel_body(&mut self, drawer: MobileDrawer, ui: &mut egui::Ui) {"
-          if source.count(start_marker) != 1 or source.count(end_marker) != 1:
-              raise SystemExit("Could not uniquely locate browser and panel renderers")
-          start = source.index(start_marker)
-          end = source.index(end_marker, start)
-          replacement = "    fn mobile_browser_body(&mut self, ui: &mut egui::Ui) {\n        crate::vault::ui(ui);\n    }\n\n"
-          source = source[:start] + replacement + source[end:]
-          if 'Self::Browser => "Google"' in source or 'Self::Browser => "Tab"' in source:
-              raise SystemExit("Legacy Google browser label remains")
-          path.write_text(source)
-          print("Replaced the Google browser panel with the persistent Vault UI.")
-          PY
-          grep -Fq 'Self::Browser => "Vault"' src/mobile_ui.rs
-          grep -Fq 'Self::Browser => "brain"' src/mobile_ui.rs
-          grep -Fq 'crate::vault::ui(ui);' src/mobile_ui.rs
-          ! grep -Fq 'Self::Browser => "Google"' src/mobile_ui.rs
-          echo "Google-to-Vault replacement checks passed."
-
       - name: Set up Xcode
         uses: maxim-lobanov/setup-xcode@v1
         with:
