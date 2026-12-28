@@ -150,7 +150,7 @@ jobs:
           print("Added foreground-only iOS keep-awake policy.")
           PY
 
-      - name: Add docked Google browser Tab
+      - name: Replace docked Google browser with Vault
         shell: bash
         run: |
           set -euo pipefail
@@ -302,7 +302,7 @@ jobs:
               "    pub fn label(self) -> &'static str {",
               "        match self {",
               '            Self::Explorer => "Explorer",',
-              '            Self::Browser => "Tab",',
+              '            Self::Browser => "Vault",',
               '            Self::Properties => "Props",',
           ), "MobileDrawer label")
           mobile = replace_once(mobile, lines(
@@ -314,12 +314,12 @@ jobs:
               "    pub fn title(self) -> &'static str {",
               "        match self {",
               '            Self::Explorer => "Explorer",',
-              '            Self::Browser => "Google",',
+              '            Self::Browser => "Vault",',
               '            Self::Properties => "Properties",',
           ), "MobileDrawer title")
           mobile = replace_once(mobile, '            Self::Explorer => "list-tree",', lines(
               '            Self::Explorer => "list-tree",',
-              '            Self::Browser => "world",',
+              '            Self::Browser => "brain",',
           ), "MobileDrawer icon")
           mobile = replace_once(mobile, "            MobileAction::DrawerExplorer => Some(Self::Explorer),", lines(
               "            MobileAction::DrawerExplorer => Some(Self::Explorer),",
@@ -366,7 +366,7 @@ jobs:
           mobile = insert_before_line(
               mobile,
               "                                MobileDrawer::Explorer | MobileDrawer::Properties | MobileDrawer::Output",
-              "                                MobileDrawer::Browser => self.mobile_browser_body(ui),",
+              "                                MobileDrawer::Browser => crate::vault::ui(ui),",
               "browser drawer dispatch",
           )
 
@@ -2347,10 +2347,10 @@ jobs:
           set -euo pipefail
           cd source
           grep -q 'MobileDrawer::Browser' src/mobile_ui.rs
-          grep -q 'Self::Browser => "Tab"' src/mobile_ui.rs
-          grep -q 'Self::Browser => "Google"' src/mobile_ui.rs
+          grep -q 'Self::Browser => "Vault"' src/mobile_ui.rs
+          grep -q 'Self::Browser => "Vault"' src/mobile_ui.rs
           grep -q '| MobileAction::DrawerBrowser' src/mobile_ui.rs
-          grep -q 'WKWebView' tools/ios/Sources/IosBridge.swift
+          grep -q 'MobileDrawer::Browser => crate::vault::ui(ui)' src/mobile_ui.rs
           ! grep -q 'TextEdit::singleline(&mut self.mobile_ui.browser_address)' src/mobile_ui.rs
           grep -q 'browser_prompt_address();' src/mobile_ui.rs
           grep -q 'browser_new_tab();' src/mobile_ui.rs
@@ -2377,7 +2377,7 @@ jobs:
           grep -q 'UIApplication.shared.isIdleTimerDisabled' tools/ios/Sources/IosBridge.swift
           grep -q 'RunType::ServerClients' src/studio_ribbon.rs
           swiftc -frontend -parse tools/ios/Sources/IosBridge.swift
-          echo "Google Tab, Server & Clients and keep-awake checks passed."
+          echo "Vault dock panel, Server & Clients and keep-awake checks passed."
 
       - name: Install persistent AI Vault and memory MCP tools
         shell: bash
