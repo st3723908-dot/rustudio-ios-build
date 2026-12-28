@@ -2397,6 +2397,11 @@ jobs:
           grep -Fq '"vault_backup"' src/mcp/exec.rs
           grep -Fq 'sync_all' src/vault.rs
           grep -Fq 'LarpStudio Vault Backup.json' src/vault.rs
+          grep -Fq "How to use Vault" ../build-config/tools/patches/vault.rs
+          grep -Fq "Quick templates" ../build-config/tools/patches/vault.rs
+          grep -Fq "Copy backup JSON" ../build-config/tools/patches/vault.rs
+          grep -Fq "fn render_memory_editor" ../build-config/tools/patches/vault.rs
+          grep -Fq "Yes, delete memory" ../build-config/tools/patches/vault.rs
           echo "Vault UI, saved-layout restoration, durable storage, Files backup and MCP dispatch checks passed."
 
       - name: Set up Xcode
