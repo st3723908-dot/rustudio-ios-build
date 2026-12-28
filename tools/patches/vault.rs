@@ -414,9 +414,10 @@ pub fn mcp_call(tool: &str, args: &J) -> Result<crate::mcp::server::ToolResult, 
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct VaultUiState {
     query: String,
+    category_filter: String,
     selected: Option<String>,
     title: String,
     content: String,
@@ -426,192 +427,504 @@ struct VaultUiState {
     import_json: String,
     importing: bool,
     notice: String,
+    show_help: bool,
+    confirm_delete: bool,
+}
+
+impl Default for VaultUiState {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            category_filter: "All".into(),
+            selected: None,
+            title: String::new(),
+            content: String::new(),
+            category: "General".into(),
+            tags: String::new(),
+            pinned: false,
+            import_json: String::new(),
+            importing: false,
+            notice: String::new(),
+            show_help: true,
+            confirm_delete: false,
+        }
+    }
+}
+
+fn new_memory(state: &mut VaultUiState) {
+    state.selected = None;
+    state.title.clear();
+    state.content.clear();
+    state.category = "General".into();
+    state.tags.clear();
+    state.pinned = false;
+    state.confirm_delete = false;
+    state.notice.clear();
+}
+
+fn memory_template(state: &mut VaultUiState, category: &str, title: &str, content: &str) {
+    new_memory(state);
+    state.category = category.into();
+    state.title = title.into();
+    state.content = content.into();
+}
+
+fn render_memory_list(
+    ui: &mut egui::Ui,
+    store: &VaultStore,
+    state: &mut VaultUiState,
+    max_height: f32,
+) {
+    let query = state.query.trim().to_lowercase();
+    let category = state.category_filter.clone();
+    let mut entries = store.entries.iter()
+        .filter(|entry| {
+            let category_match = category == "All" || entry.category.eq_ignore_ascii_case(&category);
+            let query_match = query.is_empty()
+                || entry.title.to_lowercase().contains(&query)
+                || entry.content.to_lowercase().contains(&query)
+                || entry.tags.iter().any(|tag| tag.to_lowercase().contains(&query));
+            category_match && query_match
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|entry| (!entry.pinned, std::cmp::Reverse(entry.updated_ms)));
+
+    if entries.is_empty() {
+        ui.group(|ui| {
+            ui.strong(if store.entries.is_empty() { "No memories yet" } else { "No matching memories" });
+            ui.small(if store.entries.is_empty() {
+                "Create a memory on the right or below. Saved items stay in this Vault."
+            } else {
+                "Try another search or choose the All category."
+            });
+        });
+        return;
+    }
+
+    egui::ScrollArea::vertical()
+        .id_salt("larp_vault_memory_list")
+        .max_height(max_height)
+        .show(ui, |ui| {
+            for entry in entries {
+                ui.group(|ui| {
+                    let is_selected = state.selected.as_deref() == Some(entry.id.as_str());
+                    let title = if entry.pinned {
+                        format!("★  {}", entry.title)
+                    } else {
+                        entry.title.clone()
+                    };
+                    if ui.selectable_label(is_selected, title).clicked() {
+                        state.selected = Some(entry.id.clone());
+                        state.title = entry.title.clone();
+                        state.content = entry.content.clone();
+                        state.category = entry.category.clone();
+                        state.tags = entry.tags.join(", ");
+                        state.pinned = entry.pinned;
+                        state.confirm_delete = false;
+                        state.notice.clear();
+                    }
+                    let preview = entry.content.lines().next().unwrap_or("")
+                        .chars().take(92).collect::<String>();
+                    ui.small(format!("{}  ·  {} tags", entry.category, entry.tags.len()));
+                    if !preview.trim().is_empty() {
+                        ui.small(preview);
+                    }
+                });
+            }
+        });
+}
+
+fn save_editor_memory(store: &mut VaultStore, state: &mut VaultUiState) {
+    if state.title.trim().is_empty() {
+        state.notice = "Add a title so you can find this memory later.".into();
+        return;
+    }
+    if state.content.trim().is_empty() {
+        state.notice = "Add some details before saving.".into();
+        return;
+    }
+    if state.content.len() > MAX_ENTRY_BYTES {
+        state.notice = "This entry exceeds the 32 MiB limit.".into();
+        return;
+    }
+
+    let tags = state.tags.split(',')
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .map(|tag| tag.chars().take(64).collect::<String>())
+        .take(64)
+        .collect::<Vec<_>>();
+    let category = if state.category.trim().is_empty() {
+        "General".to_string()
+    } else {
+        state.category.trim().chars().take(100).collect()
+    };
+
+    let mut updated_existing = false;
+    if let Some(id) = state.selected.as_deref() {
+        if let Some(entry) = store.entries.iter_mut().find(|entry| entry.id == id) {
+            entry.title = state.title.trim().chars().take(300).collect();
+            entry.content = state.content.clone();
+            entry.category = category.clone();
+            entry.tags = tags.clone();
+            entry.pinned = state.pinned;
+            entry.updated_ms = now_ms();
+            updated_existing = true;
+        }
+    }
+
+    if !updated_existing {
+        let now = now_ms();
+        let entry = VaultEntry {
+            id: make_id(store),
+            title: state.title.trim().chars().take(300).collect(),
+            content: state.content.clone(),
+            category,
+            tags,
+            pinned: state.pinned,
+            created_ms: now,
+            updated_ms: now,
+        };
+        state.selected = Some(entry.id.clone());
+        store.entries.push(entry);
+    }
+
+    match save_store(store) {
+        Ok(()) => {
+            state.confirm_delete = false;
+            state.notice = "Saved. This memory is now available in your Vault and AI memory tools.".into();
+        }
+        Err(error) => state.notice = format!("Could not save memory: {error}"),
+    }
+}
+
+fn delete_editor_memory(store: &mut VaultStore, state: &mut VaultUiState) {
+    let Some(id) = state.selected.clone() else {
+        state.confirm_delete = false;
+        return;
+    };
+    let before = store.entries.len();
+    store.entries.retain(|entry| entry.id != id);
+    if store.entries.len() == before {
+        state.notice = "That memory could not be found. Refresh the Vault list and try again.".into();
+        state.confirm_delete = false;
+        return;
+    }
+    match save_store(store) {
+        Ok(()) => {
+            new_memory(state);
+            state.notice = "Memory deleted.".into();
+        }
+        Err(error) => state.notice = format!("Delete could not be saved: {error}"),
+    }
+}
+
+fn render_memory_editor(ui: &mut egui::Ui, store: &mut VaultStore, state: &mut VaultUiState) {
+    ui.heading(if state.selected.is_some() { "Edit memory" } else { "Create a memory" });
+    ui.small("A memory is a note the LarpStudio AI can look up again later.");
+
+    ui.label("1. Give it a clear title");
+    ui.add(
+        egui::TextEdit::singleline(&mut state.title)
+            .hint_text("Example: My Roblox game uses R15")
+            .desired_width(f32::INFINITY),
+    );
+
+    ui.label("2. Add the information to remember");
+    ui.add(
+        egui::TextEdit::multiline(&mut state.content)
+            .hint_text("Write the important details here. You can also paste notes, plans, or code.")
+            .desired_rows(if ui.available_width() < 420.0 { 7 } else { 11 })
+            .desired_width(f32::INFINITY),
+    );
+
+    ui.label("3. Organize it");
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Category");
+        ui.add(
+            egui::TextEdit::singleline(&mut state.category)
+                .hint_text("General, Roblox, Projects...")
+                .desired_width(130.0),
+        );
+        ui.checkbox(&mut state.pinned, "Pin this memory");
+    });
+    ui.label("Tags (optional, separated by commas)");
+    ui.add(
+        egui::TextEdit::singleline(&mut state.tags)
+            .hint_text("roblox, combat, animation")
+            .desired_width(f32::INFINITY),
+    );
+
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Save memory").clicked() {
+            save_editor_memory(store, state);
+        }
+        if ui.button("Clear editor").clicked() {
+            new_memory(state);
+        }
+        if state.selected.is_some() && ui.button("Delete").clicked() {
+            state.confirm_delete = true;
+        }
+    });
+
+    if state.confirm_delete {
+        ui.group(|ui| {
+            ui.colored_label(egui::Color32::RED, "Delete this memory permanently?");
+            ui.small("This removes the entry from the Vault. Automatic backups may still contain an older copy.");
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Yes, delete memory").clicked() {
+                    delete_editor_memory(store, state);
+                }
+                if ui.button("Keep memory").clicked() {
+                    state.confirm_delete = false;
+                }
+            });
+        });
+    }
 }
 
 pub fn ui(ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let id = egui::Id::new(UI_STATE_ID);
-    let mut state = ctx.data(|d| d.get_temp::<VaultUiState>(id)).unwrap_or_default();
+    let mut state = ctx.data(|data| data.get_temp::<VaultUiState>(id)).unwrap_or_default();
     let mut store = match load_store() {
         Ok(store) => store,
         Err(error) => {
             ui.heading("Vault");
-            ui.colored_label(egui::Color32::RED, "Vault storage unavailable");
+            ui.colored_label(egui::Color32::RED, "Vault storage is unavailable");
             ui.label(error);
-            ui.label("The existing Vault file was left untouched. Check app storage permissions or restore a backup.");
+            ui.label("Your existing data was not overwritten. Check app storage or restore a backup before trying again.");
             return;
         }
     };
 
-    ui.heading("Vault");
-    ui.label("Persistent AI knowledge library — saved outside the current chat context.");
-    ui.label("Every save is committed atomically, with two automatic recovery copies. On iPhone, a JSON backup is also refreshed in the app's Documents folder for access through Files.");
-    ui.horizontal_wrapped(|ui| {
-        ui.label(format!("{} memories", store.entries.len()));
-        ui.separator();
-        ui.label(format!("{} pinned", store.entries.iter().filter(|e| e.pinned).count()));
-        ui.separator();
-        ui.label(format!("{:.1} MB used", serde_json::to_vec(&store).map_or(0, |b| b.len()) as f64 / 1_048_576.0));
-    });
-    ui.separator();
+    if state.selected.as_deref().is_some_and(|id| !store.entries.iter().any(|entry| entry.id == id)) {
+        new_memory(&mut state);
+    }
 
-    ui.horizontal(|ui| {
-        ui.label("Search");
-        ui.add(egui::TextEdit::singleline(&mut state.query).desired_width(ui.available_width().min(320.0)));
-        if ui.button("New memory").clicked() {
-            state.selected = None;
-            state.title.clear();
-            state.content.clear();
-            state.category = "General".into();
-            state.tags.clear();
-            state.pinned = false;
-            state.notice.clear();
-        }
-        if ui.button("Export").clicked() {
-            match serde_json::to_string_pretty(&store) {
-                Ok(data) => { ctx.copy_text(data); state.notice = "Vault backup copied as JSON.".into(); }
-                Err(e) => state.notice = format!("Export failed: {e}"),
-            }
-        }
-        if ui.button("Backup now").clicked() {
-            match save_store(&store) {
-                Ok(()) => state.notice = "Vault saved. Automatic recovery copies refreshed.".into(),
-                Err(e) => state.notice = format!("Backup failed: {e}"),
-            }
-        }
-        if ui.button("Import").clicked() { state.importing = !state.importing; }
-    });
-    if state.importing {
-        ui.label("Paste a Vault JSON backup below, then import it. Existing entries are preserved.");
-        ui.add(egui::TextEdit::multiline(&mut state.import_json).desired_rows(5).desired_width(f32::INFINITY));
-        if ui.button("Import backup").clicked() {
-            match serde_json::from_str::<VaultStore>(&state.import_json) {
-                Ok(imported) => {
-                    let mut added = 0usize;
-                    for mut entry in imported.entries {
-                        if entry.title.trim().is_empty() || entry.content.len() > MAX_ENTRY_BYTES { continue; }
-                        if entry.id.is_empty() || store.entries.iter().any(|e| e.id == entry.id) {
-                            entry.id = make_id(&store);
-                        }
-                        if entry.created_ms == 0 { entry.created_ms = now_ms(); }
-                        entry.updated_ms = now_ms();
-                        store.entries.push(entry);
-                        added += 1;
-                        if store.entries.len() >= MAX_ENTRIES { break; }
-                    }
-                    match save_store(&store) {
-                        Ok(()) => state.notice = format!("Imported {added} memories."),
-                        Err(e) => state.notice = e,
-                    }
-                    state.import_json.clear();
-                    state.importing = false;
+    let compact = ui.available_width() < 650.0;
+    egui::ScrollArea::vertical()
+        .id_salt("larp_vault_main_page")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.heading("Vault");
+                ui.label("Your saved knowledge");
+            });
+            ui.label("Save useful information here so it is not lost when a chat ends. Your AI Assistant can use the same memories.");
+
+            ui.group(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(format!("{} memories", store.entries.len()));
+                    ui.separator();
+                    ui.label(format!("{} pinned", store.entries.iter().filter(|entry| entry.pinned).count()));
+                    ui.separator();
+                    let bytes = serde_json::to_vec(&store).map_or(0, |data| data.len());
+                    ui.label(format!("{:.1} KB stored", bytes as f64 / 1024.0));
+                    ui.separator();
+                    ui.label("Saved on this device");
+                });
+            });
+
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("＋ New memory").clicked() {
+                    new_memory(&mut state);
                 }
-                Err(e) => state.notice = format!("Invalid backup: {e}"),
+                if ui.button(if state.importing { "Close import" } else { "Import backup" }).clicked() {
+                    state.importing = !state.importing;
+                    state.notice.clear();
+                }
+                if ui.button("Copy backup JSON").clicked() {
+                    match serde_json::to_string_pretty(&store) {
+                        Ok(data) => {
+                            ctx.copy_text(data);
+                            state.notice = "Backup copied. Paste it somewhere safe, or paste it into Import backup to restore it.".into();
+                        }
+                        Err(error) => state.notice = format!("Export failed: {error}"),
+                    }
+                }
+                if ui.button("Backup now").clicked() {
+                    match save_store(&store) {
+                        Ok(()) => state.notice = "Backup refreshed. On iPhone, a copy is also kept in the app's Files-accessible Documents folder.".into(),
+                        Err(error) => state.notice = format!("Backup failed: {error}"),
+                    }
+                }
+                if ui.button(if state.show_help { "Hide guide" } else { "How to use Vault" }).clicked() {
+                    state.show_help = !state.show_help;
+                }
+            });
+
+            if store.entries.is_empty() {
+                ui.group(|ui| {
+                    ui.heading("Start with your first memory");
+                    ui.label("For example, save your game's rig type, a project plan, an important coding decision, or instructions you want the AI to remember.");
+                    if ui.button("Create my first memory").clicked() {
+                        new_memory(&mut state);
+                    }
+                });
             }
-        }
-    }
 
-    if !state.notice.is_empty() {
-        ui.label(&state.notice);
-    }
-    ui.separator();
+            if state.show_help {
+                ui.group(|ui| {
+                    ui.heading("How to use Vault");
+                    ui.label("1. Tap New memory.");
+                    ui.label("2. Enter a short title and write the details you want to keep.");
+                    ui.label("3. Choose a category, add optional tags, then tap Save memory.");
+                    ui.label("4. Later, search for the title or a word from the note and tap it to edit.");
+                    ui.separator();
+                    ui.strong("Use it with the AI Assistant");
+                    ui.label("Switch the AI Assistant to Agent mode and say something like:");
+                    ui.label("“Remember that my main Roblox game uses R15 and keep that for future sessions.”");
+                    ui.label("The Assistant's Vault tools use this same list. You can also save everything manually here.");
+                    ui.separator();
+                    ui.small("Copy backup JSON copies a portable backup. Import backup restores entries from pasted JSON without replacing your current memories.");
+                });
+            }
 
-    let query = state.query.to_lowercase();
-    ui.horizontal_top(|ui| {
-        ui.allocate_ui_with_layout(
-            egui::vec2((ui.available_width() * 0.38).max(180.0), ui.available_height()),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.strong("Knowledge");
-                egui::ScrollArea::vertical().max_height(ui.available_height()).show(ui, |ui| {
-                    let mut entries = store.entries.iter().filter(|e| {
-                        query.is_empty() || e.title.to_lowercase().contains(&query)
-                            || e.content.to_lowercase().contains(&query)
-                            || e.tags.iter().any(|t| t.to_lowercase().contains(&query))
-                    }).cloned().collect::<Vec<_>>();
-                    entries.sort_by_key(|e| (!e.pinned, std::cmp::Reverse(e.updated_ms)));
-                    for entry in entries {
-                        let label = if entry.pinned { format!("★ {}", entry.title) } else { entry.title.clone() };
-                        if ui.selectable_label(state.selected.as_deref() == Some(entry.id.as_str()), label).clicked() {
-                            state.selected = Some(entry.id.clone());
-                            state.title = entry.title;
-                            state.content = entry.content;
-                            state.category = entry.category;
-                            state.tags = entry.tags.join(", ");
-                            state.pinned = entry.pinned;
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Quick templates");
+                if ui.small_button("Project plan").clicked() {
+                    memory_template(
+                        &mut state,
+                        "Projects",
+                        "Project plan",
+                        "Project:\nGoal:\nImportant decisions:\nCurrent status:\nNext steps:\n",
+                    );
+                }
+                if ui.small_button("Roblox game").clicked() {
+                    memory_template(
+                        &mut state,
+                        "Roblox",
+                        "Roblox game details",
+                        "Game / place:\nRig type:\nCore systems:\nImportant scripts or assets:\nKnown issues:\nNext steps:\n",
+                    );
+                }
+                if ui.small_button("Code note").clicked() {
+                    memory_template(
+                        &mut state,
+                        "Code",
+                        "Code reference",
+                        "Language:\nWhat this does:\nCode or reference:\nHow to use it:\n",
+                    );
+                }
+                if ui.small_button("Idea").clicked() {
+                    memory_template(
+                        &mut state,
+                        "Ideas",
+                        "New idea",
+                        "Idea:\nWhy it is useful:\nHow it could work:\n",
+                    );
+                }
+            });
+
+            if state.importing {
+                ui.group(|ui| {
+                    ui.heading("Import a Vault backup");
+                    ui.label("Paste the JSON text from a previous Copy backup JSON export. Existing memories will be kept; duplicate IDs are safely regenerated.");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut state.import_json)
+                            .hint_text("Paste backup JSON here...")
+                            .desired_rows(6)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if ui.button("Import memories").clicked() {
+                        match serde_json::from_str::<VaultStore>(&state.import_json) {
+                            Ok(imported) => {
+                                if imported.entries.len() > MAX_ENTRIES {
+                                    state.notice = format!("This backup exceeds the {MAX_ENTRIES} entry limit.");
+                                } else {
+                                    let mut added = 0usize;
+                                    for mut entry in imported.entries {
+                                        if entry.title.trim().is_empty() || entry.content.len() > MAX_ENTRY_BYTES {
+                                            continue;
+                                        }
+                                        if entry.id.is_empty() || store.entries.iter().any(|current| current.id == entry.id) {
+                                            entry.id = make_id(&store);
+                                        }
+                                        if entry.created_ms == 0 {
+                                            entry.created_ms = now_ms();
+                                        }
+                                        entry.updated_ms = now_ms();
+                                        store.entries.push(entry);
+                                        added += 1;
+                                        if store.entries.len() >= MAX_ENTRIES {
+                                            break;
+                                        }
+                                    }
+                                    match save_store(&store) {
+                                        Ok(()) => {
+                                            state.notice = format!("Imported {added} memories. Your existing entries were kept.");
+                                            state.import_json.clear();
+                                            state.importing = false;
+                                        }
+                                        Err(error) => state.notice = format!("Import could not be saved: {error}"),
+                                    }
+                                }
+                            }
+                            Err(error) => state.notice = format!("Invalid Vault backup JSON: {error}"),
                         }
                     }
                 });
-            },
-        );
-        ui.separator();
-        ui.vertical(|ui| {
-            ui.strong(if state.selected.is_some() { "Edit memory" } else { "Create memory" });
-            ui.label("Title");
-            ui.add(egui::TextEdit::singleline(&mut state.title).desired_width(f32::INFINITY));
-            ui.horizontal(|ui| {
-                ui.label("Category");
-                ui.add(egui::TextEdit::singleline(&mut state.category).desired_width(150.0));
-                ui.checkbox(&mut state.pinned, "Pinned");
-            });
-            ui.label("Tags (comma-separated)");
-            ui.add(egui::TextEdit::singleline(&mut state.tags).desired_width(f32::INFINITY));
-            ui.label("Knowledge / notes / code / instructions");
-            ui.add(egui::TextEdit::multiline(&mut state.content).desired_rows(12).desired_width(f32::INFINITY));
-            ui.horizontal(|ui| {
-                if ui.button("Save memory").clicked() {
-                    if state.title.trim().is_empty() || state.content.trim().is_empty() {
-                        state.notice = "A title and content are required.".into();
-                    } else if state.content.len() > MAX_ENTRY_BYTES {
-                        state.notice = "This entry exceeds the 32 MiB limit.".into();
-                    } else {
-                        let tags = state.tags.split(',').map(str::trim).filter(|s| !s.is_empty())
-                            .map(|s| s.chars().take(64).collect::<String>()).take(64).collect::<Vec<_>>();
-                        if let Some(id) = state.selected.clone() {
-                            if let Some(entry) = store.entries.iter_mut().find(|e| e.id == id) {
-                                entry.title = state.title.trim().chars().take(300).collect();
-                                entry.content = state.content.clone();
-                                entry.category = if state.category.trim().is_empty() { "General".into() } else { state.category.trim().chars().take(100).collect() };
-                                entry.tags = tags;
-                                entry.pinned = state.pinned;
-                                entry.updated_ms = now_ms();
+            }
+
+            if !state.notice.is_empty() {
+                ui.label(&state.notice);
+            }
+
+            ui.separator();
+            ui.label("Find a memory");
+            ui.add(
+                egui::TextEdit::singleline(&mut state.query)
+                    .hint_text("Search titles, notes, and tags...")
+                    .desired_width(f32::INFINITY),
+            );
+
+            let mut categories = vec!["All".to_string()];
+            for entry in &store.entries {
+                if !categories.iter().any(|category| category.eq_ignore_ascii_case(&entry.category)) {
+                    categories.push(entry.category.clone());
+                }
+            }
+            categories[1..].sort_by_key(|category| category.to_lowercase());
+            egui::ScrollArea::horizontal()
+                .id_salt("larp_vault_category_filters")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for category in &categories {
+                            if ui.selectable_label(state.category_filter == *category, category).clicked() {
+                                state.category_filter = category.clone();
                             }
-                        } else {
-                            let now = now_ms();
-                            let entry = VaultEntry {
-                                id: make_id(&store),
-                                title: state.title.trim().chars().take(300).collect(),
-                                content: state.content.clone(),
-                                category: if state.category.trim().is_empty() { "General".into() } else { state.category.trim().chars().take(100).collect() },
-                                tags,
-                                pinned: state.pinned,
-                                created_ms: now,
-                                updated_ms: now,
-                            };
-                            state.selected = Some(entry.id.clone());
-                            store.entries.push(entry);
                         }
-                        match save_store(&store) {
-                            Ok(()) => state.notice = "Memory saved to persistent Vault.".into(),
-                            Err(e) => state.notice = e,
-                        }
-                    }
-                }
-                if state.selected.is_some() && ui.button("Delete").clicked() {
-                    let id = state.selected.clone().unwrap_or_default();
-                    store.entries.retain(|e| e.id != id);
-                    match save_store(&store) {
-                        Ok(()) => {
-                            state.selected = None;
-                            state.title.clear();
-                            state.content.clear();
-                            state.notice = "Memory deleted.".into();
-                        }
-                        Err(e) => state.notice = e,
-                    }
-                }
-            });
+                    });
+                });
+
+            ui.separator();
+            if compact {
+                ui.heading("Your memories");
+                render_memory_list(ui, &store, &mut state, 190.0);
+                ui.separator();
+                render_memory_editor(ui, &mut store, &mut state);
+            } else {
+                let width = ui.available_width();
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2((width * 0.34).clamp(210.0, 300.0), 420.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.heading("Your memories");
+                            render_memory_list(ui, &store, &mut state, 390.0);
+                        },
+                    );
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        render_memory_editor(ui, &mut store, &mut state);
+                    });
+                });
+            }
         });
-    });
-    ctx.data_mut(|d| d.insert_temp(id, state));
+
+    ctx.data_mut(|data| data.insert_temp(id, state));
 }
