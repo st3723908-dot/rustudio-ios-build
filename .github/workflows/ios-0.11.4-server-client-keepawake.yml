@@ -199,11 +199,11 @@ jobs:
               raise SystemExit("Expected DrawerExplorer label and short-label mappings")
           layout = layout.replace(
               label_line,
-              label_line + '\n            Self::DrawerBrowser => "Tab",',
+              label_line + '\n            Self::DrawerBrowser => "Vault",',
           )
           layout = replace_once(layout, '            Self::DrawerExplorer => "list-tree",', lines(
               '            Self::DrawerExplorer => "list-tree",',
-              '            Self::DrawerBrowser => "world",',
+              '            Self::DrawerBrowser => "brain",',
           ), "MobileAction icon mapping")
           layout = replace_once(layout, lines(
               "            Self::DrawerExplorer",
@@ -232,7 +232,7 @@ jobs:
               "    pub fn load_or_default() -> Self {",
           )
           migration = lines(
-              "        // v10 -> v11: add the browser to existing Panels docks and Panels dropdowns.",
+              "        // v10 -> v11: add the Vault panel to existing Panels docks and Panels dropdowns.",
               "        if saved_version < 11 {",
               "            if let Some(drawers) = self.widget_mut(\"drawers\") {",
               "                if let WidgetKind::Bar { items, .. } = &mut drawers.kind {",
@@ -275,9 +275,9 @@ jobs:
           )
           layout = replace_once(layout, migration_anchor, migration, "v11 layout migration")
           layout_path.write_text(layout)
-          print("Added Tab to default and saved mobile Panels Dock layouts.")
+          print("Added Vault to default and saved mobile Panels Dock layouts.")
 
-          # Implement the browser as another right-side mobile drawer.
+          # Render the persistent Vault as a right-side mobile drawer.
           mobile_path = Path("src/mobile_ui.rs")
           mobile = mobile_path.read_text()
           mobile = replace_once(mobile, lines("    Explorer,", "    Properties,"), lines(
@@ -400,7 +400,7 @@ jobs:
               lines(
                   "                                if drawer == MobileDrawer::Browser {",
                   '                                    let icon = if browser_expanded { "minimize" } else { "maximize" };',
-                  '                                    let tip = if browser_expanded { "Restore Browser Size" } else { "Expand Browser" };',
+                  '                                    let tip = if browser_expanded { "Restore Vault Size" } else { "Expand Vault" };',
                   "                                    if icon_pill(ui, icon, 30.0, browser_expanded, theme::text(), tip).clicked() {",
                   "                                        android_bridge::haptic(HapticKind::Tick);",
                   "                                        self.mobile_ui.wide_drawer_fullscreen = !browser_expanded;",
@@ -508,7 +508,7 @@ jobs:
               "        if self.active_or_closing_drawer() == Some(MobileDrawer::Browser) {\n            (screen_w * 0.54).clamp(340.0, 620.0)\n        } else if self.active_or_closing_drawer() == Some(MobileDrawer::Properties) {",
               "wider browser landscape panel")
           mobile_path.write_text(mobile)
-          print("Added Google browser panel controls with address/search, back, forward and reload.")
+          print("Installed the Vault drawer UI; the old browser body is no longer the drawer content.")
 
           # Typed Rust FFI bridge.
           ffi_path = Path("crates/rustudio-core/src/ios_ffi.rs")
@@ -2351,6 +2351,9 @@ jobs:
           grep -q 'Self::Browser => "Vault"' src/mobile_ui.rs
           grep -q '| MobileAction::DrawerBrowser' src/mobile_ui.rs
           grep -q 'MobileDrawer::Browser => crate::vault::ui(ui)' src/mobile_ui.rs
+          grep -q 'Self::DrawerBrowser => "Vault"' crates/rustudio-core/src/mobile_layout.rs
+          grep -q 'Self::DrawerBrowser => "brain"' crates/rustudio-core/src/mobile_layout.rs
+          ! grep -q 'Self::DrawerBrowser => "Tab"' crates/rustudio-core/src/mobile_layout.rs
           ! grep -q 'TextEdit::singleline(&mut self.mobile_ui.browser_address)' src/mobile_ui.rs
           grep -q 'browser_prompt_address();' src/mobile_ui.rs
           grep -q 'browser_new_tab();' src/mobile_ui.rs
