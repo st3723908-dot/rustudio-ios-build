@@ -2423,7 +2423,7 @@ jobs:
               raise SystemExit("Could not uniquely locate browser and panel renderers")
           start = source.index(start_marker)
           end = source.index(end_marker, start)
-          replacement = "    fn mobile_browser_body(&mut self, ui: &mut egui::Ui) {\\n        crate::vault::ui(ui);\\n    }\\n\\n"
+          replacement = "    fn mobile_browser_body(&mut self, ui: &mut egui::Ui) {\n        crate::vault::ui(ui);\n    }\n\n"
           source = source[:start] + replacement + source[end:]
           if 'Self::Browser => "Google"' in source or 'Self::Browser => "Tab"' in source:
               raise SystemExit("Legacy Google browser label remains")
