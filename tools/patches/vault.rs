@@ -894,7 +894,7 @@ pub fn ui(ui: &mut egui::Ui) {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         for category in &categories {
-                            if ui.selectable_label(state.category_filter == *category, category).clicked() {
+                            if ui.selectable_label(state.category_filter == category.as_str(), category.as_str()).clicked() {
                                 state.category_filter = category.clone();
                             }
                         }
