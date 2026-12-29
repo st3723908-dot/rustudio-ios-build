@@ -279,7 +279,14 @@ impl Automatic {
             let saved_level = saved.get("level").and_then(|v| v.as_u64()).and_then(|v| u8::try_from(v).ok());
             if saved_gpu == Some(gpu_name) {
                 if let Some(level) = saved_level.filter(|l| (1..=MAX_LEVEL).contains(l)) {
-                    me.level = level.clamp(1, max_level);
+                    // A prior desktop-like Web quality level can persist on the
+                    // same GPU after the browser preset changes. Start from a
+                    // safe level and let the current device earn detail back.
+                    me.level = if cfg!(target_arch = "wasm32") {
+                        level.clamp(1, 3)
+                    } else {
+                        level.clamp(1, max_level)
+                    };
                 }
             }
         }
