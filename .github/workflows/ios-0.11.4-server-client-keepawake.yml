@@ -3001,7 +3001,8 @@ jobs:
           cd source
           grep -q '"create_model"' src/mcp/tools.rs
           grep -q '"publish_asset"' src/mcp/tools.rs
-          grep -q '"create_instance" | "create_model"' src/mcp/exec.rs
+          grep -q '"create_instance" =>' src/mcp/exec.rs
+          grep -q '"create_model" =>' src/mcp/exec.rs
           grep -q '"publish_asset" | "upload_asset"' src/mcp/exec.rs
           grep -q 'tool!("bee_open"' src/mcp/tools.rs
           grep -q 'tool!("bee_edit"' src/mcp/tools.rs
