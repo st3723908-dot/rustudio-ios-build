@@ -1,0 +1,150 @@
+name: LarpStudio Web Performance Build
+
+on:
+  push:
+    branches: [web-edition]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "src/**"
+      - "vendor/**"
+      - "web/**"
+      - "scripts/build-web-*"
+      - "scripts/serve-web.mjs"
+      - "Trunk.toml"
+      - "LARPSTUDIO-WEB.md"
+      - ".github/workflows/larpstudio-web-performance.yml"
+  pull_request:
+    branches: [web-edition]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "src/**"
+      - "vendor/**"
+      - "web/**"
+      - "scripts/build-web-*"
+      - "Trunk.toml"
+      - ".github/workflows/larpstudio-web-performance.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: larpstudio-web-performance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-web:
+    name: Build LarpStudio Web (WASM + WebGPU/WebGL2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out LarpStudio Web Edition
+        uses: actions/checkout@v5
+
+      - name: Install Rust and WebAssembly target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: larpstudio-web-wasm
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install web build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binaryen brotli zip
+
+      - name: Cache wasi-sdk 34.0
+        id: wasi-sdk
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/wasi-sdk
+          key: larpstudio-wasi-sdk-34.0-x86_64-linux
+
+      - name: Install wasi-sdk 34.0
+        if: steps.wasi-sdk.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.local
+          curl --fail --location --retry 8 --retry-all-errors --retry-delay 5 \
+            --connect-timeout 30 --max-time 300 \
+            https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz \
+            -o /tmp/wasi-sdk.tar.gz
+          tar -xzf /tmp/wasi-sdk.tar.gz -C ~/.local
+          mv ~/.local/wasi-sdk-34.0-x86_64-linux ~/.local/wasi-sdk
+
+      - name: Install Trunk
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="0.22.2"
+          ARCHIVE="$RUNNER_TEMP/trunk.tar.gz"
+          CHECKSUM="$RUNNER_TEMP/trunk.tar.gz.sha256"
+          BASE="https://github.com/trunk-rs/trunk/releases/download/v${VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz"
+          curl --fail --location --retry 8 --retry-all-errors --retry-delay 3 \
+            --connect-timeout 30 --max-time 300 "$BASE" --output "$ARCHIVE"
+          curl --fail --location --retry 8 --retry-all-errors --retry-delay 3 \
+            --connect-timeout 30 --max-time 60 "$BASE.sha256" --output "$CHECKSUM"
+          EXPECTED="$(awk 'NR == 1 { print $1 }' "$CHECKSUM")"
+          ACTUAL="$(sha256sum "$ARCHIVE" | awk '{ print $1 }')"
+          test "$EXPECTED" = "$ACTUAL"
+          mkdir -p "$RUNNER_TEMP/trunk-bin"
+          tar -xzf "$ARCHIVE" -C "$RUNNER_TEMP/trunk-bin"
+          BIN="$(find "$RUNNER_TEMP/trunk-bin" -type f -name trunk -perm -111 -print -quit)"
+          test -n "$BIN"
+          mkdir -p "$HOME/.local/bin"
+          install -m 755 "$BIN" "$HOME/.local/bin/trunk"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          trunk --version
+
+      - name: Check controller JavaScript
+        run: node --check web/controller.js
+
+      - name: Download and pack Studio runtime assets
+        run: python3 scripts/build-web-bundle.py --fetch
+
+      - name: Build optimized WebAssembly site
+        run: |
+          set -euo pipefail
+          export WASI_SDK_PATH="$HOME/.local/wasi-sdk"
+          export PATH="$HOME/.local/bin:$PATH"
+          scripts/build-web-release.sh
+          test -s dist/index.html
+          find dist -maxdepth 1 -type f -name '*.wasm' -size +1k -print -quit | grep -q .
+
+      - name: Verify branded site and performance assets
+        run: |
+          set -euo pipefail
+          grep -q 'LarpStudio Web' dist/index.html
+          grep -q 'controller' dist/index.html
+          test -s dist/manifest.webmanifest
+          grep -q '"name": "LarpStudio Web"' dist/manifest.webmanifest
+          find dist -maxdepth 1 -type f -name '*.wasm.br' -size +1k -print -quit | grep -q .
+          echo "LarpStudio Web static site, controller adapter, PWA metadata and compressed WASM verified."
+
+      - name: Package website
+        run: |
+          set -euo pipefail
+          cd dist
+          zip -qr ../LarpStudio-Web-Edition.zip .
+          cd ..
+          ls -lh LarpStudio-Web-Edition.zip
+          du -sh dist
+
+      - name: Upload website artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: larpstudio-web-edition-${{ github.run_number }}
+          path: LarpStudio-Web-Edition.zip
+          if-no-files-found: error
+          retention-days: 14
