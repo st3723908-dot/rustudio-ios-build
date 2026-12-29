@@ -1324,6 +1324,23 @@ fn choice_default(key: &str) -> Option<&'static str> {
         "virtual_mouse_sensitivity" | "virtual_mouse_scroll_speed" => return Some("1.0x"),
         _ => {}
     }
+    // The browser build targets a broad range of integrated and console GPUs.
+    // Keep the first viewport inexpensive; the editor's existing settings UI
+    // still lets users raise individual options after measuring their device.
+    if cfg!(target_arch = "wasm32") {
+        return match key {
+            "quality" => Some("automatic"),
+            "resolution" => Some("50"),
+            "detail" => Some("medium"),
+            "ssao" => Some("off"),
+            "shadows" => Some("reduced"),
+            "grass" => Some("reduced"),
+            "bloom" => Some("off"),
+            "present" => Some("mailbox"),
+            "idle" => Some("pause"),
+            _ => None,
+        };
+    }
     if cfg!(target_os = "ios") {
         return match key {
             "resolution" => Some(if crate::platform::ios_is_ultra_low_ram() { "50" } else { "75" }),
