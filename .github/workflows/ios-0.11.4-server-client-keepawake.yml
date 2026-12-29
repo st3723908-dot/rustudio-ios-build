@@ -2964,6 +2964,56 @@ jobs:
           print("Installed Base64 model/image/audio imports, sidecar-aware batch imports, direct Roblox binary publishing, FBX animation retargeting, and corrected create_model defaults.")
           PY
 
+      - name: Correct asset import target routing and native publishing gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd source
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("src/mcp/exec.rs")
+          source = p.read_text()
+          old = '''                  let default_parent = match mode {
+                      "gui" => "StarterGui",
+                      "workspace" => "Workspace",
+                      "part" => return Err("target=part requires parent to be a BasePart path".into()),
+                      _ => unreachable!(),
+                  };
+                  let parent = match explicit_parent {
+                      Some(r) => r,
+                      None => self.mcp_resolve(default_parent)?,
+                  };'''
+          new = '''                  let default_parent = match mode {
+                      "gui" => Some("StarterGui"),
+                      "workspace" => Some("Workspace"),
+                      "part" => None,
+                      _ => unreachable!(),
+                  };
+                  let parent = match explicit_parent {
+                      Some(r) => r,
+                      None => self.mcp_resolve(default_parent.ok_or_else(|| "target=part requires parent to be a BasePart path".to_string())?)?,
+                  };'''
+          if source.count(old) != 1:
+              raise SystemExit(f"Import parent routing: expected one anchor, found {source.count(old)}")
+          source = source.replace(old, new, 1)
+
+          old_dispatch = '            "publish_asset_data" => self.mcp_publish_asset_data(a),\n'
+          new_dispatch = '            #[cfg(not(target_arch = "wasm32"))]\n' + old_dispatch
+          if source.count(old_dispatch) != 1:
+              raise SystemExit(f"Native publishing dispatch: expected one anchor, found {source.count(old_dispatch)}")
+          source = source.replace(old_dispatch, new_dispatch, 1)
+          p.write_text(source)
+
+          for required in [
+              'None => self.mcp_resolve(default_parent.ok_or_else',
+              '#[cfg(not(target_arch = "wasm32"))]\n            "publish_asset_data"',
+          ]:
+              if required not in source:
+                  raise SystemExit(f"Correction missing: {required}")
+          print("Import parent defaults and native-only publishing dispatch corrected.")
+          PY
+
       - name: Validate AI asset, model and animation MCP support
         shell: bash
         run: |
