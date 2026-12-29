@@ -1,0 +1,33 @@
+name: LarpStudio Console Edition Foundation
+
+on:
+  push:
+    branches: [console-edition]
+    paths:
+      - "console-edition/**"
+      - ".github/workflows/console-edition.yml"
+  pull_request:
+    branches: [console-edition]
+    paths:
+      - "console-edition/**"
+      - ".github/workflows/console-edition.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  controller-foundation:
+    name: Test platform-neutral controller layer
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check formatting
+        run: cargo fmt --manifest-path console-edition/Cargo.toml -- --check
+      - name: Run controller tests
+        run: cargo test --manifest-path console-edition/Cargo.toml --all-targets
