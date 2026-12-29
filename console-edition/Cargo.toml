@@ -1,0 +1,9 @@
+[package]
+name = "larpstudio-console-input"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Platform-neutral controller input contract for LarpStudio Console Edition"
+
+[lib]
+path = "src/lib.rs"
