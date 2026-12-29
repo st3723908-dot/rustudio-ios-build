@@ -11,6 +11,7 @@ on:
       - "vendor/**"
       - "web/**"
       - "scripts/build-web-*"
+      - "scripts/test_web_bundle_paths.py"
       - "scripts/serve-web.mjs"
       - "Trunk.toml"
       - "LARPSTUDIO-WEB.md"
@@ -25,6 +26,7 @@ on:
       - "vendor/**"
       - "web/**"
       - "scripts/build-web-*"
+      - "scripts/test_web_bundle_paths.py"
       - "Trunk.toml"
       - ".github/workflows/larpstudio-web-performance.yml"
   workflow_dispatch:
@@ -109,6 +111,9 @@ jobs:
 
       - name: Check controller JavaScript
         run: node --check web/controller.js
+
+      - name: Test Roblox asset extraction collisions
+        run: python3 -m unittest scripts/test_web_bundle_paths.py
 
       - name: Download and pack Studio runtime assets
         run: python3 scripts/build-web-bundle.py --fetch
