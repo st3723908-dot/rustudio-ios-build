@@ -3,6 +3,9 @@
 
 const MAX_LEVEL: u8 = 21;
 const START_LEVEL: u8 = 5;
+// The Web renderer starts at the lightest profile and earns its way upward.
+// This avoids spending the first seconds at desktop-like quality on shared GPUs.
+const WEB_START_LEVEL: u8 = 1;
 const HISTORY: usize = 32;
 // The Windows stepped profile is 34 ms through level 13, then
 // ramps to the 19 ms endpoint at level 16.
@@ -224,7 +227,7 @@ const AUTO_QUALITY_KEY: &str = "auto_quality_level";
 
 fn max_auto_level() -> u8 {
     if cfg!(target_arch = "wasm32") {
-        if rustudio_core::rustudio_settings::mobile_ui() { 3 } else { 13 }
+        if rustudio_core::rustudio_settings::mobile_ui() { 3 } else { 10 }
     } else if cfg!(any(target_os = "ios", target_os = "android")) {
         10
     } else {
@@ -241,7 +244,13 @@ const WEAK_START_LEVEL: u8 = 1;
 impl Default for Automatic {
     fn default() -> Self {
         Self {
-            level: if rustudio_core::rustudio_settings::weak_gpu() { WEAK_START_LEVEL } else { START_LEVEL },
+            level: if cfg!(target_arch = "wasm32") {
+                WEB_START_LEVEL
+            } else if rustudio_core::rustudio_settings::weak_gpu() {
+                WEAK_START_LEVEL
+            } else {
+                START_LEVEL
+            },
             times: History::default(),
             averages: History::default(),
             render_times: History::default(),
@@ -328,12 +337,20 @@ impl Automatic {
             return;
         }
         let max_level = max_auto_level();
-        let target_ms = if cfg!(any(target_os = "ios", target_os = "android")) {
+        // On Web, Automatic is tuned toward a 60 Hz frame budget instead of
+        // Studio's desktop 30 Hz low-tier budget. The 3D resolution preset
+        // handles the main fill-rate reduction; this ladder then adds detail
+        // only while the browser renderer has measured headroom.
+        let target_ms = if cfg!(target_arch = "wasm32") {
+            16.67
+        } else if cfg!(any(target_os = "ios", target_os = "android")) {
             TARGET_MS[row].min(20.0)
         } else {
             TARGET_MS[row]
         };
-        let next_target_ms = if cfg!(any(target_os = "ios", target_os = "android")) {
+        let next_target_ms = if cfg!(target_arch = "wasm32") {
+            16.67
+        } else if cfg!(any(target_os = "ios", target_os = "android")) {
             TARGET_MS[(row + 1).min(MAX_LEVEL as usize - 1)].min(20.0)
         } else {
             TARGET_MS[(row + 1).min(MAX_LEVEL as usize - 1)]
