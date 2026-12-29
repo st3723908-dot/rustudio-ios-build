@@ -34,7 +34,7 @@ permissions:
 
 concurrency:
   group: larpstudio-web-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   build-web:
@@ -84,7 +84,28 @@ jobs:
           mv ~/.local/wasi-sdk-34.0-x86_64-linux ~/.local/wasi-sdk
 
       - name: Install Trunk
-        run: cargo install trunk --locked --version 0.22.2
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="0.22.2"
+          ARCHIVE="$RUNNER_TEMP/trunk.tar.gz"
+          CHECKSUM="$RUNNER_TEMP/trunk.tar.gz.sha256"
+          BASE="https://github.com/trunk-rs/trunk/releases/download/v${VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz"
+          curl --fail --location --retry 8 --retry-all-errors --retry-delay 3 \
+            --connect-timeout 30 --max-time 300 "$BASE" --output "$ARCHIVE"
+          curl --fail --location --retry 8 --retry-all-errors --retry-delay 3 \
+            --connect-timeout 30 --max-time 60 "$BASE.sha256" --output "$CHECKSUM"
+          EXPECTED="$(awk 'NR == 1 { print $1 }' "$CHECKSUM")"
+          ACTUAL="$(sha256sum "$ARCHIVE" | awk '{ print $1 }')"
+          test "$EXPECTED" = "$ACTUAL"
+          mkdir -p "$RUNNER_TEMP/trunk-bin"
+          tar -xzf "$ARCHIVE" -C "$RUNNER_TEMP/trunk-bin"
+          BIN="$(find "$RUNNER_TEMP/trunk-bin" -type f -name trunk -perm -111 -print -quit)"
+          test -n "$BIN"
+          mkdir -p "$HOME/.local/bin"
+          install -m 755 "$BIN" "$HOME/.local/bin/trunk"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          trunk --version
 
       - name: Check controller JavaScript
         run: node --check web/controller.js
