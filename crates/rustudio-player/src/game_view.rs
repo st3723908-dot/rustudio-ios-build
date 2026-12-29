@@ -3185,13 +3185,14 @@ impl Game {
         // On WASM:
         // - Mobile caps automatic quality at level 3 to stay under iOS Safari's
         //   per-tab Jetsam memory limit.
-        // - Desktop web caps automatic quality at level 13 so Automatic never
-        //   oscillates across the MSAA (L17/18) or SSAO (L20) tiers, which
-        //   trigger full-screen target reallocations and shader recompiles on
-        //   WebGL2/WebGPU every ~10 seconds.
+        // - Desktop web caps viewport quality at level 10. The browser
+        //   backend starts with conservative render resolution and shading;
+        //   keeping the cap below volumetric clouds, environment probes,
+        //   depth-of-field, MSAA and SSAO avoids expensive reallocations and
+        //   shader-tier churn on WebGPU/WebGL2.
         #[cfg(target_arch = "wasm32")]
         {
-            let cap = if rustudio_core::rustudio_settings::mobile_ui() { 3 } else { 13 };
+            let cap = if rustudio_core::rustudio_settings::mobile_ui() { 3 } else { 10 };
             let lvl = prof.map_or(cap, |p| p.level().min(cap));
             prof = Some(rustudio_render::quality::Profile::at(lvl));
         }
