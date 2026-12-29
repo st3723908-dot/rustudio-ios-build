@@ -35,7 +35,7 @@ Requirements: Rust stable, the `wasm32-unknown-unknown` target, Trunk 0.22.2, Bi
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo install trunk --locked --version 0.22.2
-python3 scripts/build-web-bundle.py --fetch
+python3 scripts/build-web-bundle.py --fetch --out-dir web
 WASI_SDK_PATH="$HOME/.local/wasi-sdk" scripts/build-web-release.sh
 ```
 
