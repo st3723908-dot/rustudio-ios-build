@@ -26,7 +26,7 @@ rustup target add wasm32-unknown-unknown
 cargo install trunk --locked   # or download trunk v0.22.2 binary
 
 # Build Studio packs once (fetches from setup.rbxcdn.com if not installed locally)
-python3 scripts/build-web-bundle.py --fetch
+python3 scripts/build-web-bundle.py --fetch --out-dir web
 
 # Build release WASM + pre-compressed .br/.gz outputs
 scripts/build-web-release.sh
