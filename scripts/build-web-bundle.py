@@ -93,6 +93,24 @@ def _safe_extract_file(root: pathlib.Path, rel_name: str, data: bytes) -> None:
     if not parts or any(p == ".." or ":" in p for p in parts):
         return
     dest = root.joinpath(*parts)
+
+    # Roblox content ZIPs can contain both a file and a directory with the
+    # same logical name (for example "abilities" and "abilities/Jump.png").
+    # A filesystem cannot represent both. Preserve the first valid entry and
+    # skip only the colliding entry instead of aborting the entire Web build.
+    for parent in dest.parents:
+        if parent == root.parent:
+            break
+        if parent.exists() and not parent.is_dir():
+            print(f"WARN: skipping conflicting asset path {rel_name!r}; {parent} is already a file", file=sys.stderr)
+            return
+    if dest.exists() and not dest.is_dir():
+        # Replacing a file with a directory would destroy an earlier asset.
+        return
+    if dest.is_dir():
+        # A prior ZIP entry already created this path as a directory.
+        return
+
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(data)
 
