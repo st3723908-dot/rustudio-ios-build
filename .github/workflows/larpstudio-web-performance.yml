@@ -116,7 +116,7 @@ jobs:
         run: python3 -m unittest scripts/test_web_bundle_paths.py
 
       - name: Download and pack Studio runtime assets
-        run: python3 scripts/build-web-bundle.py --fetch
+        run: python3 scripts/build-web-bundle.py --fetch --out-dir web
 
       - name: Build optimized WebAssembly site
         run: |
@@ -134,6 +134,10 @@ jobs:
           grep -q 'controller' dist/index.html
           test -s dist/manifest.webmanifest
           grep -q '"name": "LarpStudio Web"' dist/manifest.webmanifest
+          test -s dist/studio-boot.pack.gz
+          test -s dist/studio-extra.pack.gz
+          test -s dist/studio-coreui.pack.gz
+          test -d dist/rbx-assets
           find dist -maxdepth 1 -type f -name '*.wasm.br' -size +1k -print -quit | grep -q .
           echo "LarpStudio Web static site, controller adapter, PWA metadata and compressed WASM verified."
 
