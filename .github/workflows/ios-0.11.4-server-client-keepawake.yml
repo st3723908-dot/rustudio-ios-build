@@ -2307,6 +2307,683 @@ jobs:
           print("Added 8 dedicated model-building, validation, optimization, layout, color and batch-edit MCP tools.")
           PY
 
+      - name: Add AI binary asset import and animation MCP tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd source
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def replace_once(path, old, new, label):
+              p = Path(path)
+              source = p.read_text()
+              count = source.count(old)
+              if count != 1:
+                  raise SystemExit(f"{label}: expected one anchor, found {count}")
+              p.write_text(source.replace(old, new, 1))
+
+          helpers = r'''
+          const MCP_ASSET_MAX_BYTES: usize = 32 * 1024 * 1024;
+          const MCP_ASSET_BATCH_MAX_BYTES: usize = 36 * 1024 * 1024;
+
+          fn decode_mcp_base64(raw: &str, max_bytes: usize) -> R<Vec<u8>> {
+              fn value(b: u8) -> Option<u32> {
+                  match b {
+                      b'A'..=b'Z' => Some((b - b'A') as u32),
+                      b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+                      b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+                      b'+' => Some(62),
+                      b'/' => Some(63),
+                      _ => None,
+                  }
+              }
+
+              let raw = raw.trim();
+              let encoded = if let Some(rest) = raw.strip_prefix("data:") {
+                  let (header, body) = rest.split_once(',').ok_or("Invalid data URI: missing comma")?;
+                  if !header.split(';').any(|p| p.eq_ignore_ascii_case("base64")) {
+                      return Err("Data URI must use base64 encoding".into());
+                  }
+                  body
+              } else {
+                  raw
+              };
+              let compact: Vec<u8> = encoded.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+              if compact.is_empty() || compact.len() % 4 != 0 {
+                  return Err("data_base64 must contain a non-empty, padded standard Base64 value".into());
+              }
+              let padding = if compact.ends_with(b"==") { 2 } else if compact.ends_with(b"=") { 1 } else { 0 };
+              let decoded_len = (compact.len() / 4)
+                  .checked_mul(3)
+                  .and_then(|n| n.checked_sub(padding))
+                  .ok_or("Base64 payload length overflow")?;
+              if decoded_len == 0 || decoded_len > max_bytes {
+                  return Err(format!("Decoded asset is {} bytes; the limit is {} bytes", decoded_len, max_bytes));
+              }
+
+              let mut out = Vec::with_capacity(decoded_len);
+              let chunks = compact.chunks_exact(4);
+              let count = chunks.len();
+              for (index, chunk) in chunks.enumerate() {
+                  let last = index + 1 == count;
+                  if chunk[0] == b'=' || chunk[1] == b'=' {
+                      return Err("Invalid Base64 padding".into());
+                  }
+                  let a = value(chunk[0]).ok_or("Invalid Base64 character")?;
+                  let b = value(chunk[1]).ok_or("Invalid Base64 character")?;
+                  let pad_two = chunk[2] == b'=';
+                  let pad_one = chunk[3] == b'=';
+                  if (pad_two || pad_one) && !last {
+                      return Err("Base64 padding is only valid in the final quartet".into());
+                  }
+                  if pad_two && !pad_one {
+                      return Err("Invalid Base64 padding order".into());
+                  }
+                  let c = if pad_two { 0 } else { value(chunk[2]).ok_or("Invalid Base64 character")? };
+                  let d = if pad_one { 0 } else { value(chunk[3]).ok_or("Invalid Base64 character")? };
+                  if pad_two && (b & 0x0f) != 0 || pad_one && !pad_two && (c & 0x03) != 0 {
+                      return Err("Non-canonical Base64 padding bits".into());
+                  }
+                  let bits = (a << 18) | (b << 12) | (c << 6) | d;
+                  out.push((bits >> 16) as u8);
+                  if !pad_two {
+                      out.push((bits >> 8) as u8);
+                  }
+                  if !pad_one {
+                      out.push(bits as u8);
+                  }
+              }
+              if out.len() != decoded_len {
+                  return Err("Base64 payload length did not match its padding".into());
+              }
+              Ok(out)
+          }
+
+          fn is_mcp_image_name(file_name: &str) -> bool {
+              matches!(
+                  Path::new(file_name).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
+                  "png" | "jpg" | "jpeg" | "bmp" | "tga" | "dds"
+              )
+          }
+
+          fn decode_mcp_related_files(
+              value: Option<&J>,
+              total_bytes: &mut usize,
+          ) -> R<std::collections::HashMap<String, Vec<u8>>> {
+              let mut files = std::collections::HashMap::new();
+              let rows = match value {
+                  None | Some(J::Null) => return Ok(files),
+                  Some(J::Array(rows)) => rows,
+                  _ => return Err("related_files must be an array".into()),
+              };
+              if rows.len() > 24 {
+                  return Err("related_files accepts at most 24 sidecar files".into());
+              }
+              for (index, row) in rows.iter().enumerate() {
+                  let name = row.get("file_name").and_then(J::as_str)
+                      .ok_or_else(|| format!("related_files[{index}].file_name is required"))?;
+                  let normalized = name.trim().replace('\\', "/");
+                  if normalized.is_empty()
+                      || normalized.starts_with('/')
+                      || normalized.contains(':')
+                      || normalized.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+                  {
+                      return Err(format!("related_files[{index}] must use a safe relative file path"));
+                  }
+                  if files.contains_key(&normalized) {
+                      return Err(format!("Duplicate related file path: {normalized}"));
+                  }
+                  let encoded = row.get("data_base64").and_then(J::as_str)
+                      .ok_or_else(|| format!("related_files[{index}].data_base64 is required"))?;
+                  let bytes = decode_mcp_base64(encoded, MCP_ASSET_MAX_BYTES)?;
+                  *total_bytes = total_bytes.checked_add(bytes.len()).ok_or("Asset byte count overflow")?;
+                  if *total_bytes > MCP_ASSET_BATCH_MAX_BYTES {
+                      return Err(format!("Combined asset and sidecar data exceeds {} bytes", MCP_ASSET_BATCH_MAX_BYTES));
+                  }
+                  files.insert(normalized, bytes);
+              }
+              Ok(files)
+          }
+
+          fn encode_mcp_import(
+              file_name: &str,
+              bytes: &[u8],
+              siblings: &std::collections::HashMap<String, Vec<u8>>,
+              target: rustudio_core::asset_import::TargetKind,
+              wrap_in_screen_gui: bool,
+          ) -> R<(Vec<u8>, usize)> {
+              let imported = rustudio_core::asset_import::import_local_bytes_with_siblings(
+                  file_name,
+                  bytes,
+                  None,
+                  if siblings.is_empty() { None } else { Some(siblings) },
+                  target,
+              ).map_err(|e| format!("Could not import {file_name}: {e}"))?;
+              let imported_root = imported.root_ref();
+              let roots = imported.get_by_ref(imported_root)
+                  .map(|i| i.children().to_vec())
+                  .unwrap_or_default();
+              if roots.is_empty() {
+                  return Err(format!("{file_name}: importer produced no insertable instances"));
+              }
+
+              let (save_dom, save_roots) = if wrap_in_screen_gui {
+                  let mut wrapped = rbx_dom_weak::WeakDom::new(InstanceBuilder::new("DataModel"));
+                  let wrapper_root = wrapped.root_ref();
+                  let stem = Path::new(file_name).file_stem()
+                      .and_then(|s| s.to_str()).unwrap_or("ImportedAsset");
+                  let screen = wrapped.insert(
+                      wrapper_root,
+                      InstanceBuilder::new("ScreenGui")
+                          .with_name(format!("{}ScreenGui", stem)),
+                  );
+                  let mut imported = imported;
+                  for root in roots {
+                      imported.transfer(root, &mut wrapped, screen);
+                  }
+                  let top = wrapped.get_by_ref(wrapper_root)
+                      .map(|i| i.children().to_vec())
+                      .unwrap_or_default();
+                  (wrapped, top)
+              } else {
+                  (imported, roots)
+              };
+
+              let expected_roots = save_roots.len();
+              if expected_roots == 0 {
+                  return Err(format!("{file_name}: no top-level instances remained after preparation"));
+              }
+              let mut serialized = Vec::new();
+              rustudio_core::doc::local_to_writer(&save_dom, &save_roots, false, &mut serialized)?;
+              Ok((serialized, expected_roots))
+          }
+          '''
+
+          # Add strict, bounded Base64 and importer adapters without changing the core importer.
+          replace_once(
+              "src/mcp/exec.rs",
+              "fn path_arg(a: &J, k: &str) -> R<PathBuf> {",
+              helpers + "\nfn path_arg(a: &J, k: &str) -> R<PathBuf> {",
+              "binary asset import helpers",
+          )
+
+          # Correct create_model's advertised defaults: create_instance remains strict,
+          # while create_model defaults to Workspace + Model as its schema promises.
+          replace_once(
+              "src/mcp/exec.rs",
+              '            "create_instance" | "create_model" => self.mcp_writable().and_then(|_| self.mcp_create(a)).map(Into::into),\n',
+              '            "create_instance" => self.mcp_writable().and_then(|_| self.mcp_create(a)).map(Into::into),\n'
+              '            "create_model" => self.mcp_writable().and_then(|_| self.mcp_create_model(a)).map(Into::into),\n',
+              "create_model defaults dispatch",
+          )
+
+          dispatch = r'''
+                      "asset_capabilities" => Ok(ToolResult::json(&json!({
+                          "max_file_bytes": MCP_ASSET_MAX_BYTES,
+                          "max_combined_import_bytes": MCP_ASSET_BATCH_MAX_BYTES,
+                          "base64": "standard padded Base64; whitespace and data:*;base64, prefixes are accepted",
+                          "model_import": ["rbxm", "rbxmx", "fbx", "obj", "gltf", "glb", "mesh", "zip"],
+                          "image_import": ["png", "jpg", "jpeg", "bmp", "tga", "dds"],
+                          "audio_import": ["mp3", "ogg", "wav", "flac"],
+                          "animation": {
+                              "fbx_retarget": "import_animation_fbx imports FBX motion against a selected rig and saves it to that rig's AnimSaves.",
+                              "asset_import": "import_asset can import FBX/GLB animations as KeyframeSequence content; FBX models with animation may include AnimSaves."
+                          },
+                          "tools": ["import_asset", "import_assets", "publish_asset_data", "import_animation_fbx", "bee_inspect", "bee_open", "bee_edit", "bee_sample", "bee_seek", "bee_clip"]
+                      })).into()),
+                      "import_asset" => self.mcp_writable().and_then(|_| self.mcp_import_asset(a)).map(Into::into),
+                      "import_assets" => self.mcp_writable().and_then(|_| self.mcp_import_assets(a)).map(Into::into),
+                      "import_animation_fbx" => self.mcp_writable().and_then(|_| self.mcp_import_animation_fbx(a)).map(Into::into),
+          '''
+          replace_once(
+              "src/mcp/exec.rs",
+              '            "set_source" => self.mcp_writable().and_then(|_| self.mcp_set_source(a)).map(Into::into),\n',
+              '            "set_source" => self.mcp_writable().and_then(|_| self.mcp_set_source(a)).map(Into::into),\n' + dispatch,
+              "asset import MCP dispatch",
+          )
+          replace_once(
+              "src/mcp/exec.rs",
+              '            "upload_asset" => self.mcp_upload_asset(a),\n',
+              '            "publish_asset_data" => self.mcp_publish_asset_data(a),\n'
+              '            "upload_asset" => self.mcp_upload_asset(a),\n',
+              "binary Roblox asset publishing dispatch",
+          )
+
+          methods = r'''
+              fn mcp_create_model(&mut self, a: &J) -> R<ToolResult> {
+                  let mut normalized = a.clone();
+                  let object = normalized.as_object_mut().ok_or("arguments must be an object")?;
+                  object.entry("parent").or_insert_with(|| json!("Workspace"));
+                  object.entry("class").or_insert_with(|| json!("Model"));
+                  self.mcp_create(&normalized)
+              }
+
+              fn mcp_import_parent(
+                  &self,
+                  file_name: &str,
+                  requested_target: Option<&str>,
+                  requested_parent: Option<&str>,
+              ) -> R<(Ref, rustudio_core::asset_import::TargetKind, bool)> {
+                  use rustudio_core::asset_import::TargetKind;
+                  let image = is_mcp_image_name(file_name);
+                  let explicit_parent = requested_parent.map(|p| self.mcp_resolve(p)).transpose()?;
+                  let explicit_class = explicit_parent
+                      .and_then(|r| self.game.doc.class_of(r))
+                      .map(|c| c.to_string());
+                  let requested = requested_target.unwrap_or("auto");
+                  let mode = match requested {
+                      "auto" if image && explicit_class.as_deref().is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart")) => "part",
+                      "auto" if image => "gui",
+                      "auto" => "workspace",
+                      "workspace" | "gui" | "part" => requested,
+                      other => return Err(format!("Unsupported import target {other:?}; use auto, workspace, gui, or part")),
+                  };
+                  let default_parent = match mode {
+                      "gui" => "StarterGui",
+                      "workspace" => "Workspace",
+                      "part" => return Err("target=part requires parent to be a BasePart path".into()),
+                      _ => unreachable!(),
+                  };
+                  let parent = match explicit_parent {
+                      Some(r) => r,
+                      None => self.mcp_resolve(default_parent)?,
+                  };
+                  let class = self.game.doc.class_of(parent)
+                      .ok_or("Import parent no longer exists")?.to_string();
+                  let is_part = rustudio_core::doc::is_a(&class, "BasePart");
+                  let target = match mode {
+                      "gui" => {
+                          if !image {
+                              return Err("target=gui is for image files; import models and audio into workspace".into());
+                          }
+                          let valid = matches!(class.as_str(), "StarterGui" | "PlayerGui" | "ScreenGui" | "BillboardGui" | "SurfaceGui")
+                              || rustudio_core::doc::is_a(&class, "GuiObject");
+                          if !valid {
+                              return Err("GUI images need StarterGui, PlayerGui, ScreenGui, BillboardGui, SurfaceGui, or a GuiObject parent".into());
+                          }
+                          TargetKind::GuiObject
+                      }
+                      "part" => {
+                          if !image {
+                              return Err("target=part is only for image decals".into());
+                          }
+                          if !is_part {
+                              return Err("target=part requires parent to be a BasePart".into());
+                          }
+                          TargetKind::BasePart
+                      }
+                      "workspace" => {
+                          if image && !is_part {
+                              return Err("Images cannot be inserted loose into Workspace. Use target=gui or give a BasePart parent with target=part".into());
+                          }
+                          if image { TargetKind::BasePart } else { TargetKind::Workspace }
+                      }
+                      _ => unreachable!(),
+                  };
+                  let wrap_screen_gui = mode == "gui" && class == "StarterGui";
+                  Ok((parent, target, wrap_screen_gui))
+              }
+
+              fn mcp_import_asset(&mut self, a: &J) -> R<ToolResult> {
+                  let file_name = req(a, "file_name")?;
+                  if file_name.trim().is_empty() || file_name.len() > 255 {
+                      return Err("file_name must contain 1 to 255 characters".into());
+                  }
+                  let mut total = 0usize;
+                  let bytes = decode_mcp_base64(req(a, "data_base64")?, MCP_ASSET_MAX_BYTES)?;
+                  total = total.checked_add(bytes.len()).ok_or("Asset byte count overflow")?;
+                  let siblings = decode_mcp_related_files(a.get("related_files"), &mut total)?;
+                  let (parent, target, wrap_gui) = self.mcp_import_parent(
+                      file_name,
+                      s(a, "target"),
+                      s(a, "parent"),
+                  )?;
+                  let (serialized, expected) = encode_mcp_import(file_name, &bytes, &siblings, target, wrap_gui)?;
+                  let inserted = self.game.doc.paste(&serialized, parent, "Import asset (MCP)");
+                  if inserted.len() != expected {
+                      return Err(format!("Importer prepared {expected} root instance(s), but the editor inserted {}. Review the place and use Undo if needed.", inserted.len()));
+                  }
+                  self.mcp_flush_live_edits();
+                  Ok(ToolResult::json(&json!({
+                      "file_name": file_name,
+                      "bytes": total,
+                      "inserted": inserted.iter().map(|r| tree::path(&self.game.doc, *r)).collect::<Vec<_>>(),
+                      "target": s(a, "target").unwrap_or("auto")
+                  })))
+              }
+
+              fn mcp_import_assets(&mut self, a: &J) -> R<ToolResult> {
+                  let items = a.get("items").and_then(J::as_array).ok_or("items must be an array")?;
+                  if items.is_empty() || items.len() > 16 {
+                      return Err("items must contain between 1 and 16 assets".into());
+                  }
+                  let common_target = s(a, "target");
+                  let common_parent = s(a, "parent");
+                  let mut total_bytes = 0usize;
+                  let mut groups: Vec<(Vec<u8>, Ref)> = Vec::with_capacity(items.len());
+                  let mut reports = Vec::with_capacity(items.len());
+                  let mut expected_counts = Vec::with_capacity(items.len());
+
+                  for (index, item) in items.iter().enumerate() {
+                      let file_name = item.get("file_name").and_then(J::as_str)
+                          .ok_or_else(|| format!("items[{index}].file_name is required"))?;
+                      if file_name.trim().is_empty() || file_name.len() > 255 {
+                          return Err(format!("items[{index}].file_name must contain 1 to 255 characters"));
+                      }
+                      let encoded = item.get("data_base64").and_then(J::as_str)
+                          .ok_or_else(|| format!("items[{index}].data_base64 is required"))?;
+                      let bytes = decode_mcp_base64(encoded, MCP_ASSET_MAX_BYTES)?;
+                      total_bytes = total_bytes.checked_add(bytes.len()).ok_or("Asset byte count overflow")?;
+                      if total_bytes > MCP_ASSET_BATCH_MAX_BYTES {
+                          return Err(format!("Combined batch data exceeds {} bytes", MCP_ASSET_BATCH_MAX_BYTES));
+                      }
+                      let siblings = decode_mcp_related_files(item.get("related_files"), &mut total_bytes)?;
+                      let target_name = s(item, "target").or(common_target);
+                      let parent_name = s(item, "parent").or(common_parent);
+                      let (parent, target, wrap_gui) = self.mcp_import_parent(file_name, target_name, parent_name)?;
+                      let (serialized, expected) = encode_mcp_import(file_name, &bytes, &siblings, target, wrap_gui)?;
+                      groups.push((serialized, parent));
+                      expected_counts.push(expected);
+                      reports.push((file_name.to_string(), expected, target_name.unwrap_or("auto").to_string()));
+                  }
+
+                  let expected_total: usize = expected_counts.iter().sum();
+                  let inserted = self.game.doc.paste_groups(groups, "Import asset batch (MCP)");
+                  self.mcp_flush_live_edits();
+                  let mut cursor = 0usize;
+                  let mut file_reports = Vec::with_capacity(reports.len());
+                  for (file_name, expected, target) in reports {
+                      let end = (cursor + expected).min(inserted.len());
+                      let paths = inserted[cursor..end].iter()
+                          .map(|r| tree::path(&self.game.doc, *r))
+                          .collect::<Vec<_>>();
+                      cursor = end;
+                      file_reports.push(json!({
+                          "file_name": file_name,
+                          "target": target,
+                          "expected_roots": expected,
+                          "inserted": paths
+                      }));
+                  }
+                  Ok(ToolResult::json(&json!({
+                      "files": file_reports,
+                      "total_bytes": total_bytes,
+                      "expected_instances": expected_total,
+                      "inserted_instances": inserted.len(),
+                      "complete": inserted.len() == expected_total,
+                      "undo": "The batch is inserted as one document operation."
+                  })))
+              }
+
+              fn mcp_import_animation_fbx(&mut self, a: &J) -> R<ToolResult> {
+                  let rig_ref = self.mcp_resolve(req(a, "rig")?)?;
+                  if !crate::anim_editor::rig::is_valid_rig_candidate(&self.game.doc, rig_ref) {
+                      return Err("rig must be a Model containing a Humanoid or AnimationController".into());
+                  }
+                  if let Some(issue) = crate::anim_editor::rig::validate_rig(&self.game.doc, rig_ref)
+                      .iter()
+                      .find(|i| i.severity == crate::anim_editor::state::ValidationSeverity::Error)
+                  {
+                      return Err(format!("Rig validation failed: {}", issue.message));
+                  }
+                  let bytes = decode_mcp_base64(req(a, "data_base64")?, MCP_ASSET_MAX_BYTES)?;
+                  let file_name = req(a, "file_name")?;
+                  let stem = Path::new(file_name).file_stem()
+                      .and_then(|s| s.to_str()).unwrap_or("ImportedAnimation");
+                  let scale = num(a, "scale_factor").unwrap_or(1.0);
+                  if !scale.is_finite() || scale <= 0.0 || scale > 1000.0 {
+                      return Err("scale_factor must be greater than 0 and at most 1000".into());
+                  }
+                  let mut rig = crate::anim_editor::rig::build_rig_cache(&self.game.doc, rig_ref);
+                  let mut animation = crate::anim_editor::serialization::import_fbx_bytes(
+                      &bytes,
+                      stem,
+                      &rig,
+                      scale as f32,
+                      flag(a, "is_r15", true),
+                  )?;
+                  if let Some(name) = s(a, "name").map(str::trim).filter(|n| !n.is_empty()) {
+                      animation.metadata.name = name.to_string();
+                  }
+                  let clip_name = animation.metadata.name.trim().to_string();
+                  if clip_name.is_empty() || clip_name.len() > 100 {
+                      return Err("Animation name must contain 1 to 100 characters".into());
+                  }
+                  let (saved, _) = crate::anim_editor::rig::list_anim_saves(&self.game.doc, rig_ref);
+                  let exists = saved.iter().any(|entry| entry.name == clip_name);
+                  if exists && !flag(a, "overwrite", false) {
+                      return Err(format!("Animation {clip_name:?} already exists on this rig; set overwrite=true to replace it"));
+                  }
+                  let fps = animation.metadata.frame_rate;
+                  let looping = animation.metadata.looping;
+                  let tracks = animation.instances.get("Root").map(|root| root.tracks.len()).unwrap_or(0);
+                  let saved_ref = crate::anim_editor::rig::save_clip_to_anim_saves(
+                      &mut self.game.doc,
+                      &mut rig,
+                      &animation,
+                      &clip_name,
+                  )?;
+                  self.mcp_flush_live_edits();
+                  Ok(ToolResult::json(&json!({
+                      "rig": tree::path(&self.game.doc, rig_ref),
+                      "animation": clip_name,
+                      "saved_clip": tree::path(&self.game.doc, saved_ref),
+                      "fps": fps,
+                      "looping": looping,
+                      "tracks": tracks,
+                      "bytes": bytes.len()
+                  })))
+              }
+
+              #[cfg(not(target_arch = "wasm32"))]
+              fn mcp_publish_asset_data(&mut self, a: &J) -> R<Step> {
+                  let file_name = req(a, "file_name")?;
+                  let bytes = decode_mcp_base64(req(a, "data_base64")?, MCP_ASSET_MAX_BYTES)?;
+                  let mut item = crate::asset_manager::api::classify_import_bytes(file_name, bytes)
+                      .ok_or_else(|| format!("Unsupported publish format for {file_name:?}; supported: png, jpg, jpeg, bmp, tga, mp3, ogg, wav, flac, rbxm, rbxmx, fbx, obj, gltf, glb, zip"))?;
+                  if let Some(name) = s(a, "display_name").map(str::trim).filter(|n| !n.is_empty()) {
+                      item.display_name = name.to_string();
+                  }
+                  if let Some(description) = s(a, "description") {
+                      item.description = description.to_string();
+                  }
+                  if let Some(asset_type) = s(a, "asset_type") {
+                      let (kind_name, kind) = parse_asset_type(asset_type)?;
+                      item.asset_type = kind_name;
+                      item.kind = kind;
+                  }
+                  let group_id = match a.get("group_id") {
+                      None | Some(J::Null) => None,
+                      Some(v) => Some(v.as_u64().filter(|&id| id > 0).ok_or("group_id must be a positive integer")?),
+                  };
+                  let asset_id = match a.get("asset_id") {
+                      None | Some(J::Null) => None,
+                      Some(v) => Some(v.as_u64().filter(|&id| id > 0).ok_or("asset_id must be a positive integer")?),
+                  };
+                  let expected_price = match a.get("expected_price") {
+                      None | Some(J::Null) => None,
+                      Some(v) => Some(v.as_u64().ok_or("expected_price must be a non-negative integer")?),
+                  };
+                  let resolve_image_id = flag(a, "resolve_image_id", true);
+                  let (session, user_id) = if std::env::var_os("RUSTUDIO_NO_SESSION").is_some() {
+                      None
+                  } else {
+                      self.game.account.shared_client().and_then(|c| {
+                          c.lock().ok().and_then(|guard| {
+                              guard.as_ref().map(|client| (client.session.downloader(), client.user_id()))
+                          })
+                      })
+                  }.ok_or("Not signed in to a Roblox account (sign in via the account button in the top-right corner).")?;
+                  let meta = UploadMeta {
+                      display_name: item.display_name.clone(),
+                      description: item.description.clone(),
+                      asset_type: item.asset_type,
+                      kind: item.kind,
+                      group_id,
+                      user_id,
+                      updated: asset_id.is_some(),
+                  };
+                  let (tx, rx) = std::sync::mpsc::channel();
+                  std::thread::Builder::new()
+                      .name("rustudio-mcp-publish-data".into())
+                      .spawn(move || {
+                          let result = crate::asset_manager::api::upload_import_item_ex(
+                              &session,
+                              &item,
+                              group_id,
+                              asset_id,
+                              expected_price,
+                              resolve_image_id,
+                          );
+                          let _ = tx.send(result);
+                      })
+                      .map_err(|e| format!("Could not start asset upload: {e}"))?;
+                  Ok(Step::Wait(Op::Upload { rx, meta }, Duration::from_secs(180)))
+              }
+          '''
+
+          replace_once(
+              "src/mcp/exec.rs",
+              "    fn mcp_clone(&mut self, a: &J) -> R<ToolResult> {",
+              methods + "\n    fn mcp_clone(&mut self, a: &J) -> R<ToolResult> {",
+              "asset import and animation handlers",
+          )
+
+          read_tool = r'''    tool!("asset_capabilities", Read, false, false,
+                  "Returns the formats, size limits, import targets, and AI asset tools actually enabled in this build. Call this before sending generated binary assets.",
+                  "{}", []),
+          '''
+          replace_once(
+              "src/mcp/tools.rs",
+              '    tool!("session_info", Read, false, false,',
+              read_tool + '    tool!("session_info", Read, false, false,',
+              "asset capabilities tool registry",
+          )
+
+          animation_tool = r'''    tool!("import_animation_fbx", Edit, true, true,
+                  "Imports a binary FBX animation, retargets its motion onto the selected rig, validates the rig, and saves the resulting clip into that rig's AnimSaves. Supply the file bytes as standard Base64; this tool does not require an agent-side filesystem path. Supports scale_factor, R6/R15 selection, clip naming, and explicit overwrite.",
+                  r#"{"rig":PATH,"file_name":{"type":"string","maxLength":255},"data_base64":{"type":"string","maxLength":44739244},"name":{"type":"string","maxLength":100},"scale_factor":{"type":"number","exclusiveMinimum":0,"maximum":1000},"is_r15":{"type":"boolean","default":true},"overwrite":{"type":"boolean","default":false}}"#, ["rig","file_name","data_base64"]),
+          '''
+          replace_once(
+              "src/mcp/tools.rs",
+              '    tool!("bee_inspect", Read, false, false,',
+              animation_tool + '    tool!("bee_inspect", Read, false, false,',
+              "retargeted animation import tool registry",
+          )
+
+          import_tools = r'''    tool!("import_asset", Edit, true, true,
+                  "Imports an AI-generated asset directly from Base64 bytes into the open place using Rustudio's native importer. Supports Roblox models (.rbxm/.rbxmx), FBX, OBJ, glTF/GLB, Roblox mesh, ZIP bundles with sidecar files, images (.png/.jpg/.jpeg/.bmp/.tga/.dds), and audio (.mp3/.ogg/.wav/.flac). No local path or Roblox upload required. Images default to a ScreenGui under StarterGui; use target=part with a BasePart parent for a Decal. glTF/OBJ sidecars go in related_files. One undoable insertion.",
+                  r#"{"file_name":{"type":"string","minLength":1,"maxLength":255},"data_base64":{"type":"string","maxLength":44739244},"target":{"enum":["auto","workspace","gui","part"],"default":"auto"},"parent":PATH,"related_files":{"type":"array","maxItems":24,"items":{"type":"object","required":["file_name","data_base64"],"properties":{"file_name":{"type":"string","maxLength":512},"data_base64":{"type":"string","maxLength":44739244}}}}}"#, ["file_name","data_base64"]),
+              tool!("import_assets", Edit, true, true,
+                  "Preflights and imports up to 16 Base64 assets in one call and one undoable batch. Uses the same model/mesh/image/audio importer as import_asset, supports per-item targets, parents, and glTF/OBJ sidecars, and reports every inserted root. Combined decoded bytes including sidecars are limited to 36 MiB.",
+                  r#"{"target":{"enum":["auto","workspace","gui","part"],"default":"auto"},"parent":PATH,"items":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","required":["file_name","data_base64"],"properties":{"file_name":{"type":"string","maxLength":255},"data_base64":{"type":"string","maxLength":44739244},"target":{"enum":["auto","workspace","gui","part"]},"parent":PATH,"related_files":{"type":"array","maxItems":24,"items":{"type":"object","required":["file_name","data_base64"],"properties":{"file_name":{"type":"string"},"data_base64":{"type":"string","maxLength":44739244}}}}}}}}"#, ["items"]),
+          '''
+          replace_once(
+              "src/mcp/tools.rs",
+              '    tool!("insert_model", Edit, true, true,',
+              import_tools + '\n    tool!("insert_model", Edit, true, true,',
+              "binary asset import tool registry",
+          )
+
+          publish_tool = r'''    tool!("publish_asset_data", Places, true, false,
+                  "Publishes AI-generated asset bytes directly to Roblox using the signed-in account. Does not require writing a file on the device. Accepts image (PNG/JPG/JPEG/BMP/TGA), audio (MP3/OGG/WAV/FLAC), model/mesh (RBXM/RBXMX/FBX/OBJ/GLTF/GLB/ZIP) payloads, with optional asset type override, group, update asset_id, expected price and image-id resolution. Requires a Roblox account signed into LarpStudio.",
+                  r#"{"file_name":{"type":"string","maxLength":255},"data_base64":{"type":"string","maxLength":44739244},"display_name":{"type":"string"},"description":{"type":"string"},"asset_type":{"enum":["Decal","Image","Audio","Model","Animation"]},"group_id":{"type":"integer","minimum":1},"asset_id":{"type":"integer","minimum":1},"expected_price":{"type":"integer","minimum":0},"resolve_image_id":{"type":"boolean","default":true}}"#, ["file_name","data_base64"]),
+          '''
+          replace_once(
+              "src/mcp/tools.rs",
+              '    tool!("upload_asset", Places, true, false,',
+              publish_tool + '    tool!("upload_asset", Places, true, false,',
+              "direct binary asset publishing tool registry",
+          )
+
+          # Publishing relies on the native signed-in account and upload worker.
+          replace_once(
+              "src/mcp/tools.rs",
+              '                | "upload_assets"\n',
+              '                | "upload_assets"\n'
+              '                | "publish_asset_data"\n',
+              "native-only binary publishing target gate",
+          )
+
+          # The server advertises the new binary path to compatible AI clients.
+          server_path = Path("src/mcp/server.rs")
+          server = server_path.read_text()
+          anchor = "Model quality protocol:"
+          if server.count(anchor) != 2:
+              raise SystemExit(f"Expected two model-quality instruction anchors, found {server.count(anchor)}")
+          guidance = (
+              "Asset ingestion protocol: generated binary files can be sent directly with import_asset "
+              "or import_assets using data_base64; use related_files for glTF buffers, OBJ MTL files, "
+              "and external textures. Call asset_capabilities first. Use target=gui for PNG and other "
+              "images that should display in StarterGui, or target=part with a BasePart parent for a "
+              "Decal. Use import_animation_fbx with a rig path to retarget FBX motion into that rig's "
+              "AnimSaves. Use publish_asset_data (when listed) to upload the same kinds of generated "
+              "bytes to Roblox; it requires a signed-in account. "
+          )
+          server_path.write_text(server.replace(anchor, guidance + anchor))
+
+          # Exercise standard Base64, data URI handling, whitespace, bounds and malformed input.
+          test_anchor = '    #[test]\n    fn parse_asset_type_maps_known_types_and_rejects_unknown() {'
+          test = r'''    #[test]
+              fn decode_mcp_base64_validates_data_uris_and_limits() {
+                  assert_eq!(super::decode_mcp_base64("SGVsbG8=", 5).unwrap(), b"Hello");
+                  assert_eq!(super::decode_mcp_base64("data:image/png;base64,SGVsbG8=", 5).unwrap(), b"Hello");
+                  assert_eq!(super::decode_mcp_base64("U0dWc2JHOD0=\n", 8).unwrap(), b"SGVsbG8=");
+                  assert!(super::decode_mcp_base64("SGVsbG8=", 4).is_err());
+                  assert!(super::decode_mcp_base64("SGVsbG8", 16).is_err());
+                  assert!(super::decode_mcp_base64("SG=sbG8=", 16).is_err());
+                  assert!(super::decode_mcp_base64("data:image/png,SGVsbG8=", 16).is_err());
+              }
+
+          '''
+          exec_path = Path("src/mcp/exec.rs")
+          exec_source = exec_path.read_text()
+          if exec_source.count(test_anchor) != 1:
+              raise SystemExit("Could not find MCP Base64 test insertion point")
+          exec_path.write_text(exec_source.replace(test_anchor, test + test_anchor, 1))
+
+          # Verify every tool is advertised and routed before the iOS build begins.
+          for tool in ["asset_capabilities", "import_asset", "import_assets", "publish_asset_data", "import_animation_fbx"]:
+              if f'tool!("{tool}"' not in Path("src/mcp/tools.rs").read_text():
+                  raise SystemExit(f"Missing tool schema: {tool}")
+              if f'"{tool}" =>' not in Path("src/mcp/exec.rs").read_text():
+                  raise SystemExit(f"Missing tool dispatch: {tool}")
+          exec_source = Path("src/mcp/exec.rs").read_text()
+          for required in [
+              "import_local_bytes_with_siblings",
+              "local_to_writer",
+              "paste_groups",
+              "classify_import_bytes",
+              "serialization::import_fbx_bytes",
+              "save_clip_to_anim_saves",
+              "fn mcp_create_model",
+          ]:
+              if required not in exec_source:
+                  raise SystemExit(f"Missing implementation anchor: {required}")
+          print("Installed Base64 model/image/audio imports, sidecar-aware batch imports, direct Roblox binary publishing, FBX animation retargeting, and corrected create_model defaults.")
+          PY
+
+      - name: Validate AI asset, model and animation MCP support
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd source
+          for tool in asset_capabilities import_asset import_assets publish_asset_data import_animation_fbx create_model build_model validate_model bee_open bee_edit bee_sample; do
+            grep -Fq "\"$tool\"" src/mcp/tools.rs
+            grep -Fq "\"$tool\"" src/mcp/exec.rs
+          done
+          grep -q 'import_local_bytes_with_siblings' src/mcp/exec.rs
+          grep -q 'local_to_writer' src/mcp/exec.rs
+          grep -q 'paste_groups' src/mcp/exec.rs
+          grep -q 'classify_import_bytes' src/mcp/exec.rs
+          grep -q 'serialization::import_fbx_bytes' src/mcp/exec.rs
+          grep -q 'save_clip_to_anim_saves' src/mcp/exec.rs
+          grep -q 'data_base64' src/mcp/tools.rs
+          grep -q 'Asset ingestion protocol:' src/mcp/server.rs
+          grep -q 'fn mcp_create_model' src/mcp/exec.rs
+          echo "AI binary asset import, image targets, batch insertion, Roblox byte uploads, FBX retargeting and model defaults validated."
+
       - name: Validate model quality MCP toolkit
         shell: bash
         run: |
