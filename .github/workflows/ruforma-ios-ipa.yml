@@ -15,17 +15,21 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ruforma-ios-ipa-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   build-ios:
     name: Build iPhone / iPad IPA
-    runs-on: macos-15
-    timeout-minutes: 75
+    runs-on: macos-latest
+    timeout-minutes: 360
 
     steps:
+      - name: Show runner and Apple toolchain
+        run: |
+          echo "Runner: $RUNNER_OS / $RUNNER_ARCH"
+          sw_vers
+          xcode-select -p
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
       - name: Check out build workspace
         uses: actions/checkout@v4
 
@@ -37,15 +41,15 @@ jobs:
           path: source
           persist-credentials: false
 
-      - name: Verify Apple build environment
+      - name: Verify source files
         run: |
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
           test -f source/ios/build.sh
           test -f source/ios/main.m
           test -f source/ios/Info.plist
           test -f source/assets/icon.png
           test -f source/Cargo.lock
+          test -f source/src/lib.rs
+          echo "Required iOS source files are present."
 
       - name: Install Rust and iOS target
         run: |
@@ -81,9 +85,10 @@ jobs:
           mkdir -p target/out
           cp target/real.ipa target/out/RuForma-Studio-1.0.28-unsigned-ESign.ipa
 
-      - name: Validate IPA
+      - name: Validate IPA archive and app binary
         working-directory: source
         run: |
+          set -euo pipefail
           ipa="target/out/RuForma-Studio-1.0.28-unsigned-ESign.ipa"
           unzip -t "$ipa"
           rm -rf "$RUNNER_TEMP/ruforma-ipa-check"
