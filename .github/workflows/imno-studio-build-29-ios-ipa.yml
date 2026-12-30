@@ -1,0 +1,155 @@
+name: Imno Studio Build 29 iOS IPA
+
+on:
+  push:
+    branches:
+      - build/imno-studio-build-29-ios-ipa
+    paths:
+      - .github/workflows/imno-studio-build-29-ios-ipa.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: imno-studio-build-29-ios
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_BUILD_JOBS: '2'
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
+  CARGO_PROFILE_RELEASE_DEBUG: '0'
+
+jobs:
+  ios-ipa:
+    name: Build Imno Studio 0.11.4 iPhone/iPad IPA
+    runs-on: macos-26-intel
+    timeout-minutes: 120
+    steps:
+      - name: Check out exact uploaded source revision
+        uses: actions/checkout@v5
+        with:
+          repository: imnotnathan99-dev/IMO-Studio
+          ref: 73a42177b103e6444b32b0627a36d5e14fba50ff
+          path: source
+
+      - name: Verify source identity and version
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "73a42177b103e6444b32b0627a36d5e14fba50ff"
+          python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          version = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
+          if version != "0.11.4":
+              raise SystemExit(f"Unexpected source version: {version}")
+          print(f"Verified Imno Studio source revision; Cargo version {version}.")
+          PY
+
+      - name: Set up Rust and iOS ARM64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            source -> source/target
+
+      - name: Install XcodeGen
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="2.49.1"
+          ZIP="$RUNNER_TEMP/xcodegen.zip"
+          DIR="$RUNNER_TEMP/xcodegen"
+          mkdir -p "$DIR"
+          curl --fail --location --retry 10 --retry-all-errors --retry-delay 5 \
+            --connect-timeout 30 --max-time 300 \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/${VERSION}/xcodegen.zip" \
+            --output "$ZIP"
+          unzip -q "$ZIP" -d "$DIR"
+          XCODEGEN="$(find "$DIR" -type f -name xcodegen -perm -111 -print -quit)"
+          if [ -z "$XCODEGEN" ]; then
+            echo "XcodeGen executable was not found in the downloaded archive."
+            exit 1
+          fi
+          echo "$(dirname "$XCODEGEN")" >> "$GITHUB_PATH"
+          "$XCODEGEN" --version
+
+      - name: Prepare app identity and verify Apple toolchain
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+          path = Path("tools/ios/Info.plist")
+          info = plistlib.loads(path.read_bytes())
+          info["CFBundleDisplayName"] = "Imno Studio"
+          path.write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_XML, sort_keys=False))
+          print("Set the iOS home-screen display name to Imno Studio.")
+          PY
+          plutil -lint tools/ios/Info.plist
+          swiftc -frontend -parse tools/ios/Sources/IosBridge.swift
+          sh -n tools/ios/bundle.sh
+          test "$(uname -m)" = "x86_64"
+          xcodebuild -version
+          xcode-select -p
+          xcodegen --version
+
+      - name: Build iOS IPA
+        working-directory: source
+        env:
+          IOS_BUILD_NUMBER: '29'
+          IOS_BUNDLE_ID: io.github.rippelz.rustudio
+          IPHONEOS_DEPLOYMENT_TARGET: '15.0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x tools/ios/bundle.sh
+          tools/ios/bundle.sh
+          BUILT="target/ios/rustudio-0.11.4-ios.ipa"
+          test -s "$BUILT"
+          mv "$BUILT" target/ios/Imno-Studio-0.11.4-build-29-ios.ipa
+
+      - name: Verify IPA archive, executable and app metadata
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          IPA="target/ios/Imno-Studio-0.11.4-build-29-ios.ipa"
+          VERIFY="$RUNNER_TEMP/imno-ipa-verify"
+          rm -rf "$VERIFY"
+          mkdir -p "$VERIFY"
+          unzip -t "$IPA"
+          unzip -q "$IPA" -d "$VERIFY"
+          APP="$VERIFY/Payload/Rustudio.app"
+          test -s "$APP/Rustudio"
+          test -s "$APP/api-dump.json"
+          test -s "$APP/Assets.car"
+          test -s "$APP/Info.plist"
+          file "$APP/Rustudio" | grep -q 'arm64'
+          plutil -lint "$APP/Info.plist"
+          codesign --verify --deep --strict "$APP"
+          /usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Info.plist" | grep -qx '0.11.4'
+          /usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$APP/Info.plist" | grep -qx '29'
+          /usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$APP/Info.plist" | grep -qx 'io.github.rippelz.rustudio'
+          /usr/libexec/PlistBuddy -c 'Print CFBundleDisplayName' "$APP/Info.plist" | grep -qx 'Imno Studio'
+          /usr/libexec/PlistBuddy -c 'Print UIFileSharingEnabled' "$APP/Info.plist" | grep -qx 'true'
+          /usr/libexec/PlistBuddy -c 'Print LSSupportsOpeningDocumentsInPlace' "$APP/Info.plist" | grep -qx 'true'
+          /usr/libexec/PlistBuddy -c 'Print MinimumOSVersion' "$APP/Info.plist" | grep -qx '15.0'
+          shasum -a 256 "$IPA"
+          echo "Verified Imno Studio 0.11.4 build 29; ARM64, iOS 15+, app signature and Files sharing passed."
+
+      - name: Upload verified IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: imno-studio-build-29-ios-ipa
+          path: source/target/ios/Imno-Studio-0.11.4-build-29-ios.ipa
+          if-no-files-found: error
+          retention-days: 14
