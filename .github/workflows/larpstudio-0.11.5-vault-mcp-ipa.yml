@@ -7,7 +7,7 @@ on:
     paths:
       - .github/workflows/larpstudio-0.11.5-vault-mcp-ipa.yml
       - patches/larpstudio-0.11.5-vault-mcp/**
-      - patches/larpstudio-0.11.5-compile-fixes.patch
+      - patches/fix-larpstudio-compile-errors.py
 
 permissions:
   contents: read
@@ -89,6 +89,7 @@ jobs:
           grep -q 'MAX_WS_PAYLOAD' scripts/mcp-relay.mjs
           grep -q 'LarpStudio Vault Backup.json' src/vault.rs
           grep -q 'e.category=category.clone();e.tags=tags.clone();' src/vault.rs
+          grep -q 'let tags:Vec<String>=' src/vault.rs
           grep -q 'ui.label(&state.notice);' src/vault.rs
           grep -q 'let response={' src/mcp/import.rs
           grep -q 'Ok(ToolResult::json(&response))' src/mcp/import.rs
