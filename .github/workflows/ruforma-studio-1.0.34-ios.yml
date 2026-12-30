@@ -1,0 +1,107 @@
+name: RuForma Studio 1.0.34 iOS IPA
+
+on:
+  push:
+    branches:
+      - build/ruforma-studio-1.0.34-ios-ipa
+    paths:
+      - .github/workflows/ruforma-studio-1.0.34-ios.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ruforma-studio-1-0-34-ios
+  cancel-in-progress: false
+
+jobs:
+  ios:
+    name: Build and verify iPhone/iPad IPA
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Check out exact RuForma 1.0.34 source
+        uses: actions/checkout@v4
+        with:
+          repository: imnotnathan99-dev/RuForma-Studio
+          ref: 908c3c571f14a396ea7e4ab995fb8e68f274a004
+          path: source
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Verify source and set iOS version metadata
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "908c3c571f14a396ea7e4ab995fb8e68f274a004"
+          grep -F 'version = "1.0.34"' Cargo.toml
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.0.34" ios/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 36" ios/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName RuForma Studio" ios/Info.plist
+          echo "Source commit and app version verified."
+
+      - name: Install Rust iOS target
+        run: |
+          rustup update stable --no-self-update
+          rustup target add aarch64-apple-ios
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            source/target
+          key: ${{ runner.os }}-ruforma-ios-1.0.34-${{ hashFiles('source/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-ruforma-ios-
+
+      - name: Build unsigned iOS app and IPA
+        working-directory: source
+        run: bash ios/build.sh
+
+      - name: Verify IPA archive, executable, architecture, and metadata
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s target/real.ipa
+          unzip -t target/real.ipa
+          mkdir -p target/ipa-check
+          unzip -q target/real.ipa -d target/ipa-check
+          APP="target/ipa-check/Payload/RuForma.app"
+          test -s "$APP/RuForma"
+          test -s "$APP/Info.plist"
+          ARCHS="$(lipo -archs "$APP/RuForma")"
+          echo "Executable architectures: $ARCHS"
+          echo "$ARCHS" | grep -q arm64
+          python3 - <<'PY'
+          import plistlib
+          p = plistlib.load(open("target/ipa-check/Payload/RuForma.app/Info.plist", "rb"))
+          expected = {
+              "CFBundleShortVersionString": "1.0.34",
+              "CFBundleVersion": "36",
+              "CFBundleIdentifier": "app.real.studio",
+              "CFBundleDisplayName": "RuForma Studio",
+          }
+          for key, value in expected.items():
+              actual = p.get(key)
+              print(f"{key}: {actual}")
+              if actual != value:
+                  raise SystemExit(f"Expected {key}={value!r}, got {actual!r}")
+          if p.get("MinimumOSVersion") != "14.0":
+              raise SystemExit("Unexpected minimum iOS version")
+          PY
+          codesign --verify --deep --strict "$APP"
+          mkdir -p target/out
+          cp target/real.ipa target/out/RuForma-Studio-1.0.34-iOS.ipa
+          shasum -a 256 target/out/RuForma-Studio-1.0.34-iOS.ipa
+
+      - name: Upload verified IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ruforma-studio-1.0.34-ios-ipa
+          path: source/target/out/RuForma-Studio-1.0.34-iOS.ipa
+          if-no-files-found: error
+          retention-days: 90
