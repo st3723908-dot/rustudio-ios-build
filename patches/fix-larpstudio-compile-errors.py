@@ -1,13 +1,11 @@
 from pathlib import Path
 
-
 def replace_once(path: Path, old: str, new: str) -> None:
     source = path.read_text()
     count = source.count(old)
     if count != 1:
         raise SystemExit(f"Expected one exact source anchor in {path}, found {count}")
     path.write_text(source.replace(old, new, 1))
-
 
 vault = Path("src/vault.rs")
 replace_once(
@@ -19,6 +17,11 @@ replace_once(
     vault,
     "if !state.notice.is_empty(){ui.label(&state.notice)}",
     "if !state.notice.is_empty(){ui.label(&state.notice);}",
+)
+replace_once(
+    vault,
+    "let tags=state.tags.split(',').map(str::trim).filter(|s|!s.is_empty()).map(|s|s.chars().take(64).collect()).take(64).collect();",
+    "let tags:Vec<String>=state.tags.split(',').map(str::trim).filter(|s|!s.is_empty()).map(|s|s.chars().take(64).collect()).take(64).collect();",
 )
 
 mcp_import = Path("src/mcp/import.rs")
@@ -38,4 +41,4 @@ new_batch_response = '''        let response={
         Ok(ToolResult::json(&response))'''
 replace_once(mcp_import, old_batch_response, new_batch_response)
 
-print("Patched Vault ownership/UI errors and MCP batch-import borrow lifetime.")
+print("Patched Vault ownership, UI response, explicit tag type, and MCP batch-import borrow lifetime.")
