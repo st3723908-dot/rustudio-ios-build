@@ -1,0 +1,171 @@
+name: LarpStudio 0.11.5 Vault MCP iOS IPA
+
+on:
+  push:
+    branches:
+      - build/larpstudio-0.11.5-vault-mcp-ipa
+    paths:
+      - .github/workflows/larpstudio-0.11.5-vault-mcp-ipa.yml
+      - patches/larpstudio-0.11.5-vault-mcp/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: larpstudio-0.11.5-vault-mcp-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_BUILD_JOBS: 1
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
+  CARGO_PROFILE_RELEASE_DEBUG: 0
+
+jobs:
+  ios-ipa:
+    name: Build LarpStudio 0.11.5 iPhone/iPad IPA
+    runs-on: macos-26-intel
+    timeout-minutes: 120
+    steps:
+      - name: Check out build configuration and merge patch
+        uses: actions/checkout@v5
+        with:
+          path: build-config
+
+      - name: Check out exact Rustudio 0.11.5 source
+        uses: actions/checkout@v5
+        with:
+          repository: rustudio-org/rustudio
+          ref: a00f0eb849499ad604bdab700d1cd259e004e2df
+          path: source
+
+      - name: Restore Vault, MCP, asset and Files changes
+        shell: bash
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64
+          import gzip
+          import hashlib
+          import os
+          from pathlib import Path
+
+          folder = Path("build-config/patches/larpstudio-0.11.5-vault-mcp")
+          parts = sorted(folder.glob("*.b64"))
+          expected_names = [f"{index:02d}.b64" for index in range(11)]
+          names = [part.name for part in parts]
+          if names != expected_names:
+              raise SystemExit(f"Patch parts do not match expected set: {names}")
+          lengths = [len(part.read_text().strip()) for part in parts]
+          if lengths != [3400] * 10 + [20]:
+              raise SystemExit(f"Patch part lengths are invalid: {lengths}")
+          encoded = "".join(part.read_text().strip() for part in parts)
+          compressed = base64.b64decode(encoded, validate=True)
+          patch = gzip.decompress(compressed)
+          if not patch.startswith(b"diff --git "):
+              raise SystemExit("Decoded data is not a Git patch")
+          target = Path(os.environ["RUNNER_TEMP"]) / "larpstudio-0.11.5-vault-mcp.patch"
+          target.write_bytes(patch)
+          print(f"Decoded {len(parts)} verified chunks; patch={len(patch)} bytes; sha256={hashlib.sha256(patch).hexdigest()}")
+          PY
+
+          cd source
+          git apply --check "$RUNNER_TEMP/larpstudio-0.11.5-vault-mcp.patch"
+          git apply "$RUNNER_TEMP/larpstudio-0.11.5-vault-mcp.patch"
+
+          test -s src/vault.rs
+          grep -q 'pub mod vault;' src/lib.rs
+          grep -q '"vault_search"' src/mcp/tools.rs
+          grep -q '"import_asset"' src/mcp/tools.rs
+          grep -q '"import_assets"' src/mcp/tools.rs
+          grep -q '"publish_asset_data"' src/mcp/tools.rs
+          grep -q '"import_animation_fbx"' src/mcp/tools.rs
+          grep -q 'MAX_WS_PAYLOAD' scripts/mcp-relay.mjs
+          grep -q 'LarpStudio Vault Backup.json' src/vault.rs
+          node --check scripts/mcp-relay.mjs
+          echo "Vault/MCP source patch applied and source-level checks passed."
+
+      - name: Set up the iOS Rust toolchain and cache
+        uses: ./source/.github/actions/rust
+        with:
+          targets: aarch64-apple-ios
+          shared-key: ios-release
+
+      - name: Install XcodeGen
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Limit native build parallelism
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("source/tools/ios/bundle.sh")
+          text = path.read_text()
+          anchor = "xcodebuild \\\n"
+          if text.count(anchor) != 1:
+              raise SystemExit(f"Expected one xcodebuild command, found {text.count(anchor)}")
+          path.write_text(text.replace(anchor, anchor + "    -jobs 1 \\\n", 1))
+          print("Configured Xcode build parallelism: one job.")
+          PY
+          swiftc -frontend -parse source/tools/ios/Sources/IosBridge.swift
+          sh -n source/tools/ios/bundle.sh
+          test "$(uname -m)" = "x86_64"
+          xcodebuild -version
+
+      - name: Build unsigned, re-signable iOS IPA
+        working-directory: source
+        env:
+          IOS_BUILD_NUMBER: ${{ github.run_number }}
+          IOS_BUNDLE_ID: io.github.rippelz.rustudio
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x tools/ios/bundle.sh
+          sh tools/ios/bundle.sh
+          IPA="target/ios/rustudio-0.11.5-ios.ipa"
+          test -s "$IPA"
+          mv "$IPA" target/ios/larpstudio-0.11.5-ios.ipa
+
+      - name: Verify IPA archive, metadata and Files support
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          IPA="target/ios/larpstudio-0.11.5-ios.ipa"
+          test -s "$IPA"
+          unzip -t "$IPA"
+          unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/Rustudio'
+          unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/Info.plist'
+          TMP_PLIST="$RUNNER_TEMP/larpstudio-Info.plist"
+          unzip -p "$IPA" Payload/Rustudio.app/Info.plist > "$TMP_PLIST"
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$TMP_PLIST")"
+          BUILD="$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$TMP_PLIST")"
+          BUNDLE="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$TMP_PLIST")"
+          DISPLAY_NAME="$(/usr/libexec/PlistBuddy -c 'Print CFBundleDisplayName' "$TMP_PLIST")"
+          FILE_SHARING="$(/usr/libexec/PlistBuddy -c 'Print UIFileSharingEnabled' "$TMP_PLIST")"
+          OPEN_IN_PLACE="$(/usr/libexec/PlistBuddy -c 'Print LSSupportsOpeningDocumentsInPlace' "$TMP_PLIST")"
+          test "$VERSION" = "0.11.5"
+          test "$BUILD" = "${{ github.run_number }}"
+          test "$BUNDLE" = "io.github.rippelz.rustudio"
+          test "$DISPLAY_NAME" = "LarpStudio"
+          test "$FILE_SHARING" = "true"
+          test "$OPEN_IN_PLACE" = "true"
+          shasum -a 256 "$IPA"
+          echo "Verified LarpStudio $VERSION build $BUILD; Files sharing and open-in-place are enabled."
+
+      - name: Upload verified IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: larpstudio-0.11.5-vault-mcp-ipa-build${{ github.run_number }}
+          path: source/target/ios/larpstudio-0.11.5-ios.ipa
+          if-no-files-found: error
+          retention-days: 14
