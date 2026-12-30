@@ -76,9 +76,8 @@ jobs:
           git apply --check "$RUNNER_TEMP/larpstudio-0.11.5-vault-mcp.patch"
           git apply "$RUNNER_TEMP/larpstudio-0.11.5-vault-mcp.patch"
 
-          # Fix compile errors in the Vault UI/save path and MCP batch-import borrow scope.
-          git apply --check ../build-config/patches/larpstudio-0.11.5-compile-fixes.patch
-          git apply ../build-config/patches/larpstudio-0.11.5-compile-fixes.patch
+          # Apply deterministic source fixes for the Vault and MCP Rust compiler errors.
+          python3 ../build-config/patches/fix-larpstudio-compile-errors.py
 
           test -s src/vault.rs
           grep -q 'pub mod vault;' src/lib.rs
