@@ -7,6 +7,7 @@ on:
     paths:
       - .github/workflows/larpstudio-0.11.5-vault-mcp-ipa.yml
       - patches/larpstudio-0.11.5-vault-mcp/**
+      - patches/larpstudio-0.11.5-compile-fixes.patch
 
 permissions:
   contents: read
@@ -75,6 +76,10 @@ jobs:
           git apply --check "$RUNNER_TEMP/larpstudio-0.11.5-vault-mcp.patch"
           git apply "$RUNNER_TEMP/larpstudio-0.11.5-vault-mcp.patch"
 
+          # Fix compile errors in the Vault UI/save path and MCP batch-import borrow scope.
+          git apply --check ../build-config/patches/larpstudio-0.11.5-compile-fixes.patch
+          git apply ../build-config/patches/larpstudio-0.11.5-compile-fixes.patch
+
           test -s src/vault.rs
           grep -q 'pub mod vault;' src/lib.rs
           grep -q '"vault_search"' src/mcp/tools.rs
@@ -84,6 +89,10 @@ jobs:
           grep -q '"import_animation_fbx"' src/mcp/tools.rs
           grep -q 'MAX_WS_PAYLOAD' scripts/mcp-relay.mjs
           grep -q 'LarpStudio Vault Backup.json' src/vault.rs
+          grep -q 'e.category=category.clone();e.tags=tags.clone();' src/vault.rs
+          grep -q 'ui.label(&state.notice);' src/vault.rs
+          grep -q 'let response={' src/mcp/import.rs
+          grep -q 'Ok(ToolResult::json(&response))' src/mcp/import.rs
           node --check scripts/mcp-relay.mjs
           echo "Vault/MCP source patch applied and source-level checks passed."
 
